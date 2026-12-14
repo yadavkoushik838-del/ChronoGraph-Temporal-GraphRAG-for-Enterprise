@@ -5,7 +5,8 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 > **Authentication & Rate Limiting**: When `CHRONOGRAPH_API_KEY` is set in `.env`, mutating endpoints (`POST`/`PATCH` ingestion, settings updates, connector test/sync, and conversation deletion) require an `X-API-Key` or `Authorization: Bearer <key>` header. Query and sync routes enforce `RATE_LIMIT_REQUESTS_PER_MINUTE`.
 
 ## Health & Diagnostics
-- `GET /api/health` — Returns API, Neo4j, Ollama, and record totals telemetry (including `synthetic_records`).
+- `GET /api/health` — Returns liveness (`status: "ok"`) plus distinct live component states: `backend`, `neo4j` (`neo4j_available`), `demo_mode`/`storage_mode`, `ollama` (`ollama_available`, `ollama_ready`, `ollama_model`), `connectors`/`connectors_configured`, and persisted `totals` (including `synthetic_records`).
+- `GET /api/ready` — Readiness probe verifying live Neo4j connectivity and an active pulled Ollama model. Returns HTTP `200` when fully ready (or when `?allow_demo=true` is passed) and HTTP `503` with explicit `blockers` when Neo4j or Ollama is unavailable.
 - `GET /api/settings` — Returns masked runtime configuration (`api_auth_enabled`, `connectors`, redacted credentials) and live service status.
 - `PATCH /api/settings` — Updates runtime `ollama_model`, `extraction_mode`, or `synthesis_mode` (protected if API key enabled).
 - `POST /api/settings/test-connection` — Probes Neo4j and Ollama connectivity live (protected if API key enabled).

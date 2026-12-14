@@ -176,6 +176,12 @@ Application UI: `http://localhost:3000` (for production mode: `npm run build; np
 
 ## Docker Compose Startup Commands
 
+> **Windows Setup (When Docker / Neo4j 5 Are Not Installed Locally)**:
+> 1. Install WSL 2 in an elevated PowerShell (`wsl --install`), then reboot.
+> 2. Install **Docker Desktop for Windows** with the WSL 2 backend enabled (`winget install Docker.DockerDesktop` or from Docker's official installer).
+> 3. Optionally, for standalone local Neo4j 5 without Docker, install Neo4j Desktop or Neo4j 5 Community Edition with Java 17+ and expose Bolt on `bolt://localhost:7687` matching `NEO4J_USERNAME` / `NEO4J_PASSWORD` in `.env`.
+> 4. Pull the local Ollama model (`ollama pull llama3.2:3b`), then verify readiness via `GET http://localhost:8000/api/ready`.
+
 Full details are documented in [docs/DOCKER.md](docs/DOCKER.md) and [docs/AIRFLOW.md](docs/AIRFLOW.md).
 
 ```powershell
