@@ -2,7 +2,9 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
+  ExternalLink,
   FileJson,
   FileText,
   Plus,
@@ -15,6 +17,10 @@ import type { IngestResponse, TimelineEvent } from "../lib/types";
 interface SourcesViewProps {
   initialSourceId?: string | null;
   onIngested?: () => void;
+}
+
+function isSafeHttpUrl(value?: string | null): boolean {
+  return Boolean(value && /^https?:\/\//i.test(value.trim()));
 }
 
 const SAMPLE_JSON_TEMPLATE = `[
@@ -35,6 +41,7 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<TimelineEvent | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
 
   const [showImport, setShowImport] = useState(false);
   const [jsonInput, setJsonInput] = useState(SAMPLE_JSON_TEMPLATE);
@@ -45,19 +52,25 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
 
   const loadSources = useCallback(async () => {
     setLoading(true);
+    setLoadError("");
     try {
       const res = await fetchSources({
         source_type: sourceType || undefined,
         search: search.trim() || undefined,
       });
       setSources(res.sources);
-      if (res.sources.length > 0 && !selected) {
-        setSelected(res.sources[0]);
-      }
+      setSelected((prev) => {
+        if (prev && res.sources.some((s) => s.source_id === prev.source_id)) {
+          return prev;
+        }
+        return res.sources.length > 0 ? res.sources[0] : null;
+      });
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Failed to load source archive.");
     } finally {
       setLoading(false);
     }
-  }, [sourceType, search, selected]);
+  }, [sourceType, search]);
 
   useEffect(() => {
     loadSources();
@@ -68,10 +81,13 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
     fetchSourceById(initialSourceId)
       .then((rec) => setSelected(rec))
       .catch(() => {
-        const match = sources.find((s) => s.source_id === initialSourceId);
-        if (match) setSelected(match);
+        setSources((prevSources) => {
+          const match = prevSources.find((s) => s.source_id === initialSourceId);
+          if (match) setSelected(match);
+          return prevSources;
+        });
       });
-  }, [initialSourceId, sources]);
+  }, [initialSourceId]);
 
   async function handleJsonImport() {
     setImporting(true);
@@ -221,6 +237,12 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
       )}
 
       {/* Source Table + Detail */}
+      {loadError && (
+        <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="max-h-[560px] overflow-y-auto rounded-2xl border border-navy-700/80 bg-navy-900 p-3 lg:col-span-7">
           {loading ? (
@@ -298,9 +320,21 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
                 {selected.original_ref && (
                   <div className="col-span-2 rounded-xl bg-navy-950 p-2.5">
                     <div className="text-[10px] text-slate-400">Original Reference</div>
-                    <div className="mt-0.5 truncate font-mono text-slate-200">
-                      {selected.original_ref}
-                    </div>
+                    {isSafeHttpUrl(selected.original_ref) ? (
+                      <a
+                        href={selected.original_ref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate font-mono text-cyan-300 hover:underline"
+                      >
+                        <span className="truncate">{selected.original_ref}</span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    ) : (
+                      <div className="mt-0.5 truncate font-mono text-slate-200">
+                        {selected.original_ref}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

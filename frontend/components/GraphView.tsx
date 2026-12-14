@@ -88,6 +88,7 @@ export function GraphView({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [nodeDetails, setNodeDetails] = useState<NodeDetailsResponse | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
+  const [detailsError, setDetailsError] = useState("");
 
   const loadGraph = useCallback(async () => {
     setLoading(true);
@@ -143,11 +144,13 @@ export function GraphView({
   async function handleNodeClick(_evt: React.MouseEvent, node: Node) {
     setSelectedNodeId(node.id);
     setLoadingDetails(true);
+    setDetailsError("");
     try {
       const detail = await fetchGraphNode(node.id);
       setNodeDetails(detail);
-    } catch {
+    } catch (err) {
       setNodeDetails(null);
+      setDetailsError(err instanceof Error ? err.message : "Failed to load node details.");
     } finally {
       setLoadingDetails(false);
     }
@@ -356,6 +359,10 @@ export function GraphView({
             {loadingDetails ? (
               <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Loading neighborhood...
+              </div>
+            ) : detailsError ? (
+              <div className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {detailsError}
               </div>
             ) : nodeDetails ? (
               <div className="mt-3 flex-1 space-y-4 overflow-y-auto pr-1">

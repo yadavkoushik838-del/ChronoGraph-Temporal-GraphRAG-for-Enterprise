@@ -142,6 +142,7 @@ export function ChatView({
 
   async function handleDeleteConversation(sid: string, e: React.MouseEvent) {
     e.stopPropagation();
+    setError("");
     try {
       await deleteConversation(sid);
       if (activeSessionId === sid) {
@@ -151,8 +152,8 @@ export function ChatView({
         setSelectedEvidence([]);
       }
       await loadConversationsList();
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete conversation.");
     }
   }
 
@@ -625,11 +626,23 @@ export function ChatView({
                       <Clock className="h-3 w-3" />
                       {ev.timestamp ? new Date(ev.timestamp).toUTCString() : ""}
                     </span>
-                    {ev.original_ref && ev.original_ref !== ev.source_id && (
-                      <span className="font-mono text-[10px] text-slate-500">
-                        ref: {ev.original_ref}
-                      </span>
-                    )}
+                    {ev.original_ref &&
+                      ev.original_ref !== ev.source_id &&
+                      (/^https?:\/\//i.test(ev.original_ref) ? (
+                        <a
+                          href={ev.original_ref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="font-mono text-[10px] text-cyan-300 hover:underline"
+                        >
+                          ref: {ev.original_ref}
+                        </a>
+                      ) : (
+                        <span className="font-mono text-[10px] text-slate-500">
+                          ref: {ev.original_ref}
+                        </span>
+                      ))}
                   </div>
                   <p className="mt-2 text-xs leading-relaxed text-slate-200">{ev.text}</p>
                   {ev.relevance_reason && (
