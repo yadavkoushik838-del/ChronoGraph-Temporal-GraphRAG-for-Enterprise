@@ -29,6 +29,8 @@ except ImportError:  # pragma: no cover - lightweight stub for non-Airflow test 
     class DAG:  # type: ignore[no-redef]
         def __init__(self, dag_id: str, **kwargs):
             self.dag_id = dag_id
+            self.tags = kwargs.get("tags", [])
+            self.description = kwargs.get("description", "")
             self.kwargs = kwargs
             self.tasks: list[Any] = []
 
