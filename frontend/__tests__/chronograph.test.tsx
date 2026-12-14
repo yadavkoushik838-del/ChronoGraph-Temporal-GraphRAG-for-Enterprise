@@ -165,8 +165,25 @@ describe("ChronoGraph Frontend", () => {
               entities: ["Bob", "GCP"],
               relationships: [],
             },
+            {
+              source_id: "github-live-1",
+              source_type: "github",
+              source_name: "GitHub (acme/infra)",
+              original_ref: "https://github.com/acme/infra/pull/7",
+              synthetic: false,
+              timestamp: "2023-09-01T10:00:00Z",
+              title: "PR #7: GKE cutover",
+              text: "Chen merged Terraform GKE cutover PR.",
+              event_type: "COMMITTED_CODE",
+              people: ["Chen"],
+              technologies: ["GKE"],
+              decisions: [],
+              events: [],
+              entities: ["Chen", "GKE"],
+              relationships: [],
+            },
           ],
-          total: 1,
+          total: 2,
         });
       }
       if (url.includes("/api/graph")) {
@@ -341,7 +358,25 @@ describe("ChronoGraph Frontend", () => {
     fireEvent.click(openRecBtn);
     await waitFor(() => {
       expect(screen.getByText("Synthetic Sample")).toBeInTheDocument();
+      expect(screen.getByText("github-live-1")).toBeInTheDocument();
     });
+
+    // Clicking a source record renders its external link without re-fetching /api/sources
+    const sourcesCallsBefore = fetchMock.mock.calls.filter(
+      (c) => String(c[0]).endsWith("/api/sources")
+    ).length;
+    fireEvent.click(screen.getByText("github-live-1"));
+    await waitFor(() => {
+      const link = screen.getByRole("link", {
+        name: /github\.com\/acme\/infra\/pull\/7/i,
+      });
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    });
+    const sourcesCallsAfter = fetchMock.mock.calls.filter(
+      (c) => String(c[0]).endsWith("/api/sources")
+    ).length;
+    expect(sourcesCallsAfter).toBe(sourcesCallsBefore);
 
     // Knowledge Graph view renders new schema entity types
     fireEvent.click(screen.getByText("Knowledge Graph"));
