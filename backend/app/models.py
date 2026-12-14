@@ -198,3 +198,10 @@ class SettingsUpdateRequest(BaseModel):
     ollama_model: str | None = None
     extraction_mode: Literal["auto", "ollama", "heuristic"] | None = None
     synthesis_mode: Literal["auto", "ollama", "heuristic"] | None = None
+
+
+class ConnectorSyncRequest(BaseModel):
+    since: str | None = None
+    targets: list[str] = Field(default_factory=list)
+    limit: int = Field(default=100, ge=1, le=500)
+    use_llm_extraction: bool = True

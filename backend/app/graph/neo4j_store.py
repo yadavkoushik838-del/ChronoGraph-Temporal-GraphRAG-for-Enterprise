@@ -951,6 +951,9 @@ class GraphStore:
             evt_cnt = session.run(
                 "MATCH (e:Entity) WHERE e.entity_type IN ['Event', 'Decision'] RETURN count(e) AS c"
             ).single()["c"]
+            syn_cnt = session.run(
+                "MATCH (s:Source) WHERE coalesce(s.synthetic, false) = true RETURN count(s) AS c"
+            ).single()["c"]
 
             ent_types = {
                 r["t"]: r["c"]
@@ -1022,6 +1025,7 @@ class GraphStore:
         return {
             "totals": {
                 "source_records": src_cnt,
+                "synthetic_records": syn_cnt,
                 "extracted_entities": ent_cnt,
                 "graph_relationships": rel_cnt,
                 "historical_events": evt_cnt or src_cnt,

@@ -60,6 +60,23 @@ class Settings(BaseSettings):
         validation_alias="CORS_ORIGINS",
     )
 
+    chronograph_api_key: str = Field(default="")
+    rate_limit_requests_per_minute: int = Field(default=120, ge=10, le=5000)
+
+    # Optional live SaaS connector configuration (never exposed raw in public_summary)
+    slack_bot_token: str = Field(default="")
+    slack_workspace_name: str = Field(default="")
+    slack_channel_ids: str = Field(default="")
+
+    github_token: str = Field(default="")
+    github_repos: str = Field(default="")
+    github_api_url: str = Field(default="https://api.github.com")
+
+    jira_base_url: str = Field(default="")
+    jira_email: str = Field(default="")
+    jira_api_token: str = Field(default="")
+    jira_project_keys: str = Field(default="")
+
     data_dir: str = Field(default_factory=_resolve_default_data_dir)
     storage_dir: str = Field(default_factory=_resolve_default_storage_dir)
 
@@ -82,6 +99,13 @@ class Settings(BaseSettings):
             "extraction_mode": self.extraction_mode,
             "synthesis_mode": self.synthesis_mode,
             "cors_origins": self.cors_origins,
+            "api_auth_enabled": bool(self.chronograph_api_key.strip()),
+            "rate_limit_requests_per_minute": self.rate_limit_requests_per_minute,
+            "connectors": {
+                "slack_configured": bool(self.slack_bot_token.strip()),
+                "github_configured": bool(self.github_token.strip()),
+                "jira_configured": bool(self.jira_base_url.strip() and self.jira_api_token.strip()),
+            },
             "data_dir": self.data_dir,
         }
 

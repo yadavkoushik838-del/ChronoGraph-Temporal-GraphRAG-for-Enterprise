@@ -76,6 +76,8 @@ def _parse_temporal_bounds(question: str) -> tuple[str | None, str | None, str]:
             return None, f"{iso_dates[0]}T23:59:59Z", "before"
         if "after" in lowered:
             return f"{iso_dates[0]}T00:00:00Z", None, "after"
+        if any(p in lowered for p in ("as of", "state", "up to", "through", "by ", "at ", "on ")):
+            return None, f"{iso_dates[0]}T23:59:59Z", "point_in_time"
         return f"{iso_dates[0]}T00:00:00Z", f"{iso_dates[0]}T23:59:59Z", "point"
 
     # Pattern: "between April and September 2023"
@@ -151,7 +153,7 @@ def _infer_relation_intents(question: str) -> list[str]:
     if any(w in lowered for w in ("replac", "mov", "migrat", "chang")):
         intents.extend(["REPLACED", "IMPLEMENTED", "DECIDED"])
     if any(w in lowered for w in ("decid", "decision", "approv", "why", "led to")):
-        intents.extend(["DECIDED", "PROPOSED", "ADVOCATED_FOR", "RAISED_CONCERN", "EVALUATED", "CAUSED"])
+        intents.extend(["DECIDED", "PROPOSED", "ADVOCATED_FOR", "RAISED_CONCERN", "EVALUATED", "CAUSED", "DISCUSSED"])
     if any(w in lowered for w in ("depend", "require")):
         intents.append("DEPENDS_ON")
     if any(w in lowered for w in ("discuss", "slack", "said")):

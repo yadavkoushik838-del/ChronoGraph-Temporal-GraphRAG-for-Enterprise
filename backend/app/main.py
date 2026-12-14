@@ -5,11 +5,13 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
 from app.config import settings
+from app.connectors.base import ConnectorAuthError, ConnectorError
+from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
 from app.extraction.extractor import extract_structured_record
 from app.extraction.ollama_client import OllamaClientManager
@@ -17,6 +19,7 @@ from app.graph.neo4j_store import GraphStore
 from app.ingestion.loader import load_all_sample_records, load_sample_records
 from app.ingestion.pipeline import IngestionPipeline
 from app.models import (
+    ConnectorSyncRequest,
     Evidence,
     IngestRecordsRequest,
     IngestResponse,
@@ -27,6 +30,7 @@ from app.models import (
     SummarizeResponse,
 )
 from app.retrieval.temporal import retrieve_temporal_context
+from app.security import rate_limiter, require_api_key
 from app.summarization.summarizer import summarize_graph_scope
 from app.temporal_rag.answer import (
     build_citations,
@@ -41,6 +45,7 @@ logger = logging.getLogger("chronograph.api")
 store = GraphStore()
 conversations = ConversationStore(settings.storage_dir)
 ollama_manager = OllamaClientManager()
+connector_manager = ConnectorManager(storage_dir=settings.storage_dir)
 
 
 @asynccontextmanager
@@ -61,7 +66,7 @@ app.add_middleware(
     allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
 
 
@@ -150,7 +155,11 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.post("/api/ingest/sample", response_model=IngestResponse)
+@app.post(
+    "/api/ingest/sample",
+    response_model=IngestResponse,
+    dependencies=[Depends(require_api_key), Depends(rate_limiter.check)],
+)
 def ingest_sample(
     include_all: bool = Query(default=True, description="Include extended Slack/GitHub/Jira sample sets"),
     extraction_mode: str | None = Query(default=None, description="Override extraction mode: auto | ollama | heuristic"),
@@ -166,7 +175,11 @@ def ingest_sample(
     )
 
 
-@app.post("/api/ingest/records", response_model=IngestResponse)
+@app.post(
+    "/api/ingest/records",
+    response_model=IngestResponse,
+    dependencies=[Depends(require_api_key), Depends(rate_limiter.check)],
+)
 def ingest_records(request: IngestRecordsRequest) -> IngestResponse:
     mode = None if request.use_llm_extraction else "heuristic"
     return _ingest_raw_batch(
@@ -176,7 +189,11 @@ def ingest_records(request: IngestRecordsRequest) -> IngestResponse:
     )
 
 
-@app.post("/api/ingest/upload", response_model=IngestResponse)
+@app.post(
+    "/api/ingest/upload",
+    response_model=IngestResponse,
+    dependencies=[Depends(require_api_key), Depends(rate_limiter.check)],
+)
 async def ingest_upload(
     file: UploadFile = File(...),
     extraction_mode: str | None = Query(default=None),
@@ -297,12 +314,12 @@ def _build_query_response(request: QueryRequest) -> QueryResponse:
     return response
 
 
-@app.post("/api/query", response_model=QueryResponse)
+@app.post("/api/query", response_model=QueryResponse, dependencies=[Depends(rate_limiter.check)])
 def query(request: QueryRequest) -> QueryResponse:
     return _build_query_response(request)
 
 
-@app.post("/api/query/stream")
+@app.post("/api/query/stream", dependencies=[Depends(rate_limiter.check)])
 def query_stream(request: QueryRequest) -> StreamingResponse:
     history = list(request.conversation_history)
     if request.session_id and not history:
@@ -532,7 +549,7 @@ def get_settings() -> dict[str, Any]:
     }
 
 
-@app.patch("/api/settings")
+@app.patch("/api/settings", dependencies=[Depends(require_api_key)])
 def update_settings(update: SettingsUpdateRequest) -> dict[str, Any]:
     if update.ollama_model:
         settings.ollama_model = update.ollama_model
@@ -544,7 +561,7 @@ def update_settings(update: SettingsUpdateRequest) -> dict[str, Any]:
     return get_settings()
 
 
-@app.post("/api/settings/test-connection")
+@app.post("/api/settings/test-connection", dependencies=[Depends(require_api_key)])
 def test_connections() -> dict[str, Any]:
     neo4j_ok = store.reconnect()
     ollama_ok, active_model, models, ollama_error = ollama_manager.resolve_active_model()
@@ -556,3 +573,41 @@ def test_connections() -> dict[str, Any]:
         "available_ollama_models": models,
         "ollama_error": ollama_error,
     }
+
+
+@app.get("/api/connectors")
+def list_connectors() -> dict[str, Any]:
+    return {"connectors": connector_manager.list_statuses()}
+
+
+@app.post("/api/connectors/{provider}/test", dependencies=[Depends(require_api_key)])
+def test_connector(provider: str) -> dict[str, Any]:
+    try:
+        return connector_manager.test_connector(provider)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post(
+    "/api/connectors/{provider}/sync",
+    dependencies=[Depends(require_api_key), Depends(rate_limiter.check)],
+)
+def sync_connector(provider: str, request: ConnectorSyncRequest | None = None) -> dict[str, Any]:
+    req = request or ConnectorSyncRequest()
+    try:
+        mode = None if req.use_llm_extraction else "heuristic"
+        return connector_manager.sync_connector(
+            provider,
+            graph_store=store,
+            ollama_manager=ollama_manager,
+            since=req.since,
+            targets=req.targets or None,
+            limit=req.limit,
+            extraction_mode=mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ConnectorAuthError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except ConnectorError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc

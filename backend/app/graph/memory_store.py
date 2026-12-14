@@ -668,9 +668,11 @@ class LocalGraphStore:
             if nid in self.entities:
                 community_groups.setdefault(cid, []).append(self.entities[nid]["name"])
 
+        synthetic_count = sum(1 for src in self.sources.values() if src.get("synthetic"))
         return {
             "totals": {
                 "source_records": len(self.sources),
+                "synthetic_records": synthetic_count,
                 "extracted_entities": len(self.entities),
                 "graph_relationships": len(self.relationships),
                 "historical_events": event_count or len(self.sources),
