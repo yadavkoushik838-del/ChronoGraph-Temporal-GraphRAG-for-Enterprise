@@ -138,7 +138,9 @@ def test_sample_datasets_load_cleanly():
     assert batch.records_valid >= 20
 
 
-def test_airflow_dag_structure():
+def test_airflow_dag_structure_and_provenance(tmp_path):
+    from app.graph.neo4j_store import GraphStore
+
     dag_path = Path(__file__).resolve().parents[2] / "airflow" / "dags" / "chronograph_ingestion_dag.py"
     assert dag_path.exists()
     spec = importlib.util.spec_from_file_location("chronograph_dag", dag_path)
@@ -146,6 +148,31 @@ def test_airflow_dag_structure():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.dag.dag_id == "chronograph_temporal_graph_ingestion"
+    assert "sample-dataset" in module.dag.tags
     assert callable(module.task_load_sources)
     assert callable(module.task_validate_and_normalize)
     assert callable(module.task_extract_and_load_graph)
+
+    # Execute DAG tasks against isolated Demo GraphStore to verify metadata, provenance & incremental dedup
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    batch_payload = module.task_validate_and_normalize(graph_store=store)
+    res1 = module.task_extract_and_load_graph(
+        graph_store=store,
+        extraction_mode="heuristic",
+        **{"ti": type("_TI", (), {"xcom_pull": lambda _self, task_ids: batch_payload})()},
+    )
+    assert res1["processed"] >= 20
+    assert res1["duplicates_skipped"] == 0
+
+    src_001 = store.local_store.sources["slack-001"]
+    assert src_001["author"] == "Alice"
+    assert src_001["team"] == "Platform Team"
+    assert src_001["source_name"] == "Slack (#platform-architecture)"
+    assert src_001["synthetic"] is True
+    assert src_001["metadata"]["channel"] == "#platform-architecture"
+    assert len(store.local_store.ingestion_runs) == 1
+
+    # Re-running validation against the same store skips all already-ingested records
+    batch_payload_2 = module.task_validate_and_normalize(graph_store=store)
+    assert batch_payload_2["records_valid"] == 0
+    assert batch_payload_2["records_duplicates"] == res1["processed"]

@@ -24,7 +24,7 @@ services:
       - .env
     environment:
       NEO4J_URI: bolt://neo4j:7687
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       DATA_DIR: /app/data
       CHRONOGRAPH_STORAGE_DIR: /app/state
     extra_hosts:
@@ -59,6 +59,12 @@ services:
       - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
 
 volumes:
   neo4j_data:

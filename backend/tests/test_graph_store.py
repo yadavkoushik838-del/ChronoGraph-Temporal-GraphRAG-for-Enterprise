@@ -86,10 +86,25 @@ def test_graph_store_parameterized_neo4j_writes(tmp_path):
     # Idempotent re-write still runs parameterized MERGE
     assert store.write_extraction(extraction) is True
 
-    # Test decision anchor Cypher execution
+    # Test decision anchor & investigation Neo4j persistence Cypher execution
     anchors = store.get_decision_anchors()
     assert isinstance(anchors, list)
     assert any("MATCH (a:Entity)-[r:DECIDED]->(b:Entity)" in q for q, _ in fake_driver.calls)
+
+    store.record_investigation(
+        {
+            "session_id": "chat-1",
+            "question": "Why GCP?",
+            "evidence_count": 3,
+            "synthesis_mode": "ollama",
+            "graph_available": True,
+            "timestamp": "2024-01-01T00:00:00Z",
+        }
+    )
+    assert any("CREATE (i:Investigation" in q for q, _ in fake_driver.calls)
+    _ = store.get_analytics()
+    assert any("MATCH (r:IngestionRun)" in q for q, _ in fake_driver.calls)
+    assert any("MATCH (i:Investigation)" in q for q, _ in fake_driver.calls)
 
     store.close()
     assert fake_driver.closed is True

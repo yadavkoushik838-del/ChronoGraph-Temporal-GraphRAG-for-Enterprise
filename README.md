@@ -4,7 +4,7 @@ ChronoGraph is an AI-powered Temporal GraphRAG platform that reconstructs why en
 
 ## Key Capabilities
 
-- **Module 1 — Multi-Source Ingestion Pipeline**: Validates, normalizes UTC timestamps, deduplicates (ID + SHA-256 content hash), preserves source provenance (`source_name`, `original_ref`), and ingests both ChronoGraph JSON and native Slack/GitHub/Jira API exports, with an Apache Airflow DAG (`airflow/dags/chronograph_ingestion_dag.py`).
+- **Module 1 — Multi-Source Ingestion Pipeline**: Validates, normalizes UTC timestamps, deduplicates (ID + SHA-256 content hash), preserves source provenance (`source_name`, `original_ref`), and ingests both ChronoGraph JSON and native Slack/GitHub/Jira export schemas. Includes an Apache Airflow DAG (`airflow/dags/chronograph_ingestion_dag.py`) that schedules ingestion of the **synthetic JSON sample datasets** (live Slack/GitHub/Jira SaaS API connectors are not implemented).
 - **Module 2 — LlamaIndex + Ollama Graph Extractor**: Extracts `Person`, `Team`, `Organization`, `Technology`, `Project`, `Decision`, `Event`, `Problem`, and `Date` entities plus typed temporal relationships (`WORKED_ON`, `PROPOSED`, `DECIDED`, `DEPENDS_ON`, `REPLACED`, `DISCUSSED`, `CAUSED`, `PARTICIPATED_IN`, `ADVOCATED_FOR`, `ARGUED_AGAINST`, `RAISED_CONCERN`, `COMMITTED_CODE`, `IMPLEMENTED`, `RESOLVED`, `EVALUATED`) using structured schemas, prompt-injection boundaries, and a deterministic fallback.
 - **Module 3 — Neo4j 5 Temporal Knowledge Graph**: Parameterized Cypher storage with uniqueness constraints, allowlisted labels/relationship types, valid-time (`valid_from`) properties, `:Timestamp` links, and a synchronized NetworkX/JSON Demo Graph mirror (`demo_mode: true`) when Neo4j is offline.
 - **Module 4 — Temporal GraphRAG Engine**: Parses entities, relationship intents, date bounds (`Q1 2023`, `between April and September 2023`, `August 2023`), relative before/after decision anchors, and multi-turn follow-up context; sorts retrieved evidence chronologically; synthesizes answers into **Confirmed Facts**, **Evidence-Supported Interpretations**, and **Unknown / Insufficient Information**; and scrubs fabricated `[source_id]` citations.
@@ -96,7 +96,29 @@ docker compose up --build
 - Frontend UI: `http://localhost:3000`
 - Backend API: `http://localhost:8000/docs`
 - Neo4j Browser: `http://localhost:7474`
-- Optional containerized Ollama: `docker compose --profile with-ollama up --build`
+
+### Running with Containerized Ollama (`with-ollama` profile)
+
+Start the full stack including the `ollama` container:
+
+```powershell
+docker compose --profile with-ollama up --build -d
+```
+
+Or use the explicit override file (which enforces `depends_on: ollama: condition: service_healthy` at the Compose level):
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml up --build -d
+```
+
+When the `ollama` service is active on the Compose network, `backend/docker-entrypoint.sh` automatically configures `OLLAMA_BASE_URL=http://ollama:11434` and waits for Ollama readiness before starting FastAPI.
+
+Pull the required local model into the running `ollama` container (first run only, persisted in the `ollama_data` volume):
+
+```powershell
+docker compose exec ollama ollama pull llama3.2:3b
+docker compose exec ollama ollama list
+```
 
 ## Testing
 
@@ -116,4 +138,4 @@ npm run build
 
 - **Neo4j & Docker on Windows Host**: On hosts without Docker Desktop or a local Neo4j 5 service, live Neo4j persistence and container builds are unverified at runtime (`demo_mode: true` executes against the synchronized NetworkX/JSON store while Neo4j Cypher statements are verified via mock driver unit tests).
 - **Windows Application Control**: Native Cython/N-API addons (`sqlalchemy 2.1.x` `_cache_key_cy` and `vitest`'s `rollup.win32-x64-msvc.node`) are blocked by Windows Application Control policies, so `backend/requirements.txt` pins pure-Python-compatible `sqlalchemy>=2.0.36,<2.1.0` (`--no-binary sqlalchemy`) and the frontend uses `jest` + `ts-jest`.
-- **Airflow Orchestration**: `airflow/dags/chronograph_ingestion_dag.py` is structured for Apache Airflow 2.x; full Airflow scheduler execution is intended for Linux/Docker environments.
+- **Airflow Orchestration**: `airflow/dags/chronograph_ingestion_dag.py` schedules **synthetic sample dataset** ingestion (`data/sample_records.json` and `data/samples/*.json`) with provenance preservation and incremental deduplication. Live Slack/GitHub/Jira API polling connectors are not implemented; full Airflow scheduler execution is intended for Linux/Docker environments.

@@ -3,7 +3,7 @@
 ## End-to-End Temporal GraphRAG Pipeline
 
 ```
-Slack / GitHub / Jira / Generic JSON Sources (+ Apache Airflow DAG)
+Slack / GitHub / Jira / Generic JSON Sources (+ Sample Dataset Airflow DAG)
         │
         ▼
 [Module 1: Ingestion Pipeline]

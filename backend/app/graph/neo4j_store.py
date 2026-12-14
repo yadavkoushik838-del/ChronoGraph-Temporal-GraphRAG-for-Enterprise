@@ -134,6 +134,27 @@ class GraphStore:
 
     def record_investigation(self, entry: dict[str, Any]) -> None:
         self.local_store.record_investigation(entry)
+        if not self.available:
+            return
+        with self.driver.session() as session:
+            session.run(
+                """
+                CREATE (i:Investigation {
+                    session_id: $session_id,
+                    question: $question,
+                    evidence_count: $evidence_count,
+                    synthesis_mode: $synthesis_mode,
+                    graph_available: $graph_available,
+                    timestamp: $timestamp
+                })
+                """,
+                session_id=entry.get("session_id", ""),
+                question=entry.get("question", ""),
+                evidence_count=entry.get("evidence_count", 0),
+                synthesis_mode=entry.get("synthesis_mode", ""),
+                graph_available=bool(entry.get("graph_available", True)),
+                timestamp=entry.get("timestamp", ""),
+            )
 
     def write_source_metadata(self, record: dict[str, Any]) -> None:
         self.local_store.write_source_metadata(record)
@@ -382,11 +403,17 @@ class GraphStore:
           AND (size($src_types) = 0 OR toLower(coalesce(s.type, '')) IN $src_types)
         OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
         WITH s, collect(DISTINCT e) AS mentioned
-        WITH s, mentioned,
+        OPTIONAL MATCH (:Entity)-[rel]->(:Entity)
+        WHERE rel.source_id = s.id AND size($valid_rels) > 0 AND type(rel) IN $valid_rels
+        WITH s, mentioned, count(DISTINCT rel) AS rel_hits
+        WITH s, mentioned, rel_hits,
              size([m IN mentioned WHERE any(et IN $ent_terms WHERE toLower(coalesce(m.name, '')) CONTAINS et)]) AS ent_hits,
              size([kt IN $kw_terms WHERE toLower(coalesce(s.text, '')) CONTAINS kt]) AS kw_hits
-        WHERE (size($ent_terms) = 0 AND size($kw_terms) = 0) OR ent_hits > 0 OR kw_hits > 0
-        WITH s, mentioned, (ent_hits * 4 + kw_hits) AS score
+        WHERE (size($ent_terms) = 0 AND size($kw_terms) = 0)
+           OR ent_hits > 0
+           OR kw_hits > 0
+           OR rel_hits > 0
+        WITH s, mentioned, (ent_hits * 4 + rel_hits * 2 + kw_hits) AS score
         ORDER BY score DESC, s.timestamp ASC
         LIMIT $limit
         WITH collect({s: s, mentioned: mentioned, score: score}) AS top_rows
@@ -413,6 +440,7 @@ class GraphStore:
                     start_date=start_date,
                     end_date=end_date,
                     src_types=src_types,
+                    valid_rels=valid_rels,
                     ent_terms=ent_terms,
                     kw_terms=kw_terms,
                     limit=limit,
@@ -950,6 +978,41 @@ class GraphStore:
                 )
                 if r["m"]
             ]
+            neo4j_runs = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (r:IngestionRun)
+                    RETURN r.run_id AS run_id,
+                           r.dataset_name AS dataset_name,
+                           r.records_valid AS records_valid,
+                           r.records_duplicates AS records_duplicates,
+                           r.records_failed AS records_failed,
+                           r.entities_extracted AS entities_extracted,
+                           r.relationships_extracted AS relationships_extracted,
+                           r.extraction_mode AS extraction_mode,
+                           r.completed_at AS completed_at
+                    ORDER BY r.completed_at DESC
+                    LIMIT 10
+                    """
+                )
+            ]
+            neo4j_invs = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (i:Investigation)
+                    RETURN i.session_id AS session_id,
+                           i.question AS question,
+                           i.evidence_count AS evidence_count,
+                           i.synthesis_mode AS synthesis_mode,
+                           i.graph_available AS graph_available,
+                           i.timestamp AS timestamp
+                    ORDER BY i.timestamp DESC
+                    LIMIT 10
+                    """
+                )
+            ]
 
         graph_view = self.get_graph_view(limit=150)
         comm_groups: dict[int, list[str]] = {}
@@ -972,6 +1035,6 @@ class GraphStore:
                 {"community_id": cid, "size": len(members), "members": sorted(members)[:10]}
                 for cid, members in sorted(comm_groups.items(), key=lambda x: len(x[1]), reverse=True)
             ],
-            "recent_ingestions": list(reversed(self.local_store.ingestion_runs[-10:])),
-            "latest_investigations": list(reversed(self.local_store.recent_investigations[-10:])),
+            "recent_ingestions": neo4j_runs or list(reversed(self.local_store.ingestion_runs[-10:])),
+            "latest_investigations": neo4j_invs or list(reversed(self.local_store.recent_investigations[-10:])),
         }
