@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+# When running under Docker Compose with the `with-ollama` profile, `ollama`
+# resolves on the Compose network. Automatically point OLLAMA_BASE_URL there
+# and wait for the Ollama API before starting FastAPI.
+if [ "${OLLAMA_WAIT_FOR_SERVICE:-auto}" != "false" ]; then
+  if python -c "import socket; socket.gethostbyname('ollama')" >/dev/null 2>&1; then
+    if [ "${DOCKER_OLLAMA_BASE_URL:-}" = "" ]; then
+      export OLLAMA_BASE_URL="http://ollama:11434"
+    fi
+    echo "Detected containerized Ollama service; waiting for ${OLLAMA_BASE_URL}..."
+    python - <<'PY'
+import os, time, urllib.request
+
+url = os.environ.get("OLLAMA_BASE_URL", "http://ollama:11434").rstrip("/") + "/api/tags"
+deadline = time.time() + float(os.environ.get("OLLAMA_WAIT_TIMEOUT", "60"))
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            if resp.status == 200:
+                print("Ollama service is ready.")
+                raise SystemExit(0)
+    except Exception:
+        time.sleep(1.5)
+print("Warning: timed out waiting for Ollama readiness; starting backend with fallback enabled.")
+PY
+  fi
+fi
+
+exec "$@"

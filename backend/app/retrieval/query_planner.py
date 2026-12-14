@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import calendar
+import re
+
+from app.models import ChatTurn, QueryPlanSummary
+
+
+_STOPWORDS = frozenset(
+    {
+        "why", "what", "when", "where", "which", "who", "whom", "how", "did", "does",
+        "the", "and", "for", "from", "with", "that", "this", "these", "those",
+        "about", "into", "over", "after", "before", "during", "between", "were",
+        "was", "are", "have", "has", "had", "could", "would", "should", "can",
+        "company", "organization", "team", "decision", "happen", "happened",
+        "changed", "major", "particular", "month", "specified", "dates",
+        "explain", "tell", "show", "give", "support", "supporting", "related",
+        "led", "made",
+    }
+)
+
+_KNOWN_ENTITIES = [
+    "AWS", "GCP", "Kubernetes", "GKE", "EKS", "PostgreSQL", "Cloud SQL", "PgBouncer",
+    "Neo4j", "Docker", "Terraform", "Prometheus", "FastAPI", "Ollama", "IAM", "KMS",
+    "SOC2", "AWS RDS", "AWS NAT Gateway", "VPC", "OpenTelemetry",
+    "Payments API", "Analytics Pipeline", "ChronoGraph",
+    "Platform Team", "Infrastructure Team", "Security Team", "SRE Team",
+    "Engineering Leadership", "Architecture Review Board", "Data Platform Team",
+    "Alice", "Bob", "Chen", "Maya", "Priya", "Marcus", "Elena",
+]
+
+_MONTHS = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+_MONTH_PATTERN = r"(?:january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)"
+
+
+def _month_bounds(year: int, month: int) -> tuple[str, str]:
+    last_day = calendar.monthrange(year, month)[1]
+    return f"{year:04d}-{month:02d}-01T00:00:00Z", f"{year:04d}-{month:02d}-{last_day:02d}T23:59:59Z"
+
+
+def _parse_temporal_bounds(question: str) -> tuple[str | None, str | None, str]:
+    lowered = question.lower()
+    temporal_focus = "chronological"
+    if "before and after" in lowered:
+        return None, None, "before_and_after"
+
+    q_match = re.search(r"\bq([1-4])\s*(20\d{2})\b", lowered)
+    if q_match:
+        quarter = int(q_match.group(1))
+        year = int(q_match.group(2))
+        start_m = (quarter - 1) * 3 + 1
+        end_m = start_m + 2
+        s_iso, _ = _month_bounds(year, start_m)
+        _, e_iso = _month_bounds(year, end_m)
+        return s_iso, e_iso, "period"
+
+    iso_dates = re.findall(r"\b(20\d{2}-\d{2}-\d{2})\b", question)
+    if len(iso_dates) >= 2:
+        return f"{iso_dates[0]}T00:00:00Z", f"{iso_dates[1]}T23:59:59Z", "range"
+    if len(iso_dates) == 1:
+        if "before" in lowered:
+            return None, f"{iso_dates[0]}T23:59:59Z", "before"
+        if "after" in lowered:
+            return f"{iso_dates[0]}T00:00:00Z", None, "after"
+        return f"{iso_dates[0]}T00:00:00Z", f"{iso_dates[0]}T23:59:59Z", "point"
+
+    # Pattern: "between April and September 2023"
+    between_m = re.search(
+        rf"\bbetween\s+({_MONTH_PATTERN})(?:\s+(20\d{{2}}))?\s+and\s+({_MONTH_PATTERN})\s+(20\d{{2}})\b",
+        lowered,
+    )
+    if between_m:
+        m1 = _MONTHS[between_m.group(1)]
+        y2 = int(between_m.group(4))
+        y1 = int(between_m.group(2)) if between_m.group(2) else y2
+        m2 = _MONTHS[between_m.group(3)]
+        s_iso, _ = _month_bounds(y1, m1)
+        _, e_iso = _month_bounds(y2, m2)
+        return s_iso, e_iso, "range"
+
+    m_matches = re.findall(rf"\b({_MONTH_PATTERN})\s+(20\d{{2}})\b", lowered)
+    if len(m_matches) >= 2:
+        s_iso, _ = _month_bounds(int(m_matches[0][1]), _MONTHS[m_matches[0][0]])
+        _, e_iso = _month_bounds(int(m_matches[1][1]), _MONTHS[m_matches[1][0]])
+        return s_iso, e_iso, "range"
+    if len(m_matches) == 1:
+        m_name, y_str = m_matches[0]
+        s_iso, e_iso = _month_bounds(int(y_str), _MONTHS[m_name])
+        if "before" in lowered:
+            return None, e_iso, "before"
+        if "after" in lowered:
+            return s_iso, None, "after"
+        return s_iso, e_iso, "period"
+
+    y_match = re.search(r"\b(?:in|during|from|before|after)\s+(20\d{2})\b", lowered)
+    if y_match:
+        year = int(y_match.group(1))
+        if "before" in lowered:
+            return None, f"{year:04d}-12-31T23:59:59Z", "before"
+        if "after" in lowered:
+            return f"{year:04d}-01-01T00:00:00Z", None, "after"
+        return f"{year:04d}-01-01T00:00:00Z", f"{year:04d}-12-31T23:59:59Z", "period"
+
+    if "before" in lowered:
+        temporal_focus = "before"
+    elif "after" in lowered:
+        temporal_focus = "after"
+    elif "why" in lowered or "reason" in lowered or "led to" in lowered:
+        temporal_focus = "causal"
+
+    return None, None, temporal_focus
+
+
+def _extract_entities_from_text(text: str) -> list[str]:
+    found: list[str] = []
+    for ent in _KNOWN_ENTITIES:
+        if re.search(rf"\b{re.escape(ent)}\b", text, re.I):
+            found.append(ent)
+    for token in re.findall(r"\b[A-Z][a-zA-Z0-9_-]{2,24}\b", text):
+        if token.lower() not in _STOPWORDS and token not in found:
+            if token not in {"Why", "What", "When", "Who", "How", "Which", "Where"}:
+                found.append(token)
+    return list(dict.fromkeys(found))
+
+
+def _infer_relation_intents(question: str) -> list[str]:
+    lowered = question.lower()
+    intents: list[str] = []
+    if any(w in lowered for w in ("propos", "recommend", "advocat", "suggest")):
+        intents.extend(["PROPOSED", "ADVOCATED_FOR"])
+    if any(w in lowered for w in ("concern", "risk", "against", "object", "oppos", "push back", "worried", "issue", "incident", "problem")):
+        intents.extend(["ARGUED_AGAINST", "RAISED_CONCERN", "CAUSED"])
+    if any(w in lowered for w in ("commit", "pr", "pull request", "github", "code", "implement", "merged", "built", "worked")):
+        intents.extend(["COMMITTED_CODE", "WORKED_ON", "IMPLEMENTED", "RESOLVED"])
+    if any(w in lowered for w in ("participat", "team")):
+        intents.extend(["PARTICIPATED_IN", "DECIDED"])
+    if any(w in lowered for w in ("replac", "mov", "migrat", "chang")):
+        intents.extend(["REPLACED", "IMPLEMENTED", "DECIDED"])
+    if any(w in lowered for w in ("decid", "decision", "approv", "why", "led to")):
+        intents.extend(["DECIDED", "PROPOSED", "ADVOCATED_FOR", "RAISED_CONCERN", "EVALUATED", "CAUSED"])
+    if any(w in lowered for w in ("depend", "require")):
+        intents.append("DEPENDS_ON")
+    if any(w in lowered for w in ("discuss", "slack", "said")):
+        intents.append("DISCUSSED")
+    return list(dict.fromkeys(intents))
+
+
+def plan_temporal_query(
+    question: str,
+    conversation_history: list[ChatTurn] | None = None,
+    explicit_start_date: str | None = None,
+    explicit_end_date: str | None = None,
+) -> tuple[QueryPlanSummary, list[str]]:
+    """Analyze a natural-language question for entities, temporal range, intents, and follow-up context."""
+    rewritten = question.strip()
+    entities = _extract_entities_from_text(rewritten)
+
+    needs_followup_context = bool(
+        conversation_history
+        and (
+            not entities
+            or re.search(r"\b(it|they|them|their|she|he|her|his|that|this|those|afterward|follow-up|what else)\b", rewritten, re.I)
+        )
+    )
+    if needs_followup_context and conversation_history:
+        prior_entities: list[str] = []
+        for turn in reversed(conversation_history[-4:]):
+            prior_entities.extend(_extract_entities_from_text(turn.content))
+        for pe in prior_entities:
+            if pe not in entities:
+                entities.append(pe)
+        if prior_entities:
+            rewritten = f"{rewritten} (context: {', '.join(list(dict.fromkeys(prior_entities))[:4])})"
+
+    parsed_start, parsed_end, temporal_focus = _parse_temporal_bounds(question)
+    start_date = explicit_start_date or parsed_start
+    end_date = explicit_end_date or parsed_end
+    relation_intents = _infer_relation_intents(question)
+
+    raw_tokens = re.findall(r"[A-Za-z0-9_-]+", rewritten)
+    search_terms = [
+        tok
+        for tok in raw_tokens
+        if len(tok) > 2 and tok.lower() not in _STOPWORDS and not re.fullmatch(r"20\d{2}", tok)
+    ]
+    if re.search(r"\bPRs?\b", rewritten, re.I):
+        search_terms.append("PR")
+
+    plan = QueryPlanSummary(
+        rewritten_question=rewritten,
+        entities=entities,
+        relation_intents=relation_intents,
+        start_date=start_date,
+        end_date=end_date,
+        temporal_focus=temporal_focus,
+    )
+    return plan, list(dict.fromkeys(search_terms))

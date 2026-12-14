@@ -1,0 +1,300 @@
+import React from "react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import "@testing-library/jest-dom/jest-globals";
+import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { buildReactFlowElements } from "../lib/graphLayout";
+import Home from "../app/page";
+
+function mockJsonResponse(body: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  } as unknown as Response;
+}
+
+describe("ChronoGraph Frontend", () => {
+  beforeEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("builds positioned React Flow nodes and highlighted edges", () => {
+    const { nodes, edges } = buildReactFlowElements(
+      [
+        { id: "Person:alice", label: "Alice", type: "Person", degree: 2 },
+        { id: "Technology:aws", label: "AWS", type: "Technology", degree: 3 },
+      ],
+      [
+        {
+          id: "e1",
+          source: "Person:alice",
+          target: "Technology:aws",
+          relation: "RAISED_CONCERN",
+          timestamp: "2023-01-12T10:00:00Z",
+          source_id: "slack-001",
+        },
+      ],
+      "Person:alice"
+    );
+
+    expect(nodes).toHaveLength(2);
+    expect(nodes[0].type).toBe("entityNode");
+    expect(edges).toHaveLength(1);
+    expect(edges[0].label).toContain("RAISED_CONCERN");
+    expect(edges[0].animated).toBe(true);
+  });
+
+  it("renders all 7 navigation views, real telemetry, chat query fallback, and graph explorer", async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/health")) {
+        return mockJsonResponse({
+          status: "ok",
+          neo4j_available: false,
+          neo4j_error: null,
+          demo_mode: true,
+          ollama_available: true,
+          ollama_model: "llama3:instruct",
+          ollama_models: ["llama3:instruct"],
+          ollama_error: null,
+          extraction_mode: "auto",
+          synthesis_mode: "auto",
+          totals: {
+            source_records: 26,
+            extracted_entities: 24,
+            graph_relationships: 42,
+            historical_events: 12,
+          },
+        });
+      }
+      if (url.includes("/api/analytics")) {
+        return mockJsonResponse({
+          totals: {
+            source_records: 26,
+            extracted_entities: 24,
+            graph_relationships: 42,
+            historical_events: 12,
+            communities: 2,
+          },
+          entities_by_type: { Technology: 10, Person: 7 },
+          relationships_by_type: { ADVOCATED_FOR: 6 },
+          sources_by_type: { slack: 9, github: 8, jira: 9 },
+          monthly_activity: [{ month: "2023-01", count: 2 }],
+          communities: [{ community_id: 0, size: 12, members: ["Alice", "GCP"] }],
+          recent_ingestions: [],
+          latest_investigations: [],
+        });
+      }
+      if (url.includes("/api/conversations")) {
+        return mockJsonResponse({ conversations: [] });
+      }
+      if (url.includes("/api/query/stream")) {
+        return mockJsonResponse({ detail: "fallback test" }, 500);
+      }
+      if (url.includes("/api/query")) {
+        return mockJsonResponse({
+          answer: "### Confirmed Facts\n- Bob proposed evaluating GCP [slack-002].",
+          evidence: [
+            {
+              source_id: "slack-002",
+              source_type: "slack",
+              timestamp: "2023-03-04T09:30:00Z",
+              text: "Bob proposed evaluating GCP.",
+              entities: ["Bob", "GCP"],
+              relationships: [],
+              relevance_reason: "Graph match: Bob -[ADVOCATED_FOR]-> GCP",
+            },
+          ],
+          citations: [
+            {
+              source_id: "slack-002",
+              source_type: "slack",
+              timestamp: "2023-03-04T09:30:00Z",
+              excerpt: "Bob proposed evaluating GCP.",
+              entities: ["Bob", "GCP"],
+              connection: "Bob ADVOCATED_FOR GCP",
+            },
+          ],
+          subgraph: { nodes: [], edges: [] },
+          follow_up_questions: ["What happened after the GCP migration decision was approved?"],
+          session_id: "chat-test-1",
+          graph_available: false,
+          llm_available: false,
+          synthesis_mode: "heuristic_fallback",
+          note: "Demo mode",
+        });
+      }
+      if (url.includes("/api/sources/slack-002")) {
+        return mockJsonResponse({
+          source_id: "slack-002",
+          source_type: "slack",
+          source_name: "Slack (#platform-architecture)",
+          original_ref: "#platform-architecture/slack-002",
+          synthetic: true,
+          timestamp: "2023-03-04T09:30:00Z",
+          title: "Slack message in #platform-architecture",
+          text: "Bob proposed evaluating GCP.",
+          event_type: "PROPOSED",
+          people: ["Bob"],
+          technologies: ["GCP"],
+          decisions: [],
+          events: [],
+          entities: ["Bob", "GCP"],
+          relationships: [],
+        });
+      }
+      if (url.includes("/api/sources")) {
+        return mockJsonResponse({
+          sources: [
+            {
+              source_id: "slack-002",
+              source_type: "slack",
+              source_name: "Slack (#platform-architecture)",
+              original_ref: "#platform-architecture/slack-002",
+              synthetic: true,
+              timestamp: "2023-03-04T09:30:00Z",
+              title: "Slack message in #platform-architecture",
+              text: "Bob proposed evaluating GCP.",
+              event_type: "PROPOSED",
+              people: ["Bob"],
+              technologies: ["GCP"],
+              decisions: [],
+              events: [],
+              entities: ["Bob", "GCP"],
+              relationships: [],
+            },
+          ],
+          total: 1,
+        });
+      }
+      if (url.includes("/api/graph")) {
+        return mockJsonResponse({
+          nodes: [
+            { id: "Person:bob", label: "Bob", type: "Person", degree: 1 },
+            { id: "Technology:gcp", label: "GCP", type: "Technology", degree: 1 },
+          ],
+          edges: [
+            {
+              id: "e-bob-gcp",
+              source: "Person:bob",
+              target: "Technology:gcp",
+              relation: "ADVOCATED_FOR",
+              timestamp: "2023-03-04T09:30:00Z",
+              source_id: "slack-002",
+            },
+          ],
+          graph_available: false,
+          demo_mode: true,
+        });
+      }
+      if (url.includes("/api/timeline")) {
+        return mockJsonResponse({
+          events: [
+            {
+              source_id: "slack-001",
+              source_type: "slack",
+              timestamp: "2023-01-12T10:00:00Z",
+              title: "Slack · #platform",
+              text: "Alice raised concerns about rising AWS costs.",
+              event_type: "RAISED_CONCERN",
+              people: ["Alice"],
+              technologies: ["AWS"],
+              decisions: [],
+              events: [],
+              entities: ["Alice", "AWS"],
+              relationships: [],
+            },
+          ],
+          total: 1,
+          graph_available: false,
+        });
+      }
+      if (url.includes("/api/settings")) {
+        return mockJsonResponse({
+          config: {
+            app_name: "ChronoGraph API",
+            app_version: "1.0.0",
+            app_env: "development",
+            neo4j_uri: "bolt://localhost:7687",
+            neo4j_username: "neo4j",
+            neo4j_password_configured: true,
+            ollama_base_url: "http://localhost:11434",
+            ollama_model: "llama3:instruct",
+            ollama_timeout_seconds: 60,
+            extraction_mode: "auto",
+            synthesis_mode: "auto",
+            cors_origins: ["http://localhost:3000"],
+            data_dir: "/app/data",
+          },
+          status: {
+            neo4j_available: false,
+            neo4j_error: "Offline",
+            demo_mode: true,
+            ollama_available: true,
+            active_ollama_model: "llama3:instruct",
+            available_ollama_models: ["llama3:instruct"],
+            ollama_error: null,
+          },
+        });
+      }
+      return mockJsonResponse({});
+    });
+
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    render(<Home />);
+
+    for (const navLabel of [
+      "Dashboard",
+      "AI Chat",
+      "Knowledge Graph",
+      "Timeline Explorer",
+      "Source Explorer",
+      "Analytics",
+      "Settings",
+    ]) {
+      expect(screen.getAllByText(navLabel).length).toBeGreaterThan(0);
+    }
+
+    await waitFor(() => {
+      expect(screen.getByText("26")).toBeInTheDocument();
+      expect(screen.getByText("24")).toBeInTheDocument();
+      expect(screen.getByText("42")).toBeInTheDocument();
+    });
+
+    // AI Chat interaction
+    fireEvent.click(screen.getByText("AI Chat"));
+    const suggestedBtn = await screen.findByText("Why did the company migrate from AWS to GCP?");
+    fireEvent.click(suggestedBtn);
+    await waitFor(() => {
+      expect(screen.getByText("Source Citations (1)")).toBeInTheDocument();
+      expect(screen.getAllByText("slack-002").length).toBeGreaterThan(0);
+    });
+
+    // Open Original Record from citation jumps to Source Explorer
+    const openRecBtn = screen.getByTitle("Open original record");
+    fireEvent.click(openRecBtn);
+    await waitFor(() => {
+      expect(screen.getByText("Synthetic Sample")).toBeInTheDocument();
+    });
+
+    // Knowledge Graph view renders new schema entity types
+    fireEvent.click(screen.getByText("Knowledge Graph"));
+    await waitFor(() => {
+      expect(screen.getByText("Problem")).toBeInTheDocument();
+      expect(screen.getByText("Organization")).toBeInTheDocument();
+    });
+
+    // Timeline Explorer
+    fireEvent.click(screen.getByText("Timeline Explorer"));
+    await waitFor(() => {
+      expect(screen.getAllByText("slack-001").length).toBeGreaterThan(0);
+    });
+
+    // Settings view (verifying credential masking)
+    fireEvent.click(screen.getByText("Settings"));
+    await waitFor(() => {
+      expect(screen.getByText("•••••••• (configured)")).toBeInTheDocument();
+    });
+  });
+});

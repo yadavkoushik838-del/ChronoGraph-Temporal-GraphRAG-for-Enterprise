@@ -1,0 +1,25 @@
+[
+  {
+    "id": "github-commit-d4e21",
+    "source": "github",
+    "kind": "commit",
+    "sha": "d4e219c",
+    "repository": "platform-infra",
+    "author": "Chen",
+    "team": "Platform Team",
+    "timestamp": "2023-09-22T09:15:00Z",
+    "message": "feat(gke): configure Workload Identity bindings and private VPC peering for Payments API on GCP"
+  },
+  {
+    "id": "github-pr-062",
+    "source": "github",
+    "kind": "pull_request",
+    "pr_number": 62,
+    "repository": "payments-api",
+    "author": "Elena",
+    "team": "Data Platform Team",
+    "timestamp": "2023-11-15T16:10:00Z",
+    "title": "Harden Cloud SQL PostgreSQL connection pooling with PgBouncer",
+    "body": "Elena resolved connection pool saturation under peak GCP traffic by enforcing transaction pooling and circuit breakers."
+  }
+]

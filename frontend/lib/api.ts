@@ -1,0 +1,268 @@
+import type {
+  AnalyticsData,
+  ConversationSession,
+  ConversationSummary,
+  GraphEdgeDTO,
+  GraphNodeDTO,
+  HealthStatus,
+  IngestResponse,
+  NodeDetailsResponse,
+  QueryResponse,
+  SettingsPayload,
+  SummarizeResponse,
+  TimelineEvent,
+} from "./types";
+
+export const API_BASE =
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(init?.headers || {}),
+    },
+  });
+  if (!response.ok) {
+    let detail = `API error ${response.status}`;
+    try {
+      const payload = await response.json();
+      if (payload?.detail) detail = String(payload.detail);
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(detail);
+  }
+  return (await response.json()) as T;
+}
+
+export async function fetchHealth(): Promise<HealthStatus> {
+  return apiFetch<HealthStatus>("/api/health");
+}
+
+export async function ingestSample(options?: {
+  include_all?: boolean;
+  extraction_mode?: string;
+  force_reingest?: boolean;
+}): Promise<IngestResponse> {
+  const params = new URLSearchParams();
+  if (options?.include_all !== undefined) {
+    params.set("include_all", String(options.include_all));
+  }
+  if (options?.extraction_mode) {
+    params.set("extraction_mode", options.extraction_mode);
+  }
+  if (options?.force_reingest) {
+    params.set("force_reingest", "true");
+  }
+  const qs = params.toString();
+  return apiFetch<IngestResponse>(`/api/ingest/sample${qs ? `?${qs}` : ""}`, {
+    method: "POST",
+  });
+}
+
+export async function ingestRecords(
+  records: Record<string, unknown>[],
+  useLlmExtraction = true
+): Promise<IngestResponse> {
+  return apiFetch<IngestResponse>("/api/ingest/records", {
+    method: "POST",
+    body: JSON.stringify({
+      records,
+      source_dataset: "ui_json_import",
+      use_llm_extraction: useLlmExtraction,
+    }),
+  });
+}
+
+export async function uploadRecordsFile(file: File): Promise<IngestResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  return apiFetch<IngestResponse>("/api/ingest/upload", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export async function queryGraphRAG(payload: {
+  question: string;
+  session_id?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+}): Promise<QueryResponse> {
+  return apiFetch<QueryResponse>("/api/query", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function streamQueryGraphRAG(
+  payload: {
+    question: string;
+    session_id?: string | null;
+    start_date?: string | null;
+    end_date?: string | null;
+  },
+  handlers: {
+    onMetadata?: (meta: Record<string, unknown>) => void;
+    onToken?: (delta: string) => void;
+    onFinal?: (finalData: Record<string, unknown>) => void;
+  }
+): Promise<void> {
+  const response = await fetch(`${API_BASE}/api/query/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok || !response.body) {
+    throw new Error(`Streaming request failed (${response.status})`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop() || "";
+
+    for (const part of parts) {
+      const line = part
+        .split("\n")
+        .find((l) => l.startsWith("data:"));
+      if (!line) continue;
+      const jsonStr = line.slice(5).trim();
+      if (!jsonStr) continue;
+      const parsed = JSON.parse(jsonStr) as Record<string, unknown>;
+      if (parsed.type === "metadata") handlers.onMetadata?.(parsed);
+      else if (parsed.type === "token" && typeof parsed.delta === "string") {
+        handlers.onToken?.(parsed.delta);
+      } else if (parsed.type === "final") {
+        handlers.onFinal?.(parsed);
+      }
+    }
+  }
+}
+
+export async function listConversations(): Promise<ConversationSummary[]> {
+  const data = await apiFetch<{ conversations: ConversationSummary[] }>("/api/conversations");
+  return data.conversations;
+}
+
+export async function createConversation(title?: string): Promise<ConversationSession> {
+  const qs = title ? `?title=${encodeURIComponent(title)}` : "";
+  return apiFetch<ConversationSession>(`/api/conversations${qs}`, { method: "POST" });
+}
+
+export async function getConversation(sessionId: string): Promise<ConversationSession> {
+  return apiFetch<ConversationSession>(`/api/conversations/${encodeURIComponent(sessionId)}`);
+}
+
+export async function deleteConversation(sessionId: string): Promise<void> {
+  await apiFetch(`/api/conversations/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchGraph(filters?: {
+  entity_types?: string[];
+  relation_types?: string[];
+  search?: string;
+  start_date?: string;
+  end_date?: string;
+}): Promise<{
+  nodes: GraphNodeDTO[];
+  edges: GraphEdgeDTO[];
+  graph_available: boolean;
+  demo_mode: boolean;
+}> {
+  const params = new URLSearchParams();
+  if (filters?.entity_types?.length) params.set("entity_types", filters.entity_types.join(","));
+  if (filters?.relation_types?.length) params.set("relation_types", filters.relation_types.join(","));
+  if (filters?.search) params.set("search", filters.search);
+  if (filters?.start_date) params.set("start_date", filters.start_date);
+  if (filters?.end_date) params.set("end_date", filters.end_date);
+  const qs = params.toString();
+  return apiFetch(`/api/graph${qs ? `?${qs}` : ""}`);
+}
+
+export async function fetchGraphNode(nodeId: string): Promise<NodeDetailsResponse> {
+  return apiFetch<NodeDetailsResponse>(`/api/graph/node/${encodeURIComponent(nodeId)}`);
+}
+
+export async function fetchTimeline(filters?: {
+  start_date?: string;
+  end_date?: string;
+  person?: string;
+  technology?: string;
+  event_type?: string;
+  source_type?: string;
+  search?: string;
+}): Promise<{ events: TimelineEvent[]; total: number; graph_available: boolean }> {
+  const params = new URLSearchParams();
+  if (filters) {
+    Object.entries(filters).forEach(([k, v]) => {
+      if (v && v.trim()) params.set(k, v.trim());
+    });
+  }
+  const qs = params.toString();
+  return apiFetch(`/api/timeline${qs ? `?${qs}` : ""}`);
+}
+
+export async function fetchSources(filters?: {
+  source_type?: string;
+  search?: string;
+}): Promise<{ sources: TimelineEvent[]; total: number }> {
+  const params = new URLSearchParams();
+  if (filters?.source_type) params.set("source_type", filters.source_type);
+  if (filters?.search) params.set("search", filters.search);
+  const qs = params.toString();
+  return apiFetch(`/api/sources${qs ? `?${qs}` : ""}`);
+}
+
+export async function fetchSourceById(sourceId: string): Promise<TimelineEvent> {
+  return apiFetch<TimelineEvent>(`/api/sources/${encodeURIComponent(sourceId)}`);
+}
+
+export async function fetchAnalytics(): Promise<AnalyticsData> {
+  return apiFetch<AnalyticsData>("/api/analytics");
+}
+
+export async function summarizeScope(payload: {
+  target_type: "person" | "technology" | "project" | "period" | "community";
+  target_name?: string;
+  start_date?: string;
+  end_date?: string;
+  community_id?: number;
+}): Promise<SummarizeResponse> {
+  return apiFetch<SummarizeResponse>("/api/summarize", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchSettings(): Promise<SettingsPayload> {
+  return apiFetch<SettingsPayload>("/api/settings");
+}
+
+export async function updateSettings(payload: {
+  ollama_model?: string;
+  extraction_mode?: "auto" | "ollama" | "heuristic";
+  synthesis_mode?: "auto" | "ollama" | "heuristic";
+}): Promise<SettingsPayload> {
+  return apiFetch<SettingsPayload>("/api/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function testConnections(): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>("/api/settings/test-connection", {
+    method: "POST",
+  });
+}

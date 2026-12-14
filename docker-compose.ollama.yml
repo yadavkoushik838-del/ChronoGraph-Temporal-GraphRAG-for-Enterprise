@@ -1,0 +1,17 @@
+# Optional Compose override enforcing explicit Compose-level dependency and
+# service URL when running containerized Ollama alongside ChronoGraph:
+#   docker compose -f docker-compose.yml -f docker-compose.ollama.yml up --build
+
+services:
+  ollama:
+    profiles: []
+
+  backend:
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_WAIT_FOR_SERVICE: "true"
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
