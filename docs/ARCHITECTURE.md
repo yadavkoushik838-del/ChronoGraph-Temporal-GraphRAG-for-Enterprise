@@ -43,8 +43,8 @@ Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datas
 
 ## Security & Trust Boundaries
 
-1. **Untrusted Data Isolation**: Historical Slack/GitHub/Jira payloads are wrapped in `<UNTRUSTED_RECORD_CONTENT>` and `<HISTORICAL_EVIDENCE>` delimiters so embedded text cannot override system prompts.
+1. **Untrusted Data Isolation & Delimiter Escaping**: Historical Slack/GitHub/Jira payloads are wrapped in `<UNTRUSTED_RECORD_CONTENT>` and `<HISTORICAL_EVIDENCE>` delimiters, and embedded closing tags inside record text are neutralized (`[delimiter-escaped]`) so untrusted records cannot break prompt boundaries.
 2. **Cypher Injection Prevention**: Every Cypher query uses `$parameter` bindings. Node labels and relationship types are strictly validated against allowlists in `backend/app/graph/schema.py`.
-3. **Optional API Authentication & Rate Limiting**: When `CHRONOGRAPH_API_KEY` is configured, mutating/admin routes require `X-API-Key` or `Authorization: Bearer` (constant-time `hmac.compare_digest` check), paired with a thread-safe per-client `SlidingWindowRateLimiter`.
-4. **Citation Grounding**: Every `[source_id]` emitted by the LLM is cross-checked against retrieved evidence IDs; unverified IDs are scrubbed before delivery.
-5. **Credential Hygiene**: `.env` is excluded from Git via `.gitignore`; `GET /api/settings`, `GET /api/connectors`, `ConnectorError` messages, and `GraphStore.connection_error` redact tokens and passwords.
+3. **API Authentication, Security Headers & Rate Limiting**: When `CHRONOGRAPH_API_KEY` is configured, mutating/admin routes (`POST`/`PATCH`/`DELETE` ingestion, connectors, settings, conversations) require `X-API-Key` or `Authorization: Bearer` (constant-time `hmac.compare_digest` check), paired with a thread-safe `SlidingWindowRateLimiter` and defensive HTTP headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, and `Cache-Control: no-store` on `/api/`).
+4. **Citation Grounding**: Every `[source_id]` emitted by the LLM is cross-checked against retrieved evidence IDs; unverified IDs are scrubbed before delivery, and UI external links allow only `http://` / `https://` URLs with `rel="noopener noreferrer"`.
+5. **Credential Hygiene**: `.env` is excluded from Git via `.gitignore`; `GET /api/settings`, `GET /api/health`, `GET /api/connectors`, `ConnectorError` messages, and `GraphStore.connection_error` redact tokens and passwords.

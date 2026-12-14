@@ -238,8 +238,19 @@ npm run build
 
 ---
 
-## Known Limitations
+## Known Limitations & Execution Boundaries
 
-- **Infrastructure Availability on Windows Workstations Without Docker / Neo4j**: When Docker Desktop or a local Neo4j 5 server is not installed, live container builds, Airflow scheduler runtime execution, and live Neo4j Bolt persistence (`tests/test_neo4j_live.py`) cannot execute and remain `BLOCKED` on that host; the backend automatically enters **Demo Graph Mode** (`demo_mode: true`) backed by the synchronized NetworkX/JSON store.
-- **Enterprise SaaS Connectors Require Real Tokens**: `SlackConnector`, `GitHubConnector`, and `JiraConnector` are verified via `httpx.MockTransport` tests. Live workspace synchronization requires valid credentials in `.env` and cannot run without external account tokens.
+### Components Running on Windows Without Docker vs. Requiring Docker / External Services
+
+| Component / Capability | Runs Without Docker (Windows) | Requires Docker / External Runtime |
+| --- | --- | --- |
+| FastAPI Backend, API Auth, Rate Limiting, Security Headers | Yes (`uvicorn app.main:app`) | — |
+| Next.js Frontend (7 UI Views + React Flow + Jest/Build) | Yes (`npm run dev` / `npm run start`) | — |
+| Temporal GraphRAG Engine, Citation Verifier, Query Planner | Yes | — |
+| Ollama Local Inference (`llama3.2:3b`) | Yes (Ollama Desktop/Windows service) | Optional via `with-ollama` Compose profile |
+| Synced Demo Graph Fallback (`demo_mode: true`) | Yes (`graph_state.json`) | — |
+| Live Neo4j 5 Persistence & Restart Checks (`test_neo4j_live.py`) | Yes **if** Neo4j 5 Community / Neo4j Desktop + Java 17+ are installed locally | Recommended via `neo4j:5` container in `docker-compose.yml` |
+| Apache Airflow Webserver & Scheduler (`with-airflow` profile) | Python task unit tests only (`test_ingestion.py`) | **Yes** — requires Linux / Docker (`apache/airflow:2.10.4` + PostgreSQL 15) |
+| Live Slack / GitHub / Jira Workspace Sync (`test_live_*`) | Mocked `httpx` tests run without creds | Real SaaS API tokens + network access + `RUN_LIVE_SAAS_TESTS=1` |
+
 - **Windows Application Control Compatibility**: Native Cython/N-API addons (`sqlalchemy 2.1.x` `_cache_key_cy` and `vitest`'s `rollup.win32-x64-msvc.node`) are blocked under strict Windows Application Control policies; `backend/requirements.txt` pins `sqlalchemy>=2.0.36,<2.1.0` (`--no-binary sqlalchemy`), and the frontend runs tests via `jest` + `ts-jest`.

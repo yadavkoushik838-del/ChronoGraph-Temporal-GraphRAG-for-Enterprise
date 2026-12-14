@@ -71,8 +71,9 @@ Airflow Web UI is exposed at `http://localhost:8080` (default credentials config
 # Inspect container health states
 docker compose ps
 
-# Probe backend health and Neo4j connection state
+# Probe backend health, strict readiness, and Neo4j connection state
 Invoke-RestMethod -Uri "http://localhost:8000/api/health"
+Invoke-RestMethod -Uri "http://localhost:8000/api/ready"
 
 # Verify persistence across restarts
 docker compose restart backend neo4j
