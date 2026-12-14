@@ -43,11 +43,13 @@ export function DashboardView({
 
   const totals = analytics?.totals || health?.totals || {
     source_records: 0,
+    synthetic_records: 0,
     extracted_entities: 0,
     graph_relationships: 0,
     historical_events: 0,
     communities: 0,
   };
+  const syntheticCount = totals.synthetic_records ?? 0;
 
   async function handleSampleIngest(mode: "heuristic" | "auto") {
     setIngesting(true);
@@ -84,9 +86,16 @@ export function DashboardView({
       <div className="rounded-2xl border border-navy-700/80 bg-gradient-to-br from-navy-900 via-navy-850 to-navy-900 p-6 shadow-xl">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <div className="inline-flex items-center gap-2 rounded-full border border-blue-400/30 bg-blue-500/10 px-3 py-1 text-xs font-medium text-blue-300">
-              <Sparkles className="h-3.5 w-3.5" />
-              Enterprise Forensic Intelligence
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-2 rounded-full border border-blue-400/30 bg-blue-500/10 px-3 py-1 text-xs font-medium text-blue-300">
+                <Sparkles className="h-3.5 w-3.5" />
+                Enterprise Forensic Intelligence
+              </div>
+              {syntheticCount > 0 && (
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/10 px-3 py-1 text-xs font-semibold text-amber-200">
+                  Synthetic Demo Dataset Active ({syntheticCount} of {totals.source_records} records)
+                </div>
+              )}
             </div>
             <h2 className="mt-3 font-display text-2xl font-bold text-white">
               ChronoGraph Command Center
@@ -142,7 +151,11 @@ export function DashboardView({
         <MetricCard
           label="Total Source Records"
           value={loading ? "—" : String(totals.source_records)}
-          sublabel="Slack, GitHub, Jira records"
+          sublabel={
+            syntheticCount > 0
+              ? `${syntheticCount} synthetic sample · ${Math.max(0, totals.source_records - syntheticCount)} live/custom`
+              : "Slack, GitHub, Jira records"
+          }
           icon={<FileText className="h-5 w-5 text-blue-400" />}
           onClick={() => onNavigate("sources")}
         />

@@ -20,6 +20,7 @@ export interface HealthStatus {
   synthesis_mode: string;
   totals: {
     source_records: number;
+    synthetic_records?: number;
     extracted_entities: number;
     graph_relationships: number;
     historical_events: number;
@@ -193,6 +194,7 @@ export interface TimelineEvent {
 export interface AnalyticsData {
   totals: {
     source_records: number;
+    synthetic_records?: number;
     extracted_entities: number;
     graph_relationships: number;
     historical_events: number;
@@ -245,6 +247,13 @@ export interface SettingsPayload {
     extraction_mode: "auto" | "ollama" | "heuristic";
     synthesis_mode: "auto" | "ollama" | "heuristic";
     cors_origins: string[];
+    api_auth_enabled?: boolean;
+    rate_limit_requests_per_minute?: number;
+    connectors?: {
+      slack_configured: boolean;
+      github_configured: boolean;
+      jira_configured: boolean;
+    };
     data_dir: string;
   };
   status: {
@@ -305,4 +314,49 @@ export interface NodeDetailsResponse {
     author?: string | null;
     team?: string | null;
   }>;
+}
+
+export type ConnectorProvider = "slack" | "github" | "jira";
+
+export interface ConnectorStatus {
+  provider: ConnectorProvider;
+  configured: boolean;
+  token_configured: boolean;
+  workspace_name?: string | null;
+  channels_configured?: string[];
+  api_url?: string;
+  repos_configured?: string[];
+  base_url?: string | null;
+  email?: string | null;
+  projects_configured?: string[];
+  last_sync_at?: string | null;
+  cursor?: string | null;
+  last_error?: string | null;
+}
+
+export interface ConnectorTestResponse {
+  ok: boolean;
+  provider: string;
+  error?: string;
+  user?: string;
+  team?: string;
+  account?: string;
+  [key: string]: unknown;
+}
+
+export interface ConnectorSyncResponse {
+  provider: string;
+  run_id: string;
+  records_fetched: number;
+  records_valid: number;
+  records_duplicates: number;
+  records_failed: number;
+  records_stored_in_neo4j: number;
+  entities_extracted: number;
+  relationships_extracted: number;
+  cursor_before?: string | null;
+  cursor_after?: string | null;
+  demo_mode: boolean;
+  warnings: string[];
+  errors: Array<{ index?: number; record_id?: string | null; reason: string }>;
 }

@@ -225,6 +225,11 @@ export default function Home() {
           </div>
 
           <div className="flex items-center gap-2.5 text-xs">
+            {!backendError && (health?.totals?.synthetic_records ?? 0) > 0 && (
+              <span className="hidden items-center gap-1.5 rounded-full border border-amber-400/35 bg-amber-500/10 px-3 py-1 font-medium text-amber-200 sm:inline-flex">
+                Synthetic Demo Data ({health?.totals?.synthetic_records})
+              </span>
+            )}
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-medium ${
                 backendError

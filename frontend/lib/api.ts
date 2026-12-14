@@ -1,5 +1,9 @@
 import type {
   AnalyticsData,
+  ConnectorProvider,
+  ConnectorStatus,
+  ConnectorSyncResponse,
+  ConnectorTestResponse,
   ConversationSession,
   ConversationSummary,
   GraphEdgeDTO,
@@ -16,11 +20,38 @@ import type {
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+const API_KEY_STORAGE = "chronograph_api_key";
+
+export function getStoredApiKey(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(API_KEY_STORAGE) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredApiKey(key: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const trimmed = key.trim();
+    if (trimmed) {
+      window.sessionStorage.setItem(API_KEY_STORAGE, trimmed);
+    } else {
+      window.sessionStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const apiKey = getStoredApiKey();
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(apiKey ? { "X-API-Key": apiKey } : {}),
       ...(init?.headers || {}),
     },
   });
@@ -264,5 +295,32 @@ export async function updateSettings(payload: {
 export async function testConnections(): Promise<Record<string, unknown>> {
   return apiFetch<Record<string, unknown>>("/api/settings/test-connection", {
     method: "POST",
+  });
+}
+
+export async function fetchConnectors(): Promise<{ connectors: ConnectorStatus[] }> {
+  return apiFetch<{ connectors: ConnectorStatus[] }>("/api/connectors");
+}
+
+export async function testConnector(
+  provider: ConnectorProvider
+): Promise<ConnectorTestResponse> {
+  return apiFetch<ConnectorTestResponse>(`/api/connectors/${provider}/test`, {
+    method: "POST",
+  });
+}
+
+export async function syncConnector(
+  provider: ConnectorProvider,
+  payload?: {
+    since?: string;
+    targets?: string[];
+    limit?: number;
+    use_llm_extraction?: boolean;
+  }
+): Promise<ConnectorSyncResponse> {
+  return apiFetch<ConnectorSyncResponse>(`/api/connectors/${provider}/sync`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
   });
 }
