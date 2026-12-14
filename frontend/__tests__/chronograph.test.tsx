@@ -61,6 +61,7 @@ describe("ChronoGraph Frontend", () => {
           synthesis_mode: "auto",
           totals: {
             source_records: 26,
+            synthetic_records: 26,
             extracted_entities: 24,
             graph_relationships: 42,
             historical_events: 12,
@@ -71,6 +72,7 @@ describe("ChronoGraph Frontend", () => {
         return mockJsonResponse({
           totals: {
             source_records: 26,
+            synthetic_records: 26,
             extracted_entities: 24,
             graph_relationships: 42,
             historical_events: 12,
@@ -209,6 +211,64 @@ describe("ChronoGraph Frontend", () => {
           graph_available: false,
         });
       }
+      if (url.includes("/api/connectors/github/test")) {
+        return mockJsonResponse({
+          ok: true,
+          provider: "github",
+          login: "chronograph-sync",
+        });
+      }
+      if (url.includes("/api/connectors/github/sync")) {
+        return mockJsonResponse({
+          provider: "github",
+          run_id: "run-gh-1",
+          records_fetched: 1,
+          records_valid: 1,
+          records_duplicates: 0,
+          records_failed: 0,
+          records_stored_in_neo4j: 0,
+          entities_extracted: 2,
+          relationships_extracted: 1,
+          cursor_before: null,
+          cursor_after: "2024-02-01T00:00:00Z",
+          demo_mode: true,
+          warnings: [],
+          errors: [],
+        });
+      }
+      if (url.includes("/api/connectors")) {
+        return mockJsonResponse({
+          connectors: [
+            {
+              provider: "slack",
+              configured: false,
+              token_configured: false,
+              channels_configured: [],
+              last_sync_at: null,
+              cursor: null,
+              last_error: null,
+            },
+            {
+              provider: "github",
+              configured: true,
+              token_configured: true,
+              repos_configured: ["acme/infra"],
+              last_sync_at: null,
+              cursor: null,
+              last_error: null,
+            },
+            {
+              provider: "jira",
+              configured: false,
+              token_configured: false,
+              projects_configured: [],
+              last_sync_at: null,
+              cursor: null,
+              last_error: null,
+            },
+          ],
+        });
+      }
       if (url.includes("/api/settings")) {
         return mockJsonResponse({
           config: {
@@ -224,6 +284,8 @@ describe("ChronoGraph Frontend", () => {
             extraction_mode: "auto",
             synthesis_mode: "auto",
             cors_origins: ["http://localhost:3000"],
+            api_auth_enabled: false,
+            rate_limit_requests_per_minute: 60,
             data_dir: "/app/data",
           },
           status: {
@@ -260,6 +322,9 @@ describe("ChronoGraph Frontend", () => {
       expect(screen.getByText("26")).toBeInTheDocument();
       expect(screen.getByText("24")).toBeInTheDocument();
       expect(screen.getByText("42")).toBeInTheDocument();
+      expect(
+        screen.getByText(/Synthetic Demo Dataset Active \(26 of 26 records\)/i)
+      ).toBeInTheDocument();
     });
 
     // AI Chat interaction
@@ -291,10 +356,29 @@ describe("ChronoGraph Frontend", () => {
       expect(screen.getAllByText("slack-001").length).toBeGreaterThan(0);
     });
 
-    // Settings view (verifying credential masking)
+    // Settings view (verifying credential masking & Enterprise SaaS Connectors UI)
     fireEvent.click(screen.getByText("Settings"));
     await waitFor(() => {
       expect(screen.getByText("•••••••• (configured)")).toBeInTheDocument();
+      expect(screen.getByText("Enterprise SaaS Connectors")).toBeInTheDocument();
+      expect(screen.getByText("GitHub REST API")).toBeInTheDocument();
+      expect(screen.getByText("acme/infra")).toBeInTheDocument();
+    });
+
+    const testBtns = screen.getAllByRole("button", { name: "Test Auth" });
+    fireEvent.click(testBtns[1]);
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Verified connection \(chronograph-sync\)/i)
+      ).toBeInTheDocument();
+    });
+
+    const syncBtns = screen.getAllByRole("button", { name: "Incremental Sync" });
+    fireEvent.click(syncBtns[1]);
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Synced 1 new \(0 duplicates\), extracted 2 entities & 1 relationships/i)
+      ).toBeInTheDocument();
     });
   });
 });

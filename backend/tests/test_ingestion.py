@@ -176,3 +176,10 @@ def test_airflow_dag_structure_and_provenance(tmp_path):
     batch_payload_2 = module.task_validate_and_normalize(graph_store=store)
     assert batch_payload_2["records_valid"] == 0
     assert batch_payload_2["records_duplicates"] == res1["processed"]
+
+    # Task t4 (configured SaaS sync) is wired downstream of t3 and skips unconfigured connectors gracefully
+    assert callable(module.task_sync_configured_connectors)
+    assert module.t4.task_id == "sync_configured_saas_connectors"
+    assert "sync_configured_saas_connectors" in module.t3.downstream_task_ids
+    sync_summary = module.task_sync_configured_connectors(graph_store=store)
+    assert set(sync_summary.keys()) == {"slack", "github", "jira"}

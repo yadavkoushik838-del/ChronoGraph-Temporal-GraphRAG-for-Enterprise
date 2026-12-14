@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+from app.config import settings
 from app.main import app, conversations, store
 from app.models import ChatTurn
 from app.retrieval.query_planner import plan_temporal_query
@@ -193,3 +194,53 @@ def test_api_end_to_end_workflow(tmp_path):
         files={"file": ("bad.json", b'"just a string"', "application/json")},
     )
     assert bad_upload.status_code == 400
+
+    # 12. Point-in-time historical state query ("as of 2023-07-01")
+    pit_resp = client.post(
+        "/api/query",
+        json={"question": "What was the historical state of the project as of 2023-07-01?"},
+    )
+    assert pit_resp.status_code == 200
+    pit_data = pit_resp.json()
+    assert pit_data["query_plan"]["end_date"] == "2023-07-01T23:59:59Z"
+    assert pit_data["query_plan"]["temporal_focus"] == "point_in_time"
+    assert all(e["timestamp"] <= "2023-07-01T23:59:59Z" for e in pit_data["evidence"])
+
+    # 13. Synthetic record tracking in health and analytics
+    health_after = client.get("/api/health").json()
+    assert health_after["totals"]["synthetic_records"] >= 20
+    assert analytics_resp.json()["totals"]["synthetic_records"] >= 20
+
+    # 14. Connectors status, test-connection, and unknown-provider 404
+    conn_list = client.get("/api/connectors")
+    assert conn_list.status_code == 200
+    providers = {c["provider"] for c in conn_list.json()["connectors"]}
+    assert providers == {"slack", "github", "jira"}
+
+    conn_test = client.post("/api/connectors/github/test")
+    assert conn_test.status_code == 200
+    assert "ok" in conn_test.json()
+
+    conn_404 = client.post("/api/connectors/unknown_provider/test")
+    assert conn_404.status_code == 404
+
+    # 15. Optional X-API-Key authentication guard on mutating routes
+    orig_api_key = settings.chronograph_api_key
+    settings.chronograph_api_key = "test-secret-chronograph-key"
+    try:
+        unauth = client.post("/api/settings/test-connection")
+        assert unauth.status_code == 401
+
+        wrong_auth = client.post(
+            "/api/settings/test-connection",
+            headers={"X-API-Key": "wrong-key"},
+        )
+        assert wrong_auth.status_code == 401
+
+        ok_auth = client.post(
+            "/api/settings/test-connection",
+            headers={"X-API-Key": "test-secret-chronograph-key"},
+        )
+        assert ok_auth.status_code == 200
+    finally:
+        settings.chronograph_api_key = orig_api_key

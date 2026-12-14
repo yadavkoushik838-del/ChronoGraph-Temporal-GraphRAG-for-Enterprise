@@ -43,3 +43,29 @@ def test_docker_compose_and_dockerfiles_valid():
     frontend_dockerfile = (PROJECT_ROOT / "frontend" / "Dockerfile").read_text(encoding="utf-8")
     assert "npm run build" in frontend_dockerfile
     assert "npm" in frontend_dockerfile
+
+    # Healthchecks and Airflow profile services + volumes
+    assert "healthcheck" in services["backend"]
+    assert "healthcheck" in services["frontend"]
+    assert {
+        "airflow-postgres",
+        "airflow-init",
+        "airflow-webserver",
+        "airflow-scheduler",
+    }.issubset(set(services.keys()))
+    assert services["airflow-webserver"]["profiles"] == ["with-airflow"]
+    assert services["airflow-scheduler"]["profiles"] == ["with-airflow"]
+
+    volumes = compose.get("volumes", {})
+    assert {"neo4j_data", "backend_state", "ollama_data", "airflow_db_data", "airflow_logs"}.issubset(
+        set(volumes.keys())
+    )
+
+    airflow_dockerfile = (PROJECT_ROOT / "airflow" / "Dockerfile").read_text(encoding="utf-8")
+    assert "apache/airflow" in airflow_dockerfile
+    assert "PYTHONPATH" in airflow_dockerfile
+
+    airflow_reqs = (PROJECT_ROOT / "airflow" / "requirements-airflow.txt").read_text(
+        encoding="utf-8"
+    )
+    assert "apache-airflow==" not in airflow_reqs
