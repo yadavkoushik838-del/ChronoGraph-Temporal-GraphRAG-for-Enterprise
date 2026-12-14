@@ -124,6 +124,10 @@ def suggest_follow_up_questions(question: str, evidence: list[dict[str, Any]]) -
     return suggestions[:3]
 
 
+def _escape_evidence_delimiter(text: str) -> str:
+    return re.sub(r"</?HISTORICAL_EVIDENCE>", "[delimiter-escaped]", text, flags=re.I)
+
+
 def _format_evidence_prompt(
     question: str,
     evidence: list[dict[str, Any]],
@@ -134,7 +138,7 @@ def _format_evidence_prompt(
     ev_lines = []
     for item in evidence[:12]:
         ents = ", ".join(item.get("entities", [])[:6]) or "none"
-        snippet = item["text"][:260]
+        snippet = _escape_evidence_delimiter(item["text"][:260])
         ev_lines.append(
             f"- [{item['source_id']}] ({item['timestamp'][:10]} | {item['source_type']} | "
             f"author={item.get('author') or 'unknown'} | entities={ents}): {snippet}"
@@ -348,19 +352,27 @@ def stream_synthesize_answer(
                 query_plan=query_plan,
             )
             chunks: list[str] = []
-            for resp in llm.stream_chat(
-                [
-                    ChatMessage(role="system", content=_ANSWER_SYSTEM_PROMPT),
-                    ChatMessage(role="user", content=prompt),
-                ]
-            ):
-                delta = resp.delta or ""
-                if delta:
-                    chunks.append(delta)
-                    yield {"type": "token", "delta": delta}
+            try:
+                for resp in llm.stream_chat(
+                    [
+                        ChatMessage(role="system", content=_ANSWER_SYSTEM_PROMPT),
+                        ChatMessage(role="user", content=prompt),
+                    ]
+                ):
+                    delta = resp.delta or ""
+                    if delta:
+                        chunks.append(delta)
+                        yield {"type": "token", "delta": delta}
+            except Exception as exc:
+                if not chunks:
+                    raise
+                logger.warning("LLM stream interrupted after partial output: %s", exc)
+                notice = "\n\n[Stream interrupted before completion.]"
+                chunks.append(notice)
+                yield {"type": "token", "delta": notice}
 
             full_raw = "".join(chunks).strip()
-            verified, _ = verify_and_sanitize_citations(full_raw, valid_ids)
+            verified, removed = verify_and_sanitize_citations(full_raw, valid_ids)
             yield {
                 "type": "final",
                 "answer": verified,
@@ -368,6 +380,7 @@ def stream_synthesize_answer(
                 "citations": citations,
                 "llm_available": True,
                 "synthesis_mode": f"ollama ({active_model})",
+                "removed_citations": removed,
             }
             return
         except Exception as exc:

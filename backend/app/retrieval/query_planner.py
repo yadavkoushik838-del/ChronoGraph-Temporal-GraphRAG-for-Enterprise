@@ -76,9 +76,23 @@ def _parse_temporal_bounds(question: str) -> tuple[str | None, str | None, str]:
             return None, f"{iso_dates[0]}T23:59:59Z", "before"
         if "after" in lowered:
             return f"{iso_dates[0]}T00:00:00Z", None, "after"
-        if any(p in lowered for p in ("as of", "state", "up to", "through", "by ", "at ", "on ")):
+        if any(p in lowered for p in ("as of", "state", "up to", "through", "by ", "at ", "on ", "known")):
             return None, f"{iso_dates[0]}T23:59:59Z", "point_in_time"
         return f"{iso_dates[0]}T00:00:00Z", f"{iso_dates[0]}T23:59:59Z", "point"
+
+    mdy_matches = re.findall(rf"\b({_MONTH_PATTERN})\s+(\d{{1,2}}),?\s+(20\d{{2}})\b", lowered)
+    if len(mdy_matches) == 1:
+        m_str, day_str, year_str = mdy_matches[0]
+        month_num = _MONTHS[m_str]
+        day_num = min(max(1, int(day_str)), calendar.monthrange(int(year_str), month_num)[1])
+        day_iso = f"{int(year_str):04d}-{month_num:02d}-{day_num:02d}"
+        if "before" in lowered:
+            return None, f"{day_iso}T23:59:59Z", "before"
+        if "after" in lowered:
+            return f"{day_iso}T00:00:00Z", None, "after"
+        if any(p in lowered for p in ("as of", "state", "up to", "through", "by ", "at ", "on ", "known")):
+            return None, f"{day_iso}T23:59:59Z", "point_in_time"
+        return f"{day_iso}T00:00:00Z", f"{day_iso}T23:59:59Z", "point"
 
     # Pattern: "between April and September 2023"
     between_m = re.search(

@@ -70,6 +70,17 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 def _ingest_raw_batch(
     raw_records: list[dict[str, Any]],
     dataset_name: str,
@@ -454,7 +465,7 @@ def list_conversations() -> dict[str, Any]:
     return {"conversations": conversations.list_sessions()}
 
 
-@app.post("/api/conversations")
+@app.post("/api/conversations", dependencies=[Depends(require_api_key)])
 def create_conversation(title: str = "New Investigation") -> dict[str, Any]:
     return conversations.create_session(title=title)
 
@@ -467,7 +478,7 @@ def get_conversation(session_id: str) -> dict[str, Any]:
     return session
 
 
-@app.delete("/api/conversations/{session_id}")
+@app.delete("/api/conversations/{session_id}", dependencies=[Depends(require_api_key)])
 def delete_conversation(session_id: str) -> dict[str, Any]:
     deleted = conversations.delete_session(session_id)
     if not deleted:
@@ -569,19 +580,21 @@ def get_source(source_id: str) -> dict[str, Any]:
 @app.get("/api/analytics")
 def get_analytics() -> dict[str, Any]:
     analytics = store.get_analytics()
-    ollama_ok, active_model, _, _ = ollama_manager.resolve_active_model()
+    neo4j_status = store.check_health(attempt_reconnect=False)
+    ollama_status = ollama_manager.check_health()
     return {
         **analytics,
         "service_status": {
-            "neo4j_available": store.available,
-            "demo_mode": not store.available,
-            "ollama_available": ollama_ok,
-            "ollama_model": active_model,
+            "neo4j_available": neo4j_status["available"],
+            "demo_mode": not neo4j_status["available"],
+            "ollama_available": ollama_status["available"],
+            "ollama_ready": ollama_status["ready"],
+            "ollama_model": ollama_status["active_model"],
         },
     }
 
 
-@app.post("/api/summarize", response_model=SummarizeResponse)
+@app.post("/api/summarize", response_model=SummarizeResponse, dependencies=[Depends(rate_limiter.check)])
 def summarize_scope(request: SummarizeRequest) -> SummarizeResponse:
     return summarize_graph_scope(request, store, ollama_manager=ollama_manager)
 

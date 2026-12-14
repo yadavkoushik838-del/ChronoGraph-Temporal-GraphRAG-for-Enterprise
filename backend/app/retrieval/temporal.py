@@ -57,7 +57,7 @@ def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[s
         not result.get("evidence")
         and (plan.start_date or plan.end_date)
         and not (request.start_date or request.end_date)
-        and plan.temporal_focus not in {"range", "period", "point", "before", "after"}
+        and plan.temporal_focus not in {"range", "period", "point", "point_in_time", "before", "after"}
     ):
         result = graph_store.query_temporal(
             entities=plan.entities,

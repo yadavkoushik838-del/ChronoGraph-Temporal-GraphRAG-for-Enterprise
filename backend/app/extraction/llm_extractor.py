@@ -148,11 +148,17 @@ def extract_with_ollama(
     )
 
     for chunk in chunks:
+        safe_chunk = re.sub(
+            r"</?UNTRUSTED_RECORD_CONTENT>",
+            "[delimiter-escaped]",
+            chunk,
+            flags=re.I,
+        )
         user_prompt = (
             f"Record metadata: source_id={source_id}, source_type={source_type}, "
             f"timestamp={timestamp}, author={author or 'unknown'}, team={team or 'unknown'}\n"
             f"{_JSON_SCHEMA_HINT}\n"
-            f"<UNTRUSTED_RECORD_CONTENT>\n{chunk}\n</UNTRUSTED_RECORD_CONTENT>"
+            f"<UNTRUSTED_RECORD_CONTENT>\n{safe_chunk}\n</UNTRUSTED_RECORD_CONTENT>"
         )
         messages = [
             ChatMessage(role="system", content=_SYSTEM_PROMPT),
