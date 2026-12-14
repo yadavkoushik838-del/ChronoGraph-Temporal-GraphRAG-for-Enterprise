@@ -3,13 +3,14 @@
 ## End-to-End Temporal GraphRAG Pipeline
 
 ```
-Slack / GitHub / Jira / Generic JSON Sources (+ Sample Dataset Airflow DAG)
+Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datasets + Airflow DAG
         │
         ▼
-[Module 1: Ingestion Pipeline]
-  - Adapters for flat ChronoGraph logs + native Slack/GitHub/Jira API exports
-  - UTC ISO-8601 Timestamp Normalization & Text Sanitization
-  - Source ID & SHA-256 Content-Hash Deduplication
+[Module 1: Ingestion Pipeline & Enterprise Connectors]
+  - Slack Web API (OAuth bot token, channels, threads, users, permalinks, oldest cursor)
+  - GitHub REST API (PAT, issues, PRs, reviews, comments, commits, Link pagination, since cursor)
+  - Jira REST API (Cloud Basic Auth / Data Center PAT, JQL, ADF text, changelog transitions)
+  - Retry/429 backoff, UTC ISO-8601 Normalization, SHA-256 Content-Hash Deduplication
   - Provenance Metadata (source_name, original_ref, synthetic flag)
         │
         ▼
@@ -28,7 +29,7 @@ Slack / GitHub / Jira / Generic JSON Sources (+ Sample Dataset Airflow DAG)
         │
         ▼
 [Module 4 & 9: Temporal GraphRAG & Summarization Engine]
-  - Query Planner (entities, relation intents, quarter/month/between bounds, relative before/after decision anchors, follow-up coreference)
+  - Query Planner (entities, relation intents, point-in-time/quarter/month/between bounds, before/after anchors, follow-up coreference)
   - Chronological Graph Retrieval + Subgraph Path Extraction
   - Ollama Synthesis (Confirmed Facts / Evidence-Supported Interpretations / Unknown Information)
   - Strict Citation Verifier (normalizes `[source_id=...]` and strips fabricated IDs)
@@ -36,13 +37,14 @@ Slack / GitHub / Jira / Generic JSON Sources (+ Sample Dataset Airflow DAG)
         │
         ▼
 [Next.js + Tailwind + React Flow Enterprise UI]
-  - Dashboard · AI Chat (with Open Original Record jump) · Knowledge Graph
-  - Timeline Explorer · Source Explorer · Analytics & Summarization · Settings
+  - Dashboard (with Synthetic Demo Dataset indicator) · AI Chat · Knowledge Graph
+  - Timeline Explorer · Source Explorer · Analytics & Summarization · Settings (API Auth + SaaS Connectors)
 ```
 
 ## Security & Trust Boundaries
 
 1. **Untrusted Data Isolation**: Historical Slack/GitHub/Jira payloads are wrapped in `<UNTRUSTED_RECORD_CONTENT>` and `<HISTORICAL_EVIDENCE>` delimiters so embedded text cannot override system prompts.
 2. **Cypher Injection Prevention**: Every Cypher query uses `$parameter` bindings. Node labels and relationship types are strictly validated against allowlists in `backend/app/graph/schema.py`.
-3. **Citation Grounding**: Every `[source_id]` emitted by the LLM is cross-checked against retrieved evidence IDs; unverified IDs are scrubbed before delivery.
-4. **Credential Hygiene**: `.env` is excluded from Git via `.gitignore`; `GET /api/settings` and `GraphStore.connection_error` mask passwords.
+3. **Optional API Authentication & Rate Limiting**: When `CHRONOGRAPH_API_KEY` is configured, mutating/admin routes require `X-API-Key` or `Authorization: Bearer` (constant-time `hmac.compare_digest` check), paired with a thread-safe per-client `SlidingWindowRateLimiter`.
+4. **Citation Grounding**: Every `[source_id]` emitted by the LLM is cross-checked against retrieved evidence IDs; unverified IDs are scrubbed before delivery.
+5. **Credential Hygiene**: `.env` is excluded from Git via `.gitignore`; `GET /api/settings`, `GET /api/connectors`, `ConnectorError` messages, and `GraphStore.connection_error` redact tokens and passwords.

@@ -1,72 +1,166 @@
 # ChronoGraph — Temporal GraphRAG for Enterprise Forensics
 
-Standard RAG (Retrieval-Augmented Generation) uses vector databases that are notoriously bad at answering relationship or timeline questions (e.g., "How did our cloud architecture evolve over the last year, and who drove the changes?"). Standard RAG retrieves fragmented paragraphs, losing the chronological and relational context.
+ChronoGraph is an AI-powered **Temporal GraphRAG** platform that reconstructs *why* architectural and operational decisions occurred across enterprise systems. Unlike flat vector-RAG pipelines that split messages into timeless chunks, ChronoGraph extracts structured entities and timestamped relationships into a Neo4j knowledge graph, resolves temporal intervals and before/after anchors, synthesizes evidence-grounded explanations with a local LLM (Ollama), and enforces strict source-citation verification.
 
-ChronoGraph is an AI-powered Temporal GraphRAG platform that reconstructs why engineering decisions happened, who proposed or opposed changes, what concerns were raised before decisions, what changed after, and which Slack messages, GitHub commits/issues/PRs, and Jira records support each conclusion.
+---
 
-## Key Capabilities
+## Architecture Diagram
 
-- **Module 1 — Multi-Source Ingestion Pipeline**: Validates, normalizes UTC timestamps, deduplicates (ID + SHA-256 content hash), preserves source provenance (`source_name`, `original_ref`), and ingests both ChronoGraph JSON and native Slack/GitHub/Jira export schemas. Includes an Apache Airflow DAG (`airflow/dags/chronograph_ingestion_dag.py`) that schedules ingestion of the **synthetic JSON sample datasets** (live Slack/GitHub/Jira SaaS API connectors are not implemented).
-- **Module 2 — LlamaIndex + Ollama Graph Extractor**: Extracts `Person`, `Team`, `Organization`, `Technology`, `Project`, `Decision`, `Event`, `Problem`, and `Date` entities plus typed temporal relationships (`WORKED_ON`, `PROPOSED`, `DECIDED`, `DEPENDS_ON`, `REPLACED`, `DISCUSSED`, `CAUSED`, `PARTICIPATED_IN`, `ADVOCATED_FOR`, `ARGUED_AGAINST`, `RAISED_CONCERN`, `COMMITTED_CODE`, `IMPLEMENTED`, `RESOLVED`, `EVALUATED`) using structured schemas, prompt-injection boundaries, and a deterministic fallback.
-- **Module 3 — Neo4j 5 Temporal Knowledge Graph**: Parameterized Cypher storage with uniqueness constraints, allowlisted labels/relationship types, valid-time (`valid_from`) properties, `:Timestamp` links, and a synchronized NetworkX/JSON Demo Graph mirror (`demo_mode: true`) when Neo4j is offline.
-- **Module 4 — Temporal GraphRAG Engine**: Parses entities, relationship intents, date bounds (`Q1 2023`, `between April and September 2023`, `August 2023`), relative before/after decision anchors, and multi-turn follow-up context; sorts retrieved evidence chronologically; synthesizes answers into **Confirmed Facts**, **Evidence-Supported Interpretations**, and **Unknown / Insufficient Information**; and scrubs fabricated `[source_id]` citations.
-- **Modules 5–9 — Enterprise Intelligence UI**: Next.js + Tailwind CSS + React Flow dark-navy interface featuring **Dashboard**, **AI Chat** (streaming + conversation history + Open Original Record citation jump), **Knowledge Graph**, **Timeline Explorer**, **Source Explorer** (with JSON upload), **Analytics & Community Summarization**, and **Settings**.
+```
+  [Slack Web API]   [GitHub REST API]   [Jira REST API]   [Synthetic JSON Corpus]
+         \                  |                  /                     /
+          +-----------------+-----------------+---------------------+
+                                              │
+                              [Apache Airflow DAG / FastAPI Ingest]
+                                              │
+                              [Module 1: Normalization & SHA-256 Dedup]
+                                              │
+                              [Module 2: LlamaIndex + Ollama Extractor]
+                                 (JSON schema + injection guard + fallback)
+                                              │
+                              [Module 3: Neo4j 5 Temporal Knowledge Graph]
+                                 (Valid-time, :Timestamp, Demo Graph fallback)
+                                              │
+                              [Module 4 & 9: Temporal GraphRAG Engine]
+                                 (Query Planner -> Cypher -> Synthesis -> Verifier)
+                                              │
+                              [Next.js 15 + Tailwind CSS + React Flow UI]
+```
 
-## Architecture & Documentation
+## Technology Stack
+
+- **Backend**: Python 3.11+ (verified on 3.12), FastAPI, Pydantic v2, LlamaIndex, LangChain Text Splitters, httpx
+- **Local AI**: Ollama (`llama3.2:3b` default, `llama3:instruct` compatible)
+- **Knowledge Graph**: Neo4j 5 (`neo4j` Python driver) + synchronized NetworkX/JSON Demo Graph fallback
+- **Enterprise Connectors**: Modular REST adapters for Slack Web API, GitHub REST API, and Jira Cloud / Data Center
+- **Orchestration**: Apache Airflow 2.10 (`LocalExecutor` + PostgreSQL metadata service in Docker Compose)
+- **Frontend**: Next.js 15, React 19, TypeScript, Tailwind CSS, React Flow (`@xyflow/react`), Lucide Icons
+- **Infrastructure & Testing**: Docker, Docker Compose, Pytest, Jest, Testing Library
+
+## Core Features
+
+1. **Multi-Source Ingestion & Enterprise Connectors**: Normalized adapters for Slack, GitHub, Jira, and generic JSON payloads (`UTC` normalization, ID + SHA-256 deduplication, source provenance, incremental cursors).
+2. **Temporal Entity & Relationship Extraction**: Extracts 9 entity types (`Person`, `Team`, `Organization`, `Technology`, `Project`, `Decision`, `Event`, `Problem`, `Date`) and typed relationships (`WORKED_ON`, `PROPOSED`, `DECIDED`, `DEPENDS_ON`, `REPLACED`, `DISCUSSED`, `CAUSED`, `PARTICIPATED_IN`, `ADVOCATED_FOR`, `ARGUED_AGAINST`, `RAISED_CONCERN`, `COMMITTED_CODE`, `IMPLEMENTED`, `RESOLVED`, `EVALUATED`).
+3. **Neo4j 5 Temporal Knowledge Graph**: Parameterized Cypher with strict label/relationship allowlists, valid-time properties, `:IngestionRun` & `:Investigation` persistence, plus explicit Demo Graph Mode when Neo4j is unreachable.
+4. **Temporal GraphRAG Engine**: Query planning for date ranges, quarters, months, `as of` point-in-time queries, before/after decision anchors, and pronoun follow-ups; structures answers into *Confirmed Facts*, *Evidence-Supported Interpretations*, and *Unknown / Insufficient Information* with fabricated-citation scrubbing.
+5. **7 Enterprise UI Views**: **Dashboard** (with explicit synthetic demo-data indicators), **AI Chat** (SSE streaming, session history, citation drawer), **Knowledge Graph** (React Flow interactive exploration), **Timeline Explorer**, **Source Explorer**, **Analytics & Summarization**, and **Settings** (live service probes, optional session `X-API-Key`, SaaS connector test/sync controls).
+6. **API Security & Reliability**: Optional `X-API-Key` / Bearer authentication (`hmac.compare_digest`), sliding-window rate limiter, credential masking in logs/API responses, and prompt-injection delimiters.
+
+---
+
+## Project Structure
+
+```
+ChronoGraph/
+├── airflow/
+│   ├── Dockerfile                    # Apache Airflow 2.10 image with backend PYTHONPATH
+│   ├── requirements-airflow.txt      # Backend dependencies installed into Airflow image
+│   └── dags/chronograph_ingestion_dag.py
+├── backend/
+│   ├── Dockerfile
+│   ├── docker-entrypoint.sh          # Waits for containerized Ollama when enabled
+│   ├── requirements.txt
+│   ├── app/
+│   │   ├── config.py                 # Pydantic settings & secret masking
+│   │   ├── main.py                   # FastAPI application & routes
+│   │   ├── models.py                 # Request/response schemas
+│   │   ├── security.py               # Optional X-API-Key & sliding-window rate limiter
+│   │   ├── connectors/               # Slack, GitHub, Jira REST connectors & state manager
+│   │   ├── conversations/            # Multi-turn session store
+│   │   ├── extraction/               # LlamaIndex + Ollama extractor + deterministic fallback
+│   │   ├── graph/                    # Neo4j 5 driver store, schema allowlists, demo mirror
+│   │   ├── ingestion/                # Pipeline, adapters, UTC normalizer, synthetic loaders
+│   │   ├── retrieval/                # Temporal query planner & graph retrieval
+│   │   ├── summarization/            # Community & entity summarization
+│   │   └── temporal_rag/             # Prompt framing, Ollama/heuristic synthesis, citation verifier
+│   └── tests/                        # Unit, connector, mocked/live Neo4j, Docker & API E2E tests
+├── data/
+│   ├── sample_records.json           # Core 6 synthetic migration narrative records
+│   └── samples/                      # Extended 20 synthetic Slack/GitHub/Jira forensic fixtures
+├── docs/
+│   ├── AIRFLOW.md                    # Airflow Compose & DAG guide
+│   ├── API.md                        # Endpoint & auth reference
+│   ├── ARCHITECTURE.md               # Pipeline diagram & security boundaries
+│   ├── CONNECTORS.md                 # Slack, GitHub, Jira configuration & scopes
+│   ├── DATASET.md                    # Synthetic sample corpus reference
+│   ├── DOCKER.md                     # Container stack & persistence guide
+│   └── SCHEMA.md                     # Neo4j temporal graph schema
+├── frontend/
+│   ├── Dockerfile
+│   ├── app/                          # Next.js entry page & layout
+│   ├── components/                   # Dashboard, Chat, Graph, Timeline, Sources, Analytics, Settings
+│   ├── lib/                          # API client, TypeScript DTOs, React Flow layout
+│   └── __tests__/                    # Jest + React Testing Library suite
+├── .env.example
+├── docker-compose.yml                # Core + with-ollama + with-airflow Compose profiles
+├── docker-compose.ollama.yml         # Containerized Ollama override
+└── IMPLEMENTATION_STATUS.md
+```
+
+---
+
+## Documentation Index
 
 - [Implementation Status](IMPLEMENTATION_STATUS.md)
 - [Architecture Overview](docs/ARCHITECTURE.md)
 - [Neo4j Temporal Graph Schema](docs/SCHEMA.md)
 - [REST API Reference](docs/API.md)
+- [Enterprise SaaS Connectors Guide](docs/CONNECTORS.md)
+- [Docker & Compose Deployment Guide](docs/DOCKER.md)
+- [Apache Airflow Orchestration Guide](docs/AIRFLOW.md)
 - [Sample Dataset Guide](docs/DATASET.md)
 
-## Requirements
+---
+
+## Prerequisites
 
 - **Python**: 3.11+ (verified on Python 3.12)
 - **Node.js**: 20+ (verified on Node.js v22)
-- **Ollama**: Local LLM server (verified with `llama3.2:3b` and `llama3:instruct`)
-- **Neo4j 5 / Docker Desktop**: Required for live Neo4j persistence; otherwise runs in explicit Demo Graph Mode.
+- **Ollama**: Local LLM server (`llama3.2:3b` recommended)
+- **Neo4j 5** or **Docker Desktop**: Required for live Neo4j persistence, Docker stack, and Airflow containers (optional for local Demo Graph Mode development)
 
-## Installation & Running on Windows PowerShell
+---
 
-### 1. Environment Configuration
+## Installation & Environment Setup (Windows PowerShell)
+
+### 1. Configure Environment Variables
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Default `.env` values target `OLLAMA_MODEL=llama3.2:3b` and `NEO4J_URI=bolt://localhost:7687`.
+Key variables in `.env`:
+- `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`: Neo4j 5 connection settings
+- `OLLAMA_BASE_URL`, `OLLAMA_MODEL=llama3.2:3b`, `OLLAMA_TIMEOUT_SECONDS=120`: Local Ollama configuration
+- `CHRONOGRAPH_API_KEY`: Optional secret enabling `X-API-Key` auth on mutating/admin routes (leave blank for local unauthenticated dev)
+- `RATE_LIMIT_REQUESTS_PER_MINUTE=120`: Request rate limit for query and sync endpoints
+- `SLACK_BOT_TOKEN`, `GITHUB_TOKEN`, `JIRA_BASE_URL`, `JIRA_API_TOKEN`, etc.: Optional live SaaS connector credentials (see [docs/CONNECTORS.md](docs/CONNECTORS.md))
 
 ### 2. Ollama Setup
-
-Install Ollama and pull the default local model:
 
 ```powershell
 ollama pull llama3.2:3b
 ollama list
 ```
 
-### 3. Neo4j Setup (Docker)
+---
 
-```powershell
-docker compose up -d neo4j
-```
+## Manual Startup (Windows PowerShell)
 
-If Neo4j is not running, ChronoGraph starts in Demo Graph Mode (`demo_mode: true`), clearly indicated in `/api/health` and the UI.
-
-### 4. Backend Startup
+### Backend
 
 ```powershell
 cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+# Pure-Python sqlalchemy pin avoids native extension blocks under strict Windows App Control
 pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
-OpenAPI docs: `http://localhost:8000/docs`
+Interactive OpenAPI docs: `http://localhost:8000/docs`
 
-### 5. Frontend Startup
+### Frontend
 
 In a second PowerShell terminal:
 
@@ -76,68 +170,70 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`.
+Application UI: `http://localhost:3000` (for production mode: `npm run build; npm run start`).
 
-### 6. Sample Ingestion & Example Queries
+---
+
+## Docker Compose Startup Commands
+
+Full details are documented in [docs/DOCKER.md](docs/DOCKER.md) and [docs/AIRFLOW.md](docs/AIRFLOW.md).
+
+```powershell
+# 1. Core stack (Neo4j 5 + Backend + Frontend using host Ollama)
+docker compose up --build -d
+
+# 2. Core stack + containerized Ollama
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml --profile with-ollama up --build -d
+docker compose exec ollama ollama pull llama3.2:3b
+
+# 3. Core stack + Apache Airflow (UI at http://localhost:8080)
+docker compose --profile with-airflow up --build -d
+```
+
+---
+
+## Sample Ingestion & Example Forensic Queries
+
+All prepackaged records under `data/` are labeled **synthetic demonstration fixtures** (`synthetic: true`).
 
 ```powershell
 # Ingest the 26 synthetic sample records (Slack, GitHub, Jira)
 Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/ingest/sample?extraction_mode=heuristic"
 
-# Ask a temporal forensic question
-$body = @{ question = "Why did the company migrate from AWS to GCP?" } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentType "application/json" -Body $body
+# Ask causal, entity, and temporal queries
+$q1 = @{ question = "Why did the company migrate from AWS to GCP?" } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentType "application/json" -Body $q1
+
+$q2 = @{ question = "What concerns were raised before the decision?" } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentType "application/json" -Body $q2
+
+$q3 = @{ question = "What was the historical state of the project as of 2023-07-01?" } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentType "application/json" -Body $q3
 ```
 
-## Docker Compose Deployment
+---
+
+## Testing Instructions
 
 ```powershell
-docker compose up --build
-```
-
-- Frontend UI: `http://localhost:3000`
-- Backend API: `http://localhost:8000/docs`
-- Neo4j Browser: `http://localhost:7474`
-
-### Running with Containerized Ollama (`with-ollama` profile)
-
-Start the full stack including the `ollama` container:
-
-```powershell
-docker compose --profile with-ollama up --build -d
-```
-
-Or use the explicit override file (which enforces `depends_on: ollama: condition: service_healthy` at the Compose level):
-
-```powershell
-docker compose -f docker-compose.yml -f docker-compose.ollama.yml up --build -d
-```
-
-When the `ollama` service is active on the Compose network, `backend/docker-entrypoint.sh` automatically configures `OLLAMA_BASE_URL=http://ollama:11434` and waits for Ollama readiness before starting FastAPI.
-
-Pull the required local model into the running `ollama` container (first run only, persisted in the `ollama_data` volume):
-
-```powershell
-docker compose exec ollama ollama pull llama3.2:3b
-docker compose exec ollama ollama list
-```
-
-## Testing
-
-```powershell
-# Backend unit, security, Docker config, and API integration tests
+# Backend tests (ingestion, extractors, mocked connectors, mocked & conditional live Neo4j, API E2E, Docker config)
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 
-# Frontend TypeScript check, Jest tests, and production build
+# Optional: Enable live SaaS credential checks (only when real tokens are configured in environment)
+# $env:RUN_LIVE_SAAS_TESTS = "1"; .\.venv\Scripts\python.exe -m pytest tests/test_connectors.py -v
+
+# Frontend TypeScript check, Jest tests, and Next.js production build
 cd ..\frontend
 npm run typecheck
 npm test
 npm run build
 ```
 
+---
+
 ## Known Limitations
 
-- **Neo4j & Docker on Windows Host**: On hosts without Docker Desktop or a local Neo4j 5 service, live Neo4j persistence and container builds are unverified at runtime (`demo_mode: true` executes against the synchronized NetworkX/JSON store while Neo4j Cypher statements are verified via mock driver unit tests).
-- **Windows Application Control**: Native Cython/N-API addons (`sqlalchemy 2.1.x` `_cache_key_cy` and `vitest`'s `rollup.win32-x64-msvc.node`) are blocked by Windows Application Control policies, so `backend/requirements.txt` pins pure-Python-compatible `sqlalchemy>=2.0.36,<2.1.0` (`--no-binary sqlalchemy`) and the frontend uses `jest` + `ts-jest`.
-- **Airflow Orchestration**: `airflow/dags/chronograph_ingestion_dag.py` schedules **synthetic sample dataset** ingestion (`data/sample_records.json` and `data/samples/*.json`) with provenance preservation and incremental deduplication. Live Slack/GitHub/Jira API polling connectors are not implemented; full Airflow scheduler execution is intended for Linux/Docker environments.
+- **Infrastructure Availability on Windows Workstations Without Docker / Neo4j**: When Docker Desktop or a local Neo4j 5 server is not installed, live container builds, Airflow scheduler runtime execution, and live Neo4j Bolt persistence (`tests/test_neo4j_live.py`) cannot execute and remain `BLOCKED` on that host; the backend automatically enters **Demo Graph Mode** (`demo_mode: true`) backed by the synchronized NetworkX/JSON store.
+- **Enterprise SaaS Connectors Require Real Tokens**: `SlackConnector`, `GitHubConnector`, and `JiraConnector` are verified via `httpx.MockTransport` tests. Live workspace synchronization requires valid credentials in `.env` and cannot run without external account tokens.
+- **Windows Application Control Compatibility**: Native Cython/N-API addons (`sqlalchemy 2.1.x` `_cache_key_cy` and `vitest`'s `rollup.win32-x64-msvc.node`) are blocked under strict Windows Application Control policies; `backend/requirements.txt` pins `sqlalchemy>=2.0.36,<2.1.0` (`--no-binary sqlalchemy`), and the frontend runs tests via `jest` + `ts-jest`.

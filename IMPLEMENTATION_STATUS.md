@@ -2,25 +2,25 @@
 
 Status legend:
 - `COMPLETE` — implemented and verified at the appropriate test/runtime level
-- `IMPLEMENTED` — code exists and unit-tested, but live external runtime verification is incomplete
+- `IMPLEMENTED` — code exists and unit-tested, but live external runtime/account verification is incomplete
 - `PARTIAL` — some functionality is missing
-- `BLOCKED` — external infrastructure prevents live runtime verification
+- `BLOCKED` — external infrastructure prevents live runtime verification on this host
 - `NOT STARTED` — not implemented
 
 ## Detailed Module Status
 
 | Module / Component | Status | Verification Evidence |
 | --- | --- | --- |
-| Phase 1 — Codebase Audit, Config & Security Review | COMPLETE | Audited all modules, masked secrets in `/api/settings` & `connection_error`, `.env` excluded in `.gitignore` |
+| Phase 1 — Codebase Audit, Config & Security Review | COMPLETE | Audited all modules; optional `X-API-Key` auth (`hmac.compare_digest`), sliding-window rate limiting (`backend/app/security.py`), credential redaction in `/api/settings`, `/api/connectors`, and `ConnectorError`; `.env` excluded in `.gitignore` |
 | Phase 2 — Data Ingestion Pipeline (JSON Files, Native Export Schemas) | COMPLETE | Verified via `test_ingestion.py` (UTC normalization, SHA-256 dedup, error reporting, synthetic labeling) & live API |
-| Phase 2 — Live Slack / GitHub / Jira API Connectors | NOT STARTED | Only local JSON / exported payload ingestion is implemented; live SaaS API polling is not implemented |
-| Phase 2 — Apache Airflow Sample Ingestion DAG | IMPLEMENTED | DAG structure, incremental deduplication, and full metadata/provenance persistence verified via task execution tests in `test_ingestion.py`; live Airflow scheduler requires Linux/Docker |
-| Phase 2 — AI Entity & Relationship Extraction (LlamaIndex + Ollama + Fallback) | COMPLETE | Verified via `test_extractor.py` (9 entity types, 19 relation types, malformed JSON recovery, injection guard) & live `llama3.2:3b` ingestion |
-| Phase 3 — Neo4j 5 Temporal Knowledge Graph | BLOCKED | Cypher schema, idempotent `MERGE`, valid-time, provenance, query scoring, and `:IngestionRun`/`:Investigation` persistence verified via mocked Neo4j driver (`test_graph_store.py`); real Neo4j 5 instance not available on this host |
-| Phase 3 — Synchronized Demo Graph Mirror | COMPLETE | Verified via `test_graph_store.py` & live E2E run (`demo_mode: true`) |
-| Phase 4 — Temporal GraphRAG & Query Planner | COMPLETE | Verified via `test_rag_and_api.py` (month/quarter/between/before/after decision anchors, follow-up coreference, unanswerable queries) & live `llama3.2:3b` query |
+| Phase 2 — Enterprise SaaS Connectors (Slack, GitHub, Jira) | IMPLEMENTED | Implemented real adapters (`SlackConnector`, `GitHubConnector`, `JiraConnector`, `ConnectorManager`, `/api/connectors*`) with pagination, threads/PR reviews/ADF/changelog transitions, 429 retry, and persistent cursors; unit-tested via `httpx.MockTransport` (`test_connectors.py`), while live workspace runs are skipped (`NOT CONFIGURED`) without real Slack/GitHub/Jira tokens |
+| Phase 2 — Apache Airflow Sample + Connector Orchestration | BLOCKED | `airflow/Dockerfile`, `docker-compose.yml` (`with-airflow` profile), DAG task logs/failure callback, provenance persistence, incremental dedup, and `task_sync_configured_connectors` verified via `test_ingestion.py`; live Airflow scheduler/webserver execution requires Linux/Docker (`docker` unavailable on Windows host) |
+| Phase 2 — AI Entity & Relationship Extraction (LlamaIndex + Ollama + Fallback) | COMPLETE | Verified via `test_extractor.py` (9 entity types, 15+ typed relations, malformed JSON recovery, injection guard) |
+| Phase 3 — Neo4j 5 Temporal Knowledge Graph | BLOCKED | Parameterized Cypher schema, idempotent `MERGE`, valid-time, provenance, query scoring, and `:IngestionRun`/`:Investigation` persistence verified via mocked Neo4j driver (`test_graph_store.py`); real Neo4j 5 integration suite (`test_neo4j_live.py`) is implemented and skips cleanly because no Neo4j 5 service is running on this host |
+| Phase 3 — Synchronized Demo Graph Mirror | COMPLETE | Verified via `test_graph_store.py` & live E2E run (`demo_mode: true`, tracks `synthetic_records`) |
+| Phase 4 — Temporal GraphRAG & Query Planner | COMPLETE | Verified via `test_rag_and_api.py` (month/quarter/between/`as of` point-in-time/before-after decision anchors, follow-up coreference, unanswerable queries) & live Ollama (`llama3.2:3b`) query |
 | Phase 5 — Citation Verification & Conversations | COMPLETE | Verified via `test_rag_and_api.py` (`[source_id=...]` normalization, fabricated citation removal, persistent sessions) & live E2E run |
-| Phase 6 — Frontend 7 Views & React Flow | COMPLETE | Verified via `tsc --noEmit`, `jest`, `next build`, and live `next start` HTTP 200 |
-| Phase 7 — Automated & Live E2E Integration Tests | COMPLETE | Backend pytest suite, frontend Jest suite, and live FastAPI + Next.js + Ollama (`llama3.2:3b`) E2E check |
-| Phase 8 — Docker & Compose Deployment | BLOCKED | `docker-compose.yml`, `docker-compose.ollama.yml`, `backend/docker-entrypoint.sh`, and Dockerfiles validated in `test_docker_config.py`; `docker` is not installed on this Windows host |
-| Phase 9 — Documentation & Git Repository | COMPLETE | Updated `README.md`, `docs/*`, `IMPLEMENTATION_STATUS.md`, and preserved Git history cleanly |
+| Phase 6 — Frontend 7 Views, Connectors UI & Demo Labeling | COMPLETE | Verified via `tsc --noEmit`, Jest (`chronograph.test.tsx`), `next build`, and live `next start` HTTP 200; includes synthetic corpus indicator and interactive Settings SaaS connector panel |
+| Phase 7 — Automated & Live E2E Integration Tests | COMPLETE | Backend pytest suite (`21 passed, 4 skipped`), frontend Jest suite (`2 passed`), `tsc --noEmit`, `next build`, and live `uvicorn` + `next start` + `ollama (llama3.2:3b)` E2E verification |
+| Phase 8 — Docker & Compose Deployment | BLOCKED | `docker-compose.yml`, `docker-compose.ollama.yml`, `backend/docker-entrypoint.sh`, `backend/Dockerfile`, `frontend/Dockerfile`, `airflow/Dockerfile`, healthchecks, and volume definitions validated in `test_docker_config.py`; live `docker compose up --build` is blocked because `docker` is not installed on this Windows host |
+| Phase 9 — Documentation & Git Repository | COMPLETE | Updated `README.md`, `docs/*` (including `DOCKER.md`, `AIRFLOW.md`, `CONNECTORS.md`), and `IMPLEMENTATION_STATUS.md`; verified `.gitignore` & clean Git diff for publication to `origin/main` |
