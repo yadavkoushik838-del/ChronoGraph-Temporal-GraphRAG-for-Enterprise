@@ -1,0 +1,14 @@
+.env
+.venv/
+backend/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.next/
+node_modules/
+.DS_Store
+.chronograph_state/
+backend/.chronograph_state/
+coverage/
+*.log
+*.tsbuildinfo

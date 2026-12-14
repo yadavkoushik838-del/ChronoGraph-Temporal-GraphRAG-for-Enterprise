@@ -1,0 +1,21 @@
+[
+  {
+    "id": "jira-290",
+    "source": "jira",
+    "issue_key": "MIG-290",
+    "issue_type": "Decision",
+    "status": "Approved",
+    "reporter": "Maya",
+    "team": "Engineering Leadership",
+    "timestamp": "2023-09-01T10:00:00Z",
+    "summary": "Formalize GCP Phase 1 Migration Runbook for Payments API",
+    "description": "Engineering Leadership approved the Phase 1 Payments API runbook depending on Terraform GKE modules and Cloud SQL PostgreSQL.",
+    "comments": [
+      {
+        "author": "Priya",
+        "timestamp": "2023-09-01T14:30:00Z",
+        "body": "Security Team verified KMS key rotation policy before production deployment."
+      }
+    ]
+  }
+]

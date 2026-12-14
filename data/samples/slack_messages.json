@@ -1,0 +1,32 @@
+[
+  {
+    "id": "slack-101",
+    "source": "slack",
+    "channel": "#platform-architecture",
+    "thread_ts": "1673517600.000100",
+    "user": "Alice",
+    "team": "Platform Team",
+    "timestamp": "2023-01-12T10:00:00Z",
+    "text": "Alice raised concerns about rising AWS infrastructure costs during the platform review, citing 42% YoY NAT Gateway growth."
+  },
+  {
+    "id": "slack-102",
+    "source": "slack",
+    "channel": "#cloud-migration",
+    "thread_ts": "1683814800.000200",
+    "user": "Marcus",
+    "team": "SRE Team",
+    "timestamp": "2023-05-11T14:20:00Z",
+    "text": "Marcus noted that Kubernetes multi-region failover on GKE requires Terraform state locking in GCS before cutover."
+  },
+  {
+    "id": "slack-103",
+    "source": "slack",
+    "channel": "#data-engineering",
+    "thread_ts": "1701943200.000300",
+    "user": "Elena",
+    "team": "Data Platform Team",
+    "timestamp": "2023-12-07T10:00:00Z",
+    "text": "Elena discussed replacing manual post-mortem spreadsheets with Neo4j and FastAPI forensics tooling."
+  }
+]

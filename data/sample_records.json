@@ -1,0 +1,188 @@
+[
+  {
+    "id": "slack-001",
+    "source": "slack",
+    "timestamp": "2023-01-12T10:00:00Z",
+    "author": "Alice",
+    "team": "Platform Team",
+    "channel": "#platform-architecture",
+    "text": "Alice raised concerns about rising AWS infrastructure costs during the platform review."
+  },
+  {
+    "id": "slack-002",
+    "source": "slack",
+    "timestamp": "2023-03-04T09:30:00Z",
+    "author": "Bob",
+    "team": "Infrastructure Team",
+    "channel": "#platform-architecture",
+    "text": "Bob proposed evaluating GCP as an alternative to AWS for the next platform cycle."
+  },
+  {
+    "id": "slack-003",
+    "source": "slack",
+    "timestamp": "2023-03-19T15:10:00Z",
+    "author": "Priya",
+    "team": "Security Team",
+    "channel": "#security-review",
+    "text": "Priya argued against rushing a GCP migration before IAM audit trails and SOC2 VPC service controls were verified."
+  },
+  {
+    "id": "jira-188",
+    "source": "jira",
+    "timestamp": "2023-04-03T11:25:00Z",
+    "author": "Marcus",
+    "team": "SRE Team",
+    "project_key": "INFRA-188",
+    "text": "SRE Team logged recurring AWS us-east-1 NAT Gateway egress spikes and EKS control-plane throttling impacting Payments API latency."
+  },
+  {
+    "id": "github-pr-014",
+    "source": "github",
+    "timestamp": "2023-04-18T14:15:00Z",
+    "author": "Chen",
+    "team": "Platform Team",
+    "repo": "platform-infra",
+    "pr_number": 14,
+    "text": "Chen opened a proof-of-concept PR comparing AWS and GCP deployment configuration."
+  },
+  {
+    "id": "github-commit-9a41f",
+    "source": "github",
+    "timestamp": "2023-05-09T17:40:00Z",
+    "author": "Chen",
+    "team": "Platform Team",
+    "repo": "platform-infra",
+    "commit_sha": "9a41f82",
+    "text": "Chen committed Terraform and Kubernetes benchmark harnesses comparing EKS against GKE Autopilot and Cloud SQL PostgreSQL."
+  },
+  {
+    "id": "jira-203",
+    "source": "jira",
+    "timestamp": "2023-06-02T11:00:00Z",
+    "author": "Maya",
+    "team": "Engineering Leadership",
+    "project_key": "ARCH-203",
+    "text": "The engineering team recorded scalability, migration effort, and operational cost as evaluation criteria."
+  },
+  {
+    "id": "slack-006",
+    "source": "slack",
+    "timestamp": "2023-06-21T13:15:00Z",
+    "author": "Priya",
+    "team": "Security Team",
+    "channel": "#security-review",
+    "text": "Priya confirmed that GCP Workload Identity and KMS audit logs satisfied SOC2 compliance requirements for Payments API."
+  },
+  {
+    "id": "jira-245",
+    "source": "jira",
+    "timestamp": "2023-07-14T10:30:00Z",
+    "author": "Marcus",
+    "team": "SRE Team",
+    "project_key": "ARCH-245",
+    "text": "Benchmark report showed GKE Autopilot reduced projected monthly compute and egress costs by 34 percent compared to AWS EKS."
+  },
+  {
+    "id": "slack-009",
+    "source": "slack",
+    "timestamp": "2023-08-21T16:45:00Z",
+    "author": "Maya",
+    "team": "Engineering Leadership",
+    "channel": "#architecture-board",
+    "text": "Maya recommended proceeding with a staged GCP migration after the evaluation."
+  },
+  {
+    "id": "jira-270",
+    "source": "jira",
+    "timestamp": "2023-08-28T09:00:00Z",
+    "author": "Maya",
+    "team": "Engineering Leadership",
+    "project_key": "DEC-2023-08",
+    "text": "Architecture Review Board decided to migrate Payments API and Analytics Pipeline from AWS to GCP in three staged phases."
+  },
+  {
+    "id": "github-pr-031",
+    "source": "github",
+    "timestamp": "2023-09-10T12:20:00Z",
+    "author": "Chen",
+    "team": "Platform Team",
+    "repo": "platform-infra",
+    "pr_number": 31,
+    "text": "Chen implemented the first GCP deployment changes and merged the migration preparation PR."
+  },
+  {
+    "id": "github-pr-048",
+    "source": "github",
+    "timestamp": "2023-10-05T18:05:00Z",
+    "author": "Elena",
+    "team": "Data Platform Team",
+    "repo": "analytics-pipeline",
+    "pr_number": 48,
+    "text": "Elena implemented Cloud SQL PostgreSQL replication and dual-write sync for the Analytics Pipeline migration from AWS RDS."
+  },
+  {
+    "id": "slack-014",
+    "source": "slack",
+    "timestamp": "2023-10-19T08:50:00Z",
+    "author": "Bob",
+    "team": "Infrastructure Team",
+    "channel": "#cloud-migration",
+    "text": "Bob reported that staging traffic on GKE handled 2.4x peak load with zero pod eviction events."
+  },
+  {
+    "id": "jira-312",
+    "source": "jira",
+    "timestamp": "2023-11-08T04:15:00Z",
+    "author": "Marcus",
+    "team": "SRE Team",
+    "project_key": "OPS-312",
+    "text": "Post-cutover incident: Payments API experienced PostgreSQL connection pool exhaustion after Phase 1 GCP traffic shift."
+  },
+  {
+    "id": "github-commit-c71b2",
+    "source": "github",
+    "timestamp": "2023-11-08T06:40:00Z",
+    "author": "Elena",
+    "team": "Data Platform Team",
+    "repo": "payments-api",
+    "commit_sha": "c71b204",
+    "text": "Elena fixed PgBouncer pool saturation in Payments API and added automated failover alerts in Prometheus."
+  },
+  {
+    "id": "slack-019",
+    "source": "slack",
+    "timestamp": "2023-12-04T15:30:00Z",
+    "author": "Alice",
+    "team": "Platform Team",
+    "channel": "#platform-architecture",
+    "text": "Alice confirmed Q4 AWS spend dropped 68 percent following the Payments API and Analytics Pipeline cutover to GCP."
+  },
+  {
+    "id": "jira-360",
+    "source": "jira",
+    "timestamp": "2024-01-18T11:20:00Z",
+    "author": "Priya",
+    "team": "Security Team",
+    "project_key": "SEC-360",
+    "text": "Security Team completed post-migration SOC2 Type II audit on GCP with zero critical findings and deprecated legacy AWS IAM roles."
+  },
+  {
+    "id": "github-pr-079",
+    "source": "github",
+    "timestamp": "2024-02-07T14:55:00Z",
+    "author": "Chen",
+    "team": "Platform Team",
+    "repo": "chronograph-forensics",
+    "pr_number": 79,
+    "text": "Chen integrated Neo4j temporal tracking and Ollama LLM extraction into ChronoGraph for engineering decision auditing."
+  },
+  {
+    "id": "slack-025",
+    "source": "slack",
+    "timestamp": "2024-03-02T10:15:00Z",
+    "author": "Maya",
+    "team": "Engineering Leadership",
+    "channel": "#architecture-board",
+    "text": "Maya approved decommissioning the remaining AWS EKS clusters after the Q1 2024 reliability review."
+  }
+]

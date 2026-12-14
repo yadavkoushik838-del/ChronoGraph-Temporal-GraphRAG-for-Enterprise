@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal
+
+from dotenv import load_dotenv
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_APP_DIR = Path(__file__).resolve().parent
+_BACKEND_DIR = _APP_DIR.parent
+_PROJECT_DIR = _BACKEND_DIR.parent
+
+for _env_candidate in (_PROJECT_DIR / ".env", _BACKEND_DIR / ".env"):
+    if _env_candidate.exists():
+        load_dotenv(_env_candidate, override=False)
+
+
+def _resolve_default_data_dir() -> str:
+    env_dir = os.getenv("DATA_DIR")
+    if env_dir:
+        return os.path.abspath(env_dir)
+    for candidate in (_PROJECT_DIR / "data", _BACKEND_DIR / "data", Path("/app/data")):
+        if candidate.exists():
+            return str(candidate.resolve())
+    return str((_PROJECT_DIR / "data").resolve())
+
+
+def _resolve_default_storage_dir() -> str:
+    env_dir = os.getenv("CHRONOGRAPH_STORAGE_DIR")
+    if env_dir:
+        path = Path(env_dir)
+        if not path.is_absolute():
+            path = _BACKEND_DIR / path
+        return str(path.resolve())
+    return str((_BACKEND_DIR / ".chronograph_state").resolve())
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(extra="ignore")
+
+    app_name: str = "ChronoGraph API"
+    app_version: str = "1.0.0"
+    app_env: str = Field(default="development")
+
+    neo4j_uri: str = Field(default="bolt://localhost:7687")
+    neo4j_username: str = Field(default="neo4j")
+    neo4j_password: str = Field(default="chronograph_dev_password")
+
+    ollama_base_url: str = Field(default="http://localhost:11434")
+    ollama_model: str = Field(default="llama3.2:3b")
+    ollama_timeout_seconds: float = Field(default=120.0)
+
+    extraction_mode: Literal["auto", "ollama", "heuristic"] = Field(default="auto")
+    synthesis_mode: Literal["auto", "ollama", "heuristic"] = Field(default="auto")
+
+    cors_origins_raw: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        validation_alias="CORS_ORIGINS",
+    )
+
+    data_dir: str = Field(default_factory=_resolve_default_data_dir)
+    storage_dir: str = Field(default_factory=_resolve_default_storage_dir)
+
+    @property
+    def cors_origins(self) -> list[str]:
+        origins = [item.strip() for item in self.cors_origins_raw.split(",") if item.strip()]
+        return origins or ["http://localhost:3000"]
+
+    def public_summary(self) -> dict:
+        return {
+            "app_name": self.app_name,
+            "app_version": self.app_version,
+            "app_env": self.app_env,
+            "neo4j_uri": self.neo4j_uri,
+            "neo4j_username": self.neo4j_username,
+            "neo4j_password_configured": bool(self.neo4j_password),
+            "ollama_base_url": self.ollama_base_url,
+            "ollama_model": self.ollama_model,
+            "ollama_timeout_seconds": self.ollama_timeout_seconds,
+            "extraction_mode": self.extraction_mode,
+            "synthesis_mode": self.synthesis_mode,
+            "cors_origins": self.cors_origins,
+            "data_dir": self.data_dir,
+        }
+
+
+settings = Settings()
+
+# Backwards-compatible module exports
+NEO4J_URI = settings.neo4j_uri
+NEO4J_USERNAME = settings.neo4j_username
+NEO4J_PASSWORD = settings.neo4j_password
+DATA_DIR = settings.data_dir
