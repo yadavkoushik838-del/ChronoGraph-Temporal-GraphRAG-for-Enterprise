@@ -244,3 +244,73 @@ def test_api_end_to_end_workflow(tmp_path):
         assert ok_auth.status_code == 200
     finally:
         settings.chronograph_api_key = orig_api_key
+
+
+def test_health_and_readiness_endpoints_and_ollama_probe_fallback():
+    import httpx
+    from app.extraction.ollama_client import OllamaClientManager
+
+    # 1. Verify OllamaClientManager localhost -> 127.0.0.1 IPv4 fallback without hiding true downtime
+    calls: list[str] = []
+
+    def handler_fallback(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.url.host == "localhost":
+            raise httpx.ConnectTimeout("simulated IPv6 ::1 timeout", request=request)
+        return httpx.Response(200, json={"models": [{"name": "llama3.2:3b"}]})
+
+    mgr = OllamaClientManager(
+        base_url="http://localhost:11434",
+        model="llama3.2:3b",
+        transport=httpx.MockTransport(handler_fallback),
+    )
+    probe = mgr.check_health()
+    assert probe["available"] is True
+    assert probe["ready"] is True
+    assert probe["active_model"] == "llama3.2:3b"
+    assert any("127.0.0.1:11434" in u for u in calls)
+
+    # Empty pulled models -> available=True, ready=False
+    empty_mgr = OllamaClientManager(
+        base_url="http://127.0.0.1:11434",
+        model="llama3.2:3b",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"models": []})),
+    )
+    empty_probe = empty_mgr.check_health()
+    assert empty_probe["available"] is True
+    assert empty_probe["ready"] is False
+    assert empty_probe["active_model"] is None
+
+    # Down Ollama -> available=False, ready=False with non-empty error
+    down_mgr = OllamaClientManager(
+        base_url="http://127.0.0.1:11434",
+        model="llama3.2:3b",
+        transport=httpx.MockTransport(
+            lambda req: (_ for _ in ()).throw(httpx.ConnectError("connection refused", request=req))
+        ),
+    )
+    down_probe = down_mgr.check_health()
+    assert down_probe["available"] is False
+    assert down_probe["ready"] is False
+    assert down_probe["error"]
+
+    # 2. Verify /api/health and /api/ready structure and status codes
+    client = TestClient(app)
+    health_data = client.get("/api/health").json()
+    assert health_data["status"] == "ok"
+    assert health_data["backend"]["available"] is True
+    assert "storage_mode" in health_data
+    assert "neo4j" in health_data
+    assert "ollama" in health_data and "ready" in health_data["ollama"]
+    assert set(health_data["connectors_configured"].keys()) == {"slack", "github", "jira"}
+
+    ready_strict = client.get("/api/ready")
+    ready_payload = ready_strict.json()
+    if ready_payload["ready"]:
+        assert ready_strict.status_code == 200
+    else:
+        assert ready_strict.status_code == 503
+        assert len(ready_payload["blockers"]) >= 1
+
+    ready_demo = client.get("/api/ready?allow_demo=true")
+    assert ready_demo.status_code == 200

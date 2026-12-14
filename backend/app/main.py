@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
@@ -136,23 +136,77 @@ def _ingest_raw_batch(
     )
 
 
-@app.get("/api/health")
-def health() -> dict[str, Any]:
-    ollama_ok, active_model, available_models, ollama_error = ollama_manager.resolve_active_model()
+def _build_health_report(*, force_neo4j_probe: bool = False) -> dict[str, Any]:
+    neo4j_status = store.check_health(
+        attempt_reconnect=True,
+        min_retry_interval=0.0 if force_neo4j_probe else 10.0,
+    )
+    ollama_status = ollama_manager.check_health()
+    connector_statuses = connector_manager.list_statuses()
     analytics = store.get_analytics()
+
+    neo4j_ok = bool(neo4j_status["available"])
+    ollama_ok = bool(ollama_status["available"])
+    ollama_ready = bool(ollama_status["ready"])
+    ready = bool(neo4j_ok and ollama_ready)
+
+    blockers: list[str] = []
+    if not neo4j_ok:
+        blockers.append("neo4j_unavailable")
+    if not ollama_ok:
+        blockers.append("ollama_unavailable")
+    elif not ollama_ready:
+        blockers.append("ollama_model_missing")
+
     return {
         "status": "ok",
-        "neo4j_available": store.available,
-        "neo4j_error": None if store.available else store.connection_error,
-        "demo_mode": not store.available,
+        "readiness_status": "ready" if ready else "degraded",
+        "ready": ready,
+        "blockers": blockers,
+        "backend": {
+            "available": True,
+            "version": settings.app_version,
+            "env": settings.app_env,
+            "api_auth_enabled": bool(settings.chronograph_api_key.strip()),
+            "rate_limit_requests_per_minute": settings.rate_limit_requests_per_minute,
+        },
+        "neo4j_available": neo4j_ok,
+        "neo4j_error": neo4j_status["error"],
+        "neo4j": neo4j_status,
+        "demo_mode": not neo4j_ok,
+        "storage_mode": neo4j_status["mode"],
         "ollama_available": ollama_ok,
-        "ollama_model": active_model,
-        "ollama_models": available_models,
-        "ollama_error": ollama_error,
+        "ollama_ready": ollama_ready,
+        "ollama_model": ollama_status["active_model"],
+        "ollama_models": ollama_status["models"],
+        "ollama_error": ollama_status["error"],
+        "ollama": ollama_status,
+        "connectors": connector_statuses,
+        "connectors_configured": {
+            c["provider"]: bool(c["configured"]) for c in connector_statuses
+        },
         "extraction_mode": settings.extraction_mode,
         "synthesis_mode": settings.synthesis_mode,
         "totals": analytics["totals"],
     }
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return _build_health_report(force_neo4j_probe=False)
+
+
+@app.get("/api/ready")
+def readiness(
+    allow_demo: bool = Query(
+        default=False,
+        description="Return HTTP 200 when operating in demo mode instead of HTTP 503",
+    ),
+) -> Any:
+    report = _build_health_report(force_neo4j_probe=True)
+    if report["ready"] or allow_demo:
+        return report
+    return JSONResponse(status_code=503, content=report)
 
 
 @app.post(
@@ -534,17 +588,19 @@ def summarize_scope(request: SummarizeRequest) -> SummarizeResponse:
 
 @app.get("/api/settings")
 def get_settings() -> dict[str, Any]:
-    ollama_ok, active_model, models, ollama_error = ollama_manager.resolve_active_model()
+    neo4j_status = store.check_health(attempt_reconnect=False)
+    ollama_status = ollama_manager.check_health()
     return {
         "config": settings.public_summary(),
         "status": {
-            "neo4j_available": store.available,
-            "neo4j_error": None if store.available else store.connection_error,
-            "demo_mode": not store.available,
-            "ollama_available": ollama_ok,
-            "active_ollama_model": active_model,
-            "available_ollama_models": models,
-            "ollama_error": ollama_error,
+            "neo4j_available": neo4j_status["available"],
+            "neo4j_error": neo4j_status["error"],
+            "demo_mode": not neo4j_status["available"],
+            "ollama_available": ollama_status["available"],
+            "ollama_ready": ollama_status["ready"],
+            "active_ollama_model": ollama_status["active_model"],
+            "available_ollama_models": ollama_status["models"],
+            "ollama_error": ollama_status["error"],
         },
     }
 

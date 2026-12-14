@@ -9,13 +9,19 @@ export type NavSection =
 
 export interface HealthStatus {
   status: string;
+  readiness_status?: string;
+  ready?: boolean;
+  blockers?: string[];
   neo4j_available: boolean;
   neo4j_error: string | null;
   demo_mode: boolean;
+  storage_mode?: "neo4j" | "demo_in_memory" | string;
   ollama_available: boolean;
+  ollama_ready?: boolean;
   ollama_model: string | null;
   ollama_models: string[];
   ollama_error: string | null;
+  connectors_configured?: Record<string, boolean>;
   extraction_mode: string;
   synthesis_mode: string;
   totals: {

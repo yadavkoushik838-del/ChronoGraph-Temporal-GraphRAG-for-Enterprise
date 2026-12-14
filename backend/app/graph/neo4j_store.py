@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,8 @@ class GraphStore:
         state_root = Path(storage_dir or settings.storage_dir)
         self.local_store = LocalGraphStore(state_file=state_root / "graph_state.json")
         self.driver = driver
+        self._injected_driver = driver is not None
+        self._last_connect_attempt = 0.0
         self.connection_error: str | None = None
 
         if self.driver is None:
@@ -50,8 +53,13 @@ class GraphStore:
                 logger.warning("Failed ensuring Neo4j schema on injected driver: %s", exc)
 
     def _connect(self) -> None:
+        self._last_connect_attempt = time.monotonic()
         try:
-            drv = GraphDatabase.driver(self.uri, auth=(self.username, self.password))
+            drv = GraphDatabase.driver(
+                self.uri,
+                auth=(self.username, self.password),
+                connection_timeout=1.2,
+            )
             drv.verify_connectivity()
             self.driver = drv
             self.connection_error = None
@@ -62,6 +70,42 @@ class GraphStore:
             if self.password:
                 msg = msg.replace(self.password, "***")
             self.connection_error = msg
+
+    def check_health(
+        self,
+        *,
+        attempt_reconnect: bool = False,
+        min_retry_interval: float = 10.0,
+    ) -> dict[str, Any]:
+        """Verify live Neo4j Bolt connectivity without returning stale status or breaking mocks."""
+        if self.driver is not None and not self._injected_driver:
+            verify_fn = getattr(self.driver, "verify_connectivity", None)
+            if callable(verify_fn):
+                try:
+                    verify_fn()
+                    self.connection_error = None
+                except Exception as exc:
+                    msg = str(exc)
+                    if self.password:
+                        msg = msg.replace(self.password, "***")
+                    self.close()
+                    self.connection_error = msg
+
+        if (
+            self.driver is None
+            and attempt_reconnect
+            and not self._injected_driver
+            and (min_retry_interval <= 0 or (time.monotonic() - self._last_connect_attempt) >= min_retry_interval)
+        ):
+            self._connect()
+
+        ok = self.available
+        return {
+            "available": ok,
+            "uri": self.uri,
+            "mode": "neo4j" if ok else "demo_in_memory",
+            "error": None if ok else self.connection_error,
+        }
 
     def reconnect(self) -> bool:
         self.close()
