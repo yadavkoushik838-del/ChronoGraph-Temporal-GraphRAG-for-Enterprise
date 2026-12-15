@@ -2,11 +2,16 @@ services:
   neo4j:
     image: neo4j:5
     container_name: chronograph-neo4j
+    restart: unless-stopped
+    mem_limit: 1g
     environment:
       NEO4J_AUTH: ${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:-chronograph_dev_password}
+      NEO4J_server_memory_heap_initial__size: ${NEO4J_HEAP_INITIAL:-256m}
+      NEO4J_server_memory_heap_max__size: ${NEO4J_HEAP_MAX:-512m}
+      NEO4J_server_memory_pagecache_size: ${NEO4J_PAGECACHE_SIZE:-256m}
     ports:
-      - "7474:7474"
-      - "7687:7687"
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${NEO4J_HTTP_PORT:-7474}:7474"
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${NEO4J_BOLT_PORT:-7687}:7687"
     volumes:
       - neo4j_data:/data
     healthcheck:
@@ -14,13 +19,15 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
-      start_period: 15s
+      start_period: 20s
 
   backend:
     build:
       context: .
       dockerfile: backend/Dockerfile
     container_name: chronograph-backend
+    restart: unless-stopped
+    mem_limit: 1536m
     env_file:
       - .env
     environment:
@@ -31,7 +38,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "8000:8000"
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${BACKEND_PORT:-8000}:8000"
     volumes:
       - backend_state:/app/state
     healthcheck:
@@ -51,10 +58,12 @@ services:
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     container_name: chronograph-frontend
+    restart: unless-stopped
+    mem_limit: 768m
     environment:
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     ports:
-      - "3000:3000"
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://localhost:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
       interval: 15s
@@ -68,9 +77,10 @@ services:
   ollama:
     image: ollama/ollama:latest
     container_name: chronograph-ollama
+    restart: unless-stopped
     profiles: ["with-ollama"]
     ports:
-      - "11434:11434"
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${OLLAMA_PORT:-11434}:11434"
     volumes:
       - ollama_data:/root/.ollama
     healthcheck:
@@ -83,7 +93,9 @@ services:
   airflow-postgres:
     image: postgres:15-alpine
     container_name: chronograph-airflow-db
+    restart: unless-stopped
     profiles: ["with-airflow"]
+    mem_limit: 512m
     environment:
       POSTGRES_USER: ${AIRFLOW_DB_USER:-airflow}
       POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:-airflow_dev_password}
@@ -102,6 +114,7 @@ services:
       dockerfile: airflow/Dockerfile
     container_name: chronograph-airflow-init
     profiles: ["with-airflow"]
+    mem_limit: 1g
     environment:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:-airflow_dev_password}@airflow-postgres:5432/${AIRFLOW_DB_NAME:-airflow}
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
@@ -118,19 +131,23 @@ services:
       context: .
       dockerfile: airflow/Dockerfile
     container_name: chronograph-airflow-webserver
+    restart: unless-stopped
     profiles: ["with-airflow"]
+    mem_limit: 1g
     env_file:
       - .env
     environment:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:-airflow_dev_password}@airflow-postgres:5432/${AIRFLOW_DB_NAME:-airflow}
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET:-chronograph_dev_airflow_secret}
       NEO4J_URI: bolt://neo4j:7687
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "8080:8080"
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${AIRFLOW_PORT:-8080}:8080"
     volumes:
       - airflow_logs:/opt/airflow/logs
       - backend_state:/opt/chronograph/state
@@ -140,7 +157,7 @@ services:
       interval: 20s
       timeout: 5s
       retries: 10
-      start_period: 25s
+      start_period: 30s
     depends_on:
       airflow-postgres:
         condition: service_healthy
@@ -154,13 +171,16 @@ services:
       context: .
       dockerfile: airflow/Dockerfile
     container_name: chronograph-airflow-scheduler
+    restart: unless-stopped
     profiles: ["with-airflow"]
+    mem_limit: 1g
     env_file:
       - .env
     environment:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_DB_USER:-airflow}:${AIRFLOW_DB_PASSWORD:-airflow_dev_password}@airflow-postgres:5432/${AIRFLOW_DB_NAME:-airflow}
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
       NEO4J_URI: bolt://neo4j:7687
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     extra_hosts:
@@ -169,6 +189,12 @@ services:
       - airflow_logs:/opt/airflow/logs
       - backend_state:/opt/chronograph/state
     command: airflow scheduler
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $(hostname) || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
     depends_on:
       airflow-postgres:
         condition: service_healthy

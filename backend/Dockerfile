@@ -8,7 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CHRONOGRAPH_STORAGE_DIR=/app/state
 
 COPY backend/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --default-timeout=120 --retries 10 --upgrade pip \
+    && pip install --no-cache-dir --default-timeout=120 --retries 10 -r requirements.txt
 
 COPY backend/app ./app
 COPY data ./data

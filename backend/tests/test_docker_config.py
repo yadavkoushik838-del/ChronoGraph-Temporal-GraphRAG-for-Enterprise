@@ -44,9 +44,19 @@ def test_docker_compose_and_dockerfiles_valid():
     assert "npm run build" in frontend_dockerfile
     assert "npm" in frontend_dockerfile
 
-    # Healthchecks and Airflow profile services + volumes
+    # Healthchecks, localhost-only port bindings, restart policy, memory limits, and Airflow profile
     assert "healthcheck" in services["backend"]
     assert "healthcheck" in services["frontend"]
+    assert "healthcheck" in services["airflow-webserver"]
+    assert "healthcheck" in services["airflow-scheduler"]
+    assert services["neo4j"]["restart"] == "unless-stopped"
+    assert services["backend"]["restart"] == "unless-stopped"
+    assert services["frontend"]["restart"] == "unless-stopped"
+    assert any("127.0.0.1" in p for p in services["neo4j"]["ports"])
+    assert any("127.0.0.1" in p for p in services["airflow-webserver"]["ports"])
+    assert "NEO4J_server_memory_heap_max__size" in services["neo4j"]["environment"]
+    assert (PROJECT_ROOT / ".dockerignore").exists()
+    assert (PROJECT_ROOT / "frontend" / ".dockerignore").exists()
     assert {
         "airflow-postgres",
         "airflow-init",

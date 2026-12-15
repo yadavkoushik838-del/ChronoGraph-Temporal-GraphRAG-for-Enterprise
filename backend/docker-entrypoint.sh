@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+# Ensure shared state directory is writable by both backend and non-root Airflow workers
+mkdir -p "${CHRONOGRAPH_STORAGE_DIR:-/app/state}"
+chmod 1777 "${CHRONOGRAPH_STORAGE_DIR:-/app/state}" 2>/dev/null || true
+
 # When running under Docker Compose with the `with-ollama` profile, `ollama`
 # resolves on the Compose network. Automatically point OLLAMA_BASE_URL there
 # and wait for the Ollama API before starting FastAPI.
