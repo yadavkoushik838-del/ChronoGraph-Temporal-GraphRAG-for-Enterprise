@@ -2,7 +2,7 @@
 
 ChronoGraph includes a containerized Apache Airflow setup (`docker-compose.yml` profile `with-airflow`) and a DAG at `airflow/dags/chronograph_ingestion_dag.py` (`dag_id="chronograph_temporal_graph_ingestion"`).
 
-> **Environment Note**: Apache Airflow requires a POSIX runtime (Linux / Docker containers) to execute its scheduler and webserver. On Windows hosts without Docker installed, the DAG task pipeline (`task_load_sources`, `task_validate_and_normalize`, `task_extract_and_load_graph`, `task_sync_configured_connectors`) is unit-verified in Python via `backend/tests/test_ingestion.py`, while live Airflow scheduler execution remains `BLOCKED`.
+> **Environment Note**: Apache Airflow requires a POSIX runtime (Docker Linux containers on Windows) to execute its scheduler and webserver. The DAG task pipeline is unit-tested in Python via `backend/tests/test_ingestion.py` AND live-verified via Docker Compose (`with-airflow` profile) running `apache/airflow:2.10.4-python3.11`, PostgreSQL 15, healthy webserver (`http://localhost:8080/health`), healthy scheduler, live DAG execution (`chronograph_temporal_graph_ingestion`), Neo4j `:IngestionRun` / `:Source` persistence, and idempotent duplicate skipping.
 
 ---
 

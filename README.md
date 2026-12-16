@@ -226,6 +226,9 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentTy
 cd backend
 .\.venv\Scripts\python.exe -m pytest -v
 
+# Optional: Verify live Neo4j persistence test from host against Dockerized Neo4j (Bolt on localhost:7687)
+# $env:NEO4J_URI = "bolt://localhost:7687"; .\.venv\Scripts\python.exe -m pytest tests/test_neo4j_live.py -v
+
 # Optional: Enable live SaaS credential checks (only when real tokens are configured in environment)
 # $env:RUN_LIVE_SAAS_TESTS = "1"; .\.venv\Scripts\python.exe -m pytest tests/test_connectors.py -v
 
@@ -254,3 +257,5 @@ npm run build
 | Live Slack / GitHub / Jira Workspace Sync (`test_live_*`) | Mocked `httpx` tests run without creds | Real SaaS API tokens + network access + `RUN_LIVE_SAAS_TESTS=1` |
 
 - **Windows Application Control Compatibility**: Native Cython/N-API addons (`sqlalchemy 2.1.x` `_cache_key_cy` and `vitest`'s `rollup.win32-x64-msvc.node`) are blocked under strict Windows Application Control policies; `backend/requirements.txt` pins `sqlalchemy>=2.0.36,<2.1.0` (`--no-binary sqlalchemy`), and the frontend runs tests via `jest` + `ts-jest`.
+- **Dockerized Services Verified**: Live `docker compose --profile with-airflow up --build -d` verified `chronograph-neo4j` (`neo4j:5`), `chronograph-backend`, `chronograph-frontend`, `chronograph-airflow-db`, `chronograph-airflow-webserver`, and `chronograph-airflow-scheduler` with persistent Neo4j storage across restarts and host Ollama (`http://host.docker.internal:11434`, `llama3.2:3b`). The optional `with-ollama` Compose profile is validated via Compose configuration checks (`docker compose -f docker-compose.yml -f docker-compose.ollama.yml --profile with-ollama config --quiet`) when using host Ollama to avoid pulling duplicate model weights.
+- **Upstream Frontend Dependency Advisory**: `frontend/package.json` currently uses `next@15.1.3`; `npm ci` reports upstream security advisories (including `CVE-2025-66478`) pending an explicit Next.js major/minor upgrade.

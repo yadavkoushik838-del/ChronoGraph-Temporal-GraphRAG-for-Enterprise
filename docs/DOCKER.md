@@ -2,7 +2,7 @@
 
 ChronoGraph packages its multi-service architecture in `docker-compose.yml` with optional profiles for containerized Ollama inference (`with-ollama`) and Apache Airflow scheduled orchestration (`with-airflow`).
 
-> **Environment Note**: On workstations without Docker Desktop / Docker Engine installed, static validation (`backend/tests/test_docker_config.py`) verifies Compose YAML, Dockerfiles, healthchecks, and volume wiring, while live image builds and container startup remain `BLOCKED` until run on a host with Docker installed.
+> **Environment Note**: Live Docker image builds, multi-container Compose startup, persistent Neo4j 5 storage across container/engine restarts, host Ollama (`host.docker.internal:11434`) connectivity, frontend-to-backend browser integration, and the `with-airflow` Apache Airflow profile have been verified on Windows 11 (Docker Desktop 4.102.0 / WSL2). The optional `with-ollama` Compose override was statically validated via `docker compose -f docker-compose.yml -f docker-compose.ollama.yml --profile with-ollama config --quiet` when using host Ollama to avoid pulling a duplicate ~2 GB model volume.
 
 ---
 
@@ -10,7 +10,7 @@ ChronoGraph packages its multi-service architecture in `docker-compose.yml` with
 
 | Service | Container Name | Port(s) | Profile | Purpose |
 | --- | --- | --- | --- | --- |
-| `neo4j` | `chronograph-neo4j` | `7474`, `7687` | default | Neo4j 5 temporal knowledge graph with Cypher healthcheck |
+| `neo4j` | `chronograph-neo4j` | `7474`, `7687` | default | Neo4j 5 temporal knowledge graph (`1280m` mem limit, `15s` `cypher-shell` healthcheck timeout) |
 | `backend` | `chronograph-backend` | `8000` | default | FastAPI + LlamaIndex + GraphRAG API (`depends_on: neo4j: service_healthy`) |
 | `frontend` | `chronograph-frontend` | `3000` | default | Next.js production UI (`depends_on: backend: service_healthy`) |
 | `ollama` | `chronograph-ollama` | `11434` | `with-ollama` | Containerized Ollama inference runtime |
@@ -79,6 +79,11 @@ Invoke-RestMethod -Uri "http://localhost:8000/api/ready"
 docker compose restart backend neo4j
 Invoke-RestMethod -Uri "http://localhost:8000/api/analytics"
 ```
+
+## Windows Build & Runtime Notes
+
+- **Shell Script Line Endings**: `.gitattributes` enforces LF (`*.sh text eol=lf`), and `backend/Dockerfile` strips any CRLF bytes from `/app/docker-entrypoint.sh` before `chmod +x` so Linux containers execute the entrypoint reliably even after Windows checkouts.
+- **16 GB RAM Tuning**: Service `mem_limit` values (`1280m` for Neo4j, `1g` for Airflow init/webserver/scheduler, `512m` for Airflow Postgres) keep the full stack comfortably within a ~7.6 GiB WSL2 memory pool.
 
 ## Shutdown
 
