@@ -19,6 +19,32 @@ _STOPWORDS = frozenset(
     }
 )
 
+_PLATFORM_TERMS = frozenset({"github", "slack", "jira"})
+
+_INTENT_FRAMING_TERMS = frozenset(
+    {
+        "propose", "proposed", "proposal", "advocate", "advocated",
+        "approve", "approved", "approval", "authorize", "authorized", "authorization",
+        "decide", "decided", "decisions", "oppose", "opposed", "opposition",
+        "object", "objected", "objection", "argue", "argued",
+        "concern", "concerns", "raise", "raised", "risk", "risks",
+        "issue", "issues", "problem", "problems",
+        "discuss", "discussed", "discussion", "discussions", "say", "said",
+        "confirm", "confirmed", "change", "changes",
+        "move", "moved", "moving", "replace", "replaced",
+        "implement", "implemented", "commit", "committed", "commits",
+        "work", "worked", "working", "resolve", "resolved",
+        "evaluate", "evaluated", "evaluation", "cause", "caused", "lead",
+        "reason", "reasons", "participate", "participated",
+        "historical", "history", "status", "state", "timeline",
+        "project", "projects", "system", "systems", "enterprise", "engineering",
+        "record", "records", "evidence", "source", "sources", "fact", "facts",
+        "summary", "summarize", "contributions", "following", "afterward",
+        "thereafter", "initially", "originally", "eventually", "finally",
+        "known", "pull", "request", "requests", "prs", "github", "slack", "jira",
+    }
+)
+
 _KNOWN_ENTITIES = [
     "AWS", "GCP", "Kubernetes", "GKE", "EKS", "PostgreSQL", "Cloud SQL", "PgBouncer",
     "Neo4j", "Docker", "Terraform", "Prometheus", "FastAPI", "Ollama", "IAM", "KMS",
@@ -131,6 +157,15 @@ def _parse_temporal_bounds(question: str) -> tuple[str | None, str | None, str]:
             return f"{year:04d}-01-01T00:00:00Z", None, "after"
         return f"{year:04d}-01-01T00:00:00Z", f"{year:04d}-12-31T23:59:59Z", "period"
 
+    standalone_years = re.findall(r"(?<![A-Za-z0-9-])(20\d{2})(?![A-Za-z0-9-])", question)
+    if len(standalone_years) == 1:
+        year = int(standalone_years[0])
+        if "before" in lowered:
+            return None, f"{year:04d}-12-31T23:59:59Z", "before"
+        if "after" in lowered:
+            return f"{year:04d}-01-01T00:00:00Z", None, "after"
+        return f"{year:04d}-01-01T00:00:00Z", f"{year:04d}-12-31T23:59:59Z", "period"
+
     if "before" in lowered:
         temporal_focus = "before"
     elif "after" in lowered:
@@ -147,8 +182,9 @@ def _extract_entities_from_text(text: str) -> list[str]:
         if re.search(rf"\b{re.escape(ent)}\b", text, re.I):
             found.append(ent)
     for token in re.findall(r"\b[A-Z][a-zA-Z0-9_-]{2,24}\b", text):
-        if token.lower() not in _STOPWORDS and token not in found:
-            if token not in {"Why", "What", "When", "Who", "How", "Which", "Where"}:
+        low = token.lower()
+        if low not in _STOPWORDS and low not in _PLATFORM_TERMS and low not in _INTENT_FRAMING_TERMS and token not in found:
+            if token not in {"Why", "What", "When", "Who", "How", "Which", "Where", "Did", "Does", "Was", "Were"}:
                 found.append(token)
     return list(dict.fromkeys(found))
 
@@ -166,13 +202,48 @@ def _infer_relation_intents(question: str) -> list[str]:
         intents.extend(["PARTICIPATED_IN", "DECIDED"])
     if any(w in lowered for w in ("replac", "mov", "migrat", "chang")):
         intents.extend(["REPLACED", "IMPLEMENTED", "DECIDED"])
-    if any(w in lowered for w in ("decid", "decision", "approv", "why", "led to")):
+    if any(w in lowered for w in ("decid", "decision", "approv", "authoriz", "why", "led to")):
         intents.extend(["DECIDED", "PROPOSED", "ADVOCATED_FOR", "RAISED_CONCERN", "EVALUATED", "CAUSED", "DISCUSSED"])
     if any(w in lowered for w in ("depend", "require")):
         intents.append("DEPENDS_ON")
     if any(w in lowered for w in ("discuss", "slack", "said")):
         intents.append("DISCUSSED")
     return list(dict.fromkeys(intents))
+
+
+_KNOWN_ENTITY_WORDS = frozenset(
+    word.lower()
+    for ent in _KNOWN_ENTITIES
+    for word in re.findall(r"[A-Za-z0-9_-]+", ent)
+)
+_MONTH_TOKENS = frozenset(_MONTHS.keys())
+_DATE_TOKEN_RE = re.compile(r"20\d{2}(?:-\d{2}(?:-\d{2})?)?")
+
+
+def extract_subject_constraints(question: str) -> tuple[list[str], list[str]]:
+    """Return (explicit_entities, non_entity_topic_terms) from the current user question."""
+    explicit_entities = _extract_entities_from_text(question)
+    matched_known_words = {
+        word.lower()
+        for ent in explicit_entities
+        if ent.lower() in {k.lower() for k in _KNOWN_ENTITIES}
+        for word in re.findall(r"[A-Za-z0-9_-]+", ent)
+    }
+    raw_tokens = re.findall(r"[A-Za-z0-9_-]+", question)
+    topic_terms: list[str] = []
+    for tok in raw_tokens:
+        low = tok.lower()
+        if len(tok) <= 2:
+            continue
+        if low in _STOPWORDS or low in _INTENT_FRAMING_TERMS or low in _MONTH_TOKENS:
+            continue
+        if _DATE_TOKEN_RE.fullmatch(tok):
+            continue
+        if low in matched_known_words:
+            continue
+        if low not in topic_terms:
+            topic_terms.append(low)
+    return explicit_entities, topic_terms
 
 
 def plan_temporal_query(
@@ -218,7 +289,7 @@ def plan_temporal_query(
     search_terms = [
         tok
         for tok in raw_tokens
-        if len(tok) > 2 and tok.lower() not in _STOPWORDS and not re.fullmatch(r"20\d{2}", tok)
+        if len(tok) > 2 and tok.lower() not in _STOPWORDS and not _DATE_TOKEN_RE.fullmatch(tok)
     ]
     if re.search(r"\bPRs?\b", rewritten, re.I):
         search_terms.append("PR")

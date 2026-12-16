@@ -395,6 +395,7 @@ class LocalGraphStore:
         entities: list[str] | None = None,
         relation_types: list[str] | None = None,
         terms: list[str] | None = None,
+        topic_terms: list[str] | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
         source_types: list[str] | None = None,
@@ -403,9 +404,12 @@ class LocalGraphStore:
         ent_low = [e.lower() for e in (entities or []) if e]
         rel_set = set(relation_types or [])
         term_low = [t.lower() for t in (terms or []) if t]
+        topic_low = [t.lower() for t in (topic_terms or []) if t]
+        has_subject_terms = bool(ent_low or (topic_low if topic_terms is not None else term_low))
         src_type_set = {s.lower() for s in (source_types or []) if s}
 
         matched_source_scores: dict[str, tuple[int, list[str]]] = {}
+        subject_hit_sids: set[str] = set()
 
         for rel in self.relationships.values():
             ts = rel.get("timestamp") or ""
@@ -424,14 +428,16 @@ class LocalGraphStore:
             reasons = []
 
             if ent_low and any(e in src_name or e in tgt_name or src_name in e or tgt_name in e for e in ent_low):
-                score += 4
+                score += 5
                 reasons.append(f"Graph match: {rel['source_name']} -[{rel['relation']}]-> {rel['target_name']}")
+                if sid:
+                    subject_hit_sids.add(sid)
             if rel_set and rel["relation"] in rel_set:
                 score += 2
                 reasons.append(f"Relation intent: {rel['relation']}")
 
-            # If query has NO explicit entities/terms (e.g. pure date-range query), allow matching any relation within range
-            if not ent_low and not term_low and (start_date or end_date or rel_set):
+            # If query has NO explicit entities/subject terms (e.g. pure date-range or point-in-time query), match within window
+            if not has_subject_terms and (start_date or end_date or rel_set):
                 if not rel_set or rel["relation"] in rel_set:
                     score += 2
                     reasons.append(f"Temporal match: {rel['relation']} @ {ts[:10]}")
@@ -449,7 +455,15 @@ class LocalGraphStore:
             if src_type_set and str(src.get("source_type", "")).lower() not in src_type_set:
                 continue
 
-            text_low = (src.get("text") or "").lower()
+            text_low = " ".join(
+                [
+                    str(src.get("source_id") or ""),
+                    str(src.get("source_type") or ""),
+                    str(src.get("source_name") or ""),
+                    str(src.get("original_ref") or ""),
+                    str(src.get("text") or ""),
+                ]
+            ).lower()
             meta_str = json.dumps(src.get("metadata", {})).lower()
             ent_names = [e.lower() for e in src.get("entities", [])]
             score = 0
@@ -459,19 +473,29 @@ class LocalGraphStore:
                 if e in ent_names or e in text_low:
                     score += 3
                     reasons.append(f"Entity match: {e}")
+                    subject_hit_sids.add(sid)
+
+            for tt in topic_low:
+                if tt in text_low or tt in meta_str or any(tt in en for en in ent_names):
+                    score += 4
+                    reasons.append(f"Topic match: {tt}")
+                    subject_hit_sids.add(sid)
 
             for t in term_low:
                 if t in text_low or t in meta_str or any(t in en for en in ent_names):
                     score += 1
                     reasons.append(f"Keyword match: {t}")
 
-            if not ent_low and not term_low and (start_date or end_date) and not rel_set:
+            if not has_subject_terms and (start_date or end_date) and not rel_set:
                 score += 1
                 reasons.append(f"Time-window record ({ts[:10]})")
 
             if score > 0:
                 prev_score, prev_reasons = matched_source_scores.get(sid, (0, []))
                 matched_source_scores[sid] = (prev_score + score, list(dict.fromkeys(prev_reasons + reasons)))
+
+        if (ent_low or topic_low) and not subject_hit_sids:
+            matched_source_scores.clear()
 
         ranked_sids = sorted(
             matched_source_scores.keys(),

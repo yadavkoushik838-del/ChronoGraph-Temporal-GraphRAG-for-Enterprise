@@ -419,6 +419,7 @@ class GraphStore:
         entities: list[str] | None = None,
         relation_types: list[str] | None = None,
         terms: list[str] | None = None,
+        topic_terms: list[str] | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
         source_types: list[str] | None = None,
@@ -429,6 +430,7 @@ class GraphStore:
                 entities=entities,
                 relation_types=relation_types,
                 terms=terms,
+                topic_terms=topic_terms,
                 start_date=start_date,
                 end_date=end_date,
                 source_types=source_types,
@@ -438,6 +440,8 @@ class GraphStore:
         valid_rels = [validate_relation_type(r) for r in (relation_types or []) if r]
         ent_terms = [e.lower() for e in (entities or []) if e]
         kw_terms = [t.lower() for t in (terms or []) if t]
+        topic_low = [t.lower() for t in (topic_terms or []) if t]
+        active_terms = topic_low if topic_terms is not None else kw_terms
         src_types = [s.lower() for s in (source_types or []) if s]
 
         cypher = """
@@ -449,20 +453,23 @@ class GraphStore:
         WITH s, collect(DISTINCT e) AS mentioned
         OPTIONAL MATCH (:Entity)-[rel]->(:Entity)
         WHERE rel.source_id = s.id AND size($valid_rels) > 0 AND type(rel) IN $valid_rels
-        WITH s, mentioned, count(DISTINCT rel) AS rel_hits
+        WITH s, mentioned, count(DISTINCT rel) AS rel_hits,
+             toLower(coalesce(s.id, '') + ' ' + coalesce(s.type, '') + ' ' + coalesce(s.source_name, '') + ' ' + coalesce(s.original_ref, '') + ' ' + coalesce(s.text, '') + ' ' + coalesce(s.metadata_json, '')) AS search_blob
         WITH s, mentioned, rel_hits,
              size([m IN mentioned WHERE any(et IN $ent_terms WHERE toLower(coalesce(m.name, '')) CONTAINS et)]) AS ent_hits,
-             size([kt IN $kw_terms WHERE toLower(coalesce(s.text, '')) CONTAINS kt]) AS kw_hits
-        WHERE (size($ent_terms) = 0 AND size($kw_terms) = 0)
+             size([tt IN $topic_terms WHERE search_blob CONTAINS tt]) AS topic_hits,
+             size([kt IN $kw_terms WHERE search_blob CONTAINS kt]) AS kw_hits
+        WHERE (size($ent_terms) = 0 AND size($active_terms) = 0)
            OR ent_hits > 0
+           OR topic_hits > 0
            OR kw_hits > 0
            OR rel_hits > 0
-        WITH s, mentioned, (ent_hits * 4 + rel_hits * 2 + kw_hits) AS score
+        WITH s, mentioned, ent_hits, topic_hits, (ent_hits * 5 + topic_hits * 4 + rel_hits * 2 + kw_hits) AS score
         ORDER BY score DESC, s.timestamp ASC
         LIMIT $limit
-        WITH collect({s: s, mentioned: mentioned, score: score}) AS top_rows
+        WITH collect({s: s, mentioned: mentioned, score: score, ent_hits: ent_hits, topic_hits: topic_hits}) AS top_rows
         UNWIND top_rows AS row
-        WITH row.s AS s, row.mentioned AS mentioned, row.score AS score
+        WITH row.s AS s, row.mentioned AS mentioned, row.score AS score, row.ent_hits AS ent_hits, row.topic_hits AS topic_hits
         ORDER BY s.timestamp ASC
         RETURN s.id AS source_id,
                s.type AS source_type,
@@ -474,6 +481,8 @@ class GraphStore:
                s.team AS team,
                s.metadata_json AS metadata_json,
                [m IN mentioned WHERE m.entity_type <> 'Date' | m.name] AS entities,
+               ent_hits AS ent_hits,
+               topic_hits AS topic_hits,
                score AS score
         """
         with self.driver.session() as session:
@@ -486,10 +495,16 @@ class GraphStore:
                     src_types=src_types,
                     valid_rels=valid_rels,
                     ent_terms=ent_terms,
+                    topic_terms=topic_low,
+                    active_terms=active_terms,
                     kw_terms=kw_terms,
                     limit=limit,
                 )
             ]
+            if (ent_terms or topic_low) and not any(
+                (r.get("ent_hits", 0) > 0 or r.get("topic_hits", 0) > 0) for r in src_rows
+            ):
+                src_rows = []
             source_ids = [r["source_id"] for r in src_rows]
             rel_rows: list[dict[str, Any]] = []
             if source_ids:
