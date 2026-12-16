@@ -183,6 +183,7 @@ export function ChatView({
       let metaEvidence: EvidenceRecord[] = [];
       let metaSubgraph: SubgraphDTO | null = null;
       let metaFollowUps: string[] = [];
+      let lastStreamFlush = 0;
 
       await streamQueryGraphRAG(
         { question: trimmed, session_id: activeSessionId },
@@ -191,13 +192,21 @@ export function ChatView({
             metaEvidence = (meta.evidence as EvidenceRecord[]) || [];
             metaSubgraph = (meta.subgraph as SubgraphDTO) || null;
             metaFollowUps = (meta.follow_up_questions as string[]) || [];
+            const metaCitations = (meta.citations as CitationDetail[]) || [];
             setSelectedEvidence(metaEvidence);
+            if (metaCitations.length > 0 || metaEvidence.length === 0) {
+              setSelectedCitations(metaCitations);
+            }
             setSelectedSubgraph(metaSubgraph);
             setActiveFollowUps(metaFollowUps);
           },
           onToken: (delta) => {
             accumulated += delta;
-            setStreamingText(accumulated);
+            const now = Date.now();
+            if (now - lastStreamFlush >= 45 || delta.includes("\n")) {
+              lastStreamFlush = now;
+              setStreamingText(accumulated);
+            }
           },
           onFinal: (finalData) => {
             const answer = (finalData.answer as string) || accumulated;

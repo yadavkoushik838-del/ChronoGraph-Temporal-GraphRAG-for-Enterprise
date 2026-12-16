@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import logging
+import os
+import threading
+import time
 from typing import Any
 import httpx
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class OllamaClientManager:
@@ -21,6 +27,11 @@ class OllamaClientManager:
         self.preferred_model = model or settings.ollama_model
         self.timeout = timeout or settings.ollama_timeout_seconds
         self.transport = transport
+        self._lock = threading.Lock()
+        self._models_cache: tuple[float, bool, list[str], str | None] | None = None
+        self._models_cache_ttl = 20.0
+        self._llm_cache: dict[tuple[str, bool, int, int], Any] = {}
+        self._warmup_started = False
 
     def _candidate_base_urls(self) -> list[str]:
         if self._resolved_base_url:
@@ -40,8 +51,13 @@ class OllamaClientManager:
             candidates.append(ipv4_url)
         return candidates
 
-    def list_models(self, probe_timeout: float = 2.5) -> tuple[bool, list[str], str | None]:
+    def list_models(self, probe_timeout: float = 2.5, use_cache: bool = False) -> tuple[bool, list[str], str | None]:
         """Return (available, model_names, error_message)."""
+        if use_cache and self.transport is None and self._models_cache is not None:
+            cached_at, ok, cached_models, cached_err = self._models_cache
+            if (time.monotonic() - cached_at) < self._models_cache_ttl:
+                return ok, list(cached_models), cached_err
+
         last_error: str | None = None
         timeout_cfg = httpx.Timeout(probe_timeout, connect=min(probe_timeout, 1.2))
         for candidate in self._candidate_base_urls():
@@ -55,6 +71,8 @@ class OllamaClientManager:
                     payload = resp.json()
                 models = [m.get("name", "") for m in payload.get("models", []) if m.get("name")]
                 self._resolved_base_url = candidate
+                if self.transport is None:
+                    self._models_cache = (time.monotonic(), True, list(models), None)
                 return True, models, None
             except httpx.TimeoutException as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
@@ -68,10 +86,13 @@ class OllamaClientManager:
                 return False, [], str(exc)
 
         self._resolved_base_url = None
-        return False, [], last_error or f"Unable to connect to Ollama at {self.base_url}"
+        err = last_error or f"Unable to connect to Ollama at {self.base_url}"
+        if self.transport is None:
+            self._models_cache = (time.monotonic(), False, [], err)
+        return False, [], err
 
-    def resolve_active_model(self) -> tuple[bool, str | None, list[str], str | None]:
-        available, models, error = self.list_models()
+    def resolve_active_model(self, use_cache: bool = True) -> tuple[bool, str | None, list[str], str | None]:
+        available, models, error = self.list_models(use_cache=use_cache)
         if not available:
             return False, None, [], error
         if not models:
@@ -97,7 +118,7 @@ class OllamaClientManager:
 
     def check_health(self) -> dict[str, Any]:
         """Return structured Ollama connectivity and model-readiness telemetry."""
-        available, active_model, models, error = self.resolve_active_model()
+        available, active_model, models, error = self.resolve_active_model(use_cache=False)
         return {
             "available": available,
             "ready": bool(available and active_model),
@@ -112,18 +133,58 @@ class OllamaClientManager:
         self,
         model_name: str | None = None,
         json_mode: bool = False,
-        num_predict: int = 1024,
+        num_predict: int = 480,
+        context_window: int = 2048,
     ) -> Any:
         from llama_index.llms.ollama import Ollama
 
         resolved_model = model_name or self.preferred_model
-        return Ollama(
-            model=resolved_model,
-            base_url=self._resolved_base_url or self.base_url,
-            request_timeout=self.timeout,
-            json_mode=json_mode,
-            temperature=0.1,
-            context_window=4096,
-            keep_alive="10m",
-            additional_kwargs={"num_predict": num_predict, "num_ctx": 4096},
-        )
+        resolved_base = self._resolved_base_url or self.base_url
+        cache_key = (f"{resolved_base}|{resolved_model}", json_mode, num_predict, context_window)
+        with self._lock:
+            cached = self._llm_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            client = Ollama(
+                model=resolved_model,
+                base_url=resolved_base,
+                request_timeout=self.timeout,
+                json_mode=json_mode,
+                temperature=0.1,
+                context_window=context_window,
+                keep_alive="30m",
+                additional_kwargs={"num_predict": num_predict, "num_ctx": context_window},
+            )
+            self._llm_cache[cache_key] = client
+            return client
+
+    def warm_up_async(self, context_window: int = 2048) -> None:
+        """Load the active Ollama model in the background so the first chat query avoids cold-start delay."""
+        if self._warmup_started or self.transport is not None:
+            return
+        if os.getenv("PYTEST_CURRENT_TEST") or (settings.synthesis_mode or "auto").lower() == "heuristic":
+            return
+        self._warmup_started = True
+
+        def _run() -> None:
+            try:
+                available, active_model, _, _ = self.resolve_active_model(use_cache=False)
+                if not available or not active_model:
+                    return
+                base = self._resolved_base_url or self.base_url
+                with httpx.Client(timeout=httpx.Timeout(45.0, connect=3.0)) as client:
+                    client.post(
+                        f"{base}/api/chat",
+                        json={
+                            "model": active_model,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "stream": False,
+                            "keep_alive": "30m",
+                            "options": {"num_ctx": context_window, "num_predict": 1},
+                        },
+                    )
+                logger.info("Warmed Ollama model %s (num_ctx=%d).", active_model, context_window)
+            except Exception as exc:
+                logger.debug("Non-fatal Ollama warmup skipped: %s", exc)
+
+        threading.Thread(target=_run, name="ollama-warmup", daemon=True).start()

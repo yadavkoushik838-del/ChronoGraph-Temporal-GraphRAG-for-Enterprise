@@ -50,6 +50,7 @@ connector_manager = ConnectorManager(storage_dir=settings.storage_dir)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    ollama_manager.warm_up_async()
     yield
     store.close()
 
@@ -409,6 +410,7 @@ def query_stream(request: QueryRequest) -> StreamingResponse:
         meta_event = {
             "type": "metadata",
             "evidence": evidence_rows,
+            "citations": [c.model_dump() for c in build_citations(evidence_rows)],
             "subgraph": subgraph,
             "query_plan": query_plan.model_dump(),
             "follow_up_questions": followups,
@@ -457,7 +459,11 @@ def query_stream(request: QueryRequest) -> StreamingResponse:
             final_payload["follow_up_questions"] = followups
             yield f"data: {json.dumps(final_payload)}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/conversations")
