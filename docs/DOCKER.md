@@ -53,7 +53,7 @@ docker compose exec ollama ollama pull llama3.2:3b
 docker compose exec ollama ollama list
 ```
 
-`docker-compose.ollama.yml` enforces `depends_on: ollama: condition: service_healthy` and sets `OLLAMA_BASE_URL=http://ollama:11434`. Additionally, `backend/docker-entrypoint.sh` waits up to ~30 seconds for `http://ollama:11434/api/tags` when `ollama` resolves on the Docker network.
+`docker-compose.ollama.yml` enforces `depends_on: ollama: condition: service_healthy` and sets `OLLAMA_BASE_URL=http://ollama:11434`. Additionally, `backend/docker-entrypoint.sh` waits up to ~30 seconds for `http://ollama:11434/api/tags` when `ollama` resolves on the Docker network. Note that enabling `with-ollama` pulls `ollama/ollama:latest` and downloads ~2.0 GB model weights (`llama3.2:3b`) into `ollama_data`, so prefer the default host-Ollama path whenever Ollama Desktop is already installed on the host.
 
 ### 3. Full Stack Including Apache Airflow (`with-airflow`)
 
@@ -80,8 +80,9 @@ docker compose restart backend neo4j
 Invoke-RestMethod -Uri "http://localhost:8000/api/analytics"
 ```
 
-## Windows Build & Runtime Notes
+## Container Security & Windows Runtime Notes
 
+- **Non-Root Container Users**: `backend/Dockerfile` (`chronograph` system user, UID `999`) and `frontend/Dockerfile` (`chronograph`, UID `100`) run application processes unprivileged, while preserving writable permissions (`1777`) on `/app/state` (`backend_state` volume). Apache Airflow containers (`airflow`, UID `50000`) and the Neo4j JVM (`neo4j` user) also run non-root. When upgrading an existing `chronograph_backend_state` volume previously created by a root container, run `docker run --rm --user root -v chronograph_backend_state:/state --entrypoint sh chronograph-backend -c "chown 999:999 /state/*.json && chmod 664 /state/conversations.json"` once without deleting the volume.
 - **Shell Script Line Endings**: `.gitattributes` enforces LF (`*.sh text eol=lf`), and `backend/Dockerfile` strips any CRLF bytes from `/app/docker-entrypoint.sh` before `chmod +x` so Linux containers execute the entrypoint reliably even after Windows checkouts.
 - **16 GB RAM Tuning**: Service `mem_limit` values (`1280m` for Neo4j, `1g` for Airflow init/webserver/scheduler, `512m` for Airflow Postgres) keep the full stack comfortably within a ~7.6 GiB WSL2 memory pool.
 
