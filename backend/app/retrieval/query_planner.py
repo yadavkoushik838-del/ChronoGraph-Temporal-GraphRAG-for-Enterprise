@@ -160,7 +160,7 @@ def _infer_relation_intents(question: str) -> list[str]:
         intents.extend(["PROPOSED", "ADVOCATED_FOR"])
     if any(w in lowered for w in ("concern", "risk", "against", "object", "oppos", "push back", "worried", "issue", "incident", "problem")):
         intents.extend(["ARGUED_AGAINST", "RAISED_CONCERN", "CAUSED"])
-    if any(w in lowered for w in ("commit", "pr", "pull request", "github", "code", "implement", "merged", "built", "worked")):
+    if re.search(r"\bprs?\b", lowered) or any(w in lowered for w in ("commit", "pull request", "github", "code", "implement", "merged", "built", "worked")):
         intents.extend(["COMMITTED_CODE", "WORKED_ON", "IMPLEMENTED", "RESOLVED"])
     if any(w in lowered for w in ("participat", "team")):
         intents.extend(["PARTICIPATED_IN", "DECIDED"])
@@ -195,7 +195,14 @@ def plan_temporal_query(
     if needs_followup_context and conversation_history:
         prior_entities: list[str] = []
         for turn in reversed(conversation_history[-4:]):
-            prior_entities.extend(_extract_entities_from_text(turn.content))
+            if turn.role == "user":
+                prior_entities.extend(_extract_entities_from_text(turn.content))
+            else:
+                prior_entities.extend(
+                    ent
+                    for ent in _KNOWN_ENTITIES
+                    if re.search(rf"\b{re.escape(ent)}\b", turn.content, re.I)
+                )
         for pe in prior_entities:
             if pe not in entities:
                 entities.append(pe)

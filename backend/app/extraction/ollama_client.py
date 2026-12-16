@@ -112,7 +112,7 @@ class OllamaClientManager:
         self,
         model_name: str | None = None,
         json_mode: bool = False,
-        num_predict: int = 512,
+        num_predict: int = 1024,
     ) -> Any:
         from llama_index.llms.ollama import Ollama
 
@@ -123,7 +123,7 @@ class OllamaClientManager:
             request_timeout=self.timeout,
             json_mode=json_mode,
             temperature=0.1,
-            context_window=3072,
+            context_window=4096,
             keep_alive="10m",
-            additional_kwargs={"num_predict": num_predict, "num_ctx": 3072},
+            additional_kwargs={"num_predict": num_predict, "num_ctx": 4096},
         )

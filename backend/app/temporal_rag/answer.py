@@ -25,7 +25,7 @@ CRITICAL SECURITY & ACCURACY RULES:
 (Bulleted causal or chronological synthesis connecting the facts, citing the supporting [source_id]s)
 
 ### Unknown / Insufficient Information
-(Explicitly list any aspect of the question not answered or left uncertain by the retrieved records; if fully answered, note that no additional gaps were observed in retrieved records.)"""
+(Explicitly state any topics, people, dates, or aspects of the question NOT supported by the retrieved records; if fully answered, state that no gaps were observed.)"""
 
 
 def build_citations(evidence: list[dict[str, Any]]) -> list[CitationDetail]:
