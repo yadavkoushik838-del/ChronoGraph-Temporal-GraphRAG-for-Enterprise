@@ -35,6 +35,7 @@ def test_docker_compose_and_dockerfiles_valid():
     assert "COPY data ./data" in backend_dockerfile
     assert "COPY backend/docker-entrypoint.sh" in backend_dockerfile
     assert "../data" not in backend_dockerfile
+    assert "USER chronograph" in backend_dockerfile
 
     entrypoint = (PROJECT_ROOT / "backend" / "docker-entrypoint.sh").read_text(encoding="utf-8")
     assert "http://ollama:11434" in entrypoint
@@ -43,6 +44,7 @@ def test_docker_compose_and_dockerfiles_valid():
     frontend_dockerfile = (PROJECT_ROOT / "frontend" / "Dockerfile").read_text(encoding="utf-8")
     assert "npm run build" in frontend_dockerfile
     assert "npm" in frontend_dockerfile
+    assert "USER chronograph" in frontend_dockerfile
 
     # Healthchecks, localhost-only port bindings, restart policy, memory limits, and Airflow profile
     assert "healthcheck" in services["backend"]
