@@ -14,12 +14,19 @@ RUN npm run build
 FROM node:22-alpine AS runner
 
 WORKDIR /app
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    HOME=/tmp
 
-COPY --from=builder /app/package*.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/.next ./.next
-COPY --from=builder /app/next.config.ts ./next.config.ts
+RUN addgroup -S chronograph && adduser -S -G chronograph -h /app chronograph
+
+COPY --from=builder --chown=chronograph:chronograph /app/package*.json ./
+COPY --from=builder --chown=chronograph:chronograph /app/node_modules ./node_modules
+COPY --from=builder --chown=chronograph:chronograph /app/.next ./.next
+COPY --from=builder --chown=chronograph:chronograph /app/next.config.ts ./next.config.ts
+
+RUN chown chronograph:chronograph /app
+
+USER chronograph
 
 EXPOSE 3000
 
