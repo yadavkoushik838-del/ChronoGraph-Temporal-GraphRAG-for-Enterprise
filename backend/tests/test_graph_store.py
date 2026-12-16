@@ -151,3 +151,48 @@ def test_local_demo_graph_store_filters_and_analytics(tmp_path):
     analytics = store.get_analytics()
     assert analytics["totals"]["source_records"] == 2
     assert analytics["totals"]["extracted_entities"] >= 3
+
+
+def test_neo4j_query_temporal_rejects_relation_only_hits_when_topic_absent(tmp_path):
+    class _OutOfScopeSession(_FakeSession):
+        def run(self, query, **params):
+            self.calls_log.append((query, params))
+            if "RETURN s.id AS source_id" in query:
+                # Simulate Neo4j returning a DECIDED-only row where ent_hits=0 and topic_hits=0
+                return _FakeResult(
+                    [
+                        {
+                            "source_id": "jira-270",
+                            "source_type": "jira",
+                            "source_name": "Jira",
+                            "original_ref": "DEC-2023-08",
+                            "timestamp": "2023-08-28T09:00:00Z",
+                            "text": "Architecture Review Board decided to migrate Payments API from AWS to GCP.",
+                            "author": "Maya",
+                            "team": "Architecture Review Board",
+                            "metadata_json": "{}",
+                            "entities": ["AWS", "GCP"],
+                            "ent_hits": 0,
+                            "topic_hits": 0,
+                            "score": 2,
+                        }
+                    ]
+                )
+            return super().run(query, **params)
+
+    class _OutOfScopeDriver(_FakeDriver):
+        def session(self):
+            return _OutOfScopeSession(self.calls)
+
+    driver = _OutOfScopeDriver()
+    store = GraphStore(storage_dir=str(tmp_path), driver=driver)
+    res = store.query_temporal(
+        entities=[],
+        relation_types=["DECIDED"],
+        terms=["approved", "quantum", "computing", "budget"],
+        topic_terms=["quantum", "computing", "budget"],
+    )
+    assert res["evidence"] == []
+    assert res["subgraph"]["nodes"] == []
+    assert res["subgraph"]["edges"] == []
+    store.close()

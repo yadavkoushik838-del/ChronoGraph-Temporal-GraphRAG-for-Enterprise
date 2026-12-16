@@ -70,5 +70,22 @@ def test_live_neo4j_persistence_restart_and_temporal_queries(tmp_path):
         )
         assert len(synthesis["citations"]) >= 2
         assert any(c.source_id == "slack-001" for c in synthesis["citations"])
+
+        oos_req = QueryRequest(question="Who approved the 2025 quantum computing budget?")
+        oos_retrieval = retrieve_temporal_context(oos_req, store2)
+        assert oos_retrieval["evidence"] == []
+        oos_synthesis = synthesize_answer(
+            question=oos_req.question,
+            evidence=oos_retrieval["evidence"],
+            subgraph=oos_retrieval["subgraph"],
+            query_plan=oos_retrieval["query_plan"],
+            mode="heuristic",
+        )
+        assert oos_synthesis["synthesis_mode"] == "no_evidence"
+        assert oos_synthesis["citations"] == []
+
+        acq_req = QueryRequest(question="Who authorized the acquisition of an unrelated company?")
+        acq_retrieval = retrieve_temporal_context(acq_req, store2)
+        assert acq_retrieval["evidence"] == []
     finally:
         store2.close()

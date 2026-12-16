@@ -418,3 +418,55 @@ def test_security_headers_delimiter_escaping_and_point_in_time_preservation(tmp_
     )
     user_prompt = captured_messages[1].content
     assert user_prompt.count("</UNTRUSTED_RECORD_CONTENT>") == 1
+
+
+def test_out_of_scope_queries_rejected_while_valid_queries_preserved(tmp_path):
+    """Ensure broad decision verbs do not match unrelated entities/topics while valid queries still work."""
+    store.local_store.state_file = tmp_path / "oos_state.json"
+    store.local_store.clear()
+    conversations.file_path = tmp_path / "oos_conversations.json"
+    conversations.sessions.clear()
+
+    client = TestClient(app)
+    ingest = client.post("/api/ingest/sample?extraction_mode=heuristic")
+    assert ingest.status_code == 200
+    assert ingest.json()["records_valid"] >= 20
+
+    unsupported_questions = [
+        "Who approved the 2025 quantum computing budget?",
+        "Who authorized the acquisition of an unrelated company?",
+        "Why did the company acquire Acme Robotics?",
+        "Did Alice approve the 2025 quantum computing budget?",
+        "Who approved Azure deployment?",
+    ]
+    for question in unsupported_questions:
+        resp = client.post("/api/query", json={"question": question})
+        assert resp.status_code == 200, question
+        data = resp.json()
+        assert data["evidence"] == [], f"Expected empty evidence for {question!r}, got {len(data['evidence'])}"
+        assert data["citations"] == [], f"Expected zero citations for {question!r}"
+        assert data["synthesis_mode"] == "no_evidence", f"Unexpected mode for {question!r}: {data['synthesis_mode']}"
+
+    valid_queries = [
+        ("Who proposed the migration?", None),
+        ("Who opposed the change?", None),
+        ("What concerns were raised before the decision?", "end_date"),
+        ("What happened after the migration decision?", "start_date"),
+        ("What was the historical state of the project as of 2023-07-01?", "point_in_time"),
+        ("Why did the company migrate from AWS to GCP?", "causal"),
+    ]
+    for question, check_kind in valid_queries:
+        resp = client.post("/api/query", json={"question": question})
+        assert resp.status_code == 200, question
+        data = resp.json()
+        assert len(data["evidence"]) >= 1, f"Expected evidence for valid query {question!r}"
+        assert len(data["citations"]) >= 1, f"Expected citations for valid query {question!r}"
+        if check_kind == "end_date":
+            assert data["query_plan"]["end_date"] == "2023-08-28T09:00:00Z"
+        elif check_kind == "start_date":
+            assert data["query_plan"]["start_date"] == "2023-08-28T09:00:00Z"
+        elif check_kind == "point_in_time":
+            assert data["query_plan"]["end_date"] == "2023-07-01T23:59:59Z"
+            assert all(e["timestamp"] <= "2023-07-01T23:59:59Z" for e in data["evidence"])
+        elif check_kind == "causal":
+            assert any(e["source_id"] == "slack-001" for e in data["evidence"])
