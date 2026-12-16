@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir --default-timeout=120 --retries 10 --upgrade pip 
 COPY backend/app ./app
 COPY data ./data
 COPY backend/docker-entrypoint.sh /app/docker-entrypoint.sh
-RUN chmod +x /app/docker-entrypoint.sh && mkdir -p /app/state
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /app/docker-entrypoint.sh && mkdir -p /app/state
 
 EXPOSE 8000
 
