@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from app.api.deps import get_graph_store, get_ollama_manager
+from app.extraction.ollama_client import OllamaClientManager
+from app.graph.neo4j_store import GraphStore
+
+router = APIRouter(prefix="/api", tags=["graph-and-sources"])
+
+
+@router.get("/graph")
+def get_graph(
+    entity_types: str | None = Query(default=None, description="Comma-separated entity types"),
+    relation_types: str | None = Query(default=None, description="Comma-separated relationship types"),
+    search: str | None = Query(default=None),
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    limit: int = Query(default=120, ge=1, le=500),
+    graph_store: GraphStore = Depends(get_graph_store),
+) -> dict[str, Any]:
+    e_types = [x.strip() for x in entity_types.split(",") if x.strip()] if entity_types else None
+    r_types = [x.strip() for x in relation_types.split(",") if x.strip()] if relation_types else None
+    try:
+        graph_data = graph_store.get_graph_view(
+            entity_types=e_types,
+            relation_types=r_types,
+            search=search,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        **graph_data,
+        "graph_available": graph_store.available,
+        "demo_mode": not graph_store.available,
+    }
+
+
+@router.get("/graph/node/{node_id}")
+def get_graph_node(
+    node_id: str,
+    limit: int = Query(default=40, ge=1, le=200),
+    graph_store: GraphStore = Depends(get_graph_store),
+) -> dict[str, Any]:
+    details = graph_store.get_node_neighborhood(node_id=node_id, limit=limit)
+    if not details:
+        raise HTTPException(status_code=404, detail=f"Node {node_id!r} not found.")
+    return details
+
+
+@router.get("/timeline")
+def get_timeline(
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    person: str | None = Query(default=None),
+    technology: str | None = Query(default=None),
+    event_type: str | None = Query(default=None),
+    source_type: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    graph_store: GraphStore = Depends(get_graph_store),
+) -> dict[str, Any]:
+    events = graph_store.get_timeline(
+        start_date=start_date,
+        end_date=end_date,
+        person=person,
+        technology=technology,
+        event_type=event_type,
+        source_type=source_type,
+        search=search,
+        limit=limit,
+    )
+    return {
+        "events": events,
+        "total": len(events),
+        "graph_available": graph_store.available,
+    }
+
+
+@router.get("/sources")
+def list_sources(
+    source_type: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    graph_store: GraphStore = Depends(get_graph_store),
+) -> dict[str, Any]:
+    records = graph_store.get_sources(
+        source_type=source_type,
+        search=search,
+        start_date=start_date,
+        end_date=end_date,
+        limit=limit,
+    )
+    return {"sources": records, "total": len(records)}
+
+
+@router.get("/sources/{source_id}")
+def get_source(
+    source_id: str,
+    graph_store: GraphStore = Depends(get_graph_store),
+) -> dict[str, Any]:
+    record = graph_store.get_source_by_id(source_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Source record {source_id!r} not found.")
+    return record
+
+
+@router.get("/analytics")
+def get_analytics(
+    graph_store: GraphStore = Depends(get_graph_store),
+    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+) -> dict[str, Any]:
+    analytics = graph_store.get_analytics()
+    neo4j_status = graph_store.check_health(attempt_reconnect=False)
+    ollama_status = ollama_manager.check_health()
+    return {
+        **analytics,
+        "service_status": {
+            "neo4j_available": neo4j_status["available"],
+            "demo_mode": not neo4j_status["available"],
+            "ollama_available": ollama_status["available"],
+            "ollama_ready": ollama_status["ready"],
+            "ollama_model": ollama_status["active_model"],
+        },
+    }

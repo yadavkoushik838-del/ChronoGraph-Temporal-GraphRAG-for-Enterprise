@@ -118,8 +118,8 @@ def task_extract_and_load_graph(
     **context,
 ) -> dict[str, Any]:
     """Persist full source provenance/metadata and extracted temporal graph triples."""
-    from app.extraction.extractor import extract_structured_record
     from app.graph.neo4j_store import GraphStore
+    from app.services.ingestion_service import persist_normalized_records
 
     ti = context.get("ti")
     payload = ti.xcom_pull(task_ids="validate_and_deduplicate") if ti else None
@@ -131,35 +131,23 @@ def task_extract_and_load_graph(
             payload = task_validate_and_normalize(graph_store=store)
 
         normalized = payload.get("records", [])
-        stored_count = 0
-        entities_count = 0
-        relationships_count = 0
-        modes_used: set[str] = set()
-
-        for record in normalized:
-            store.write_source_metadata(record)
-            extraction = extract_structured_record(record, mode=extraction_mode)
-            modes_used.add(extraction.extraction_mode)
-            entities_count += len(extraction.entities)
-            relationships_count += len(extraction.relationships)
-            if store.write_extraction(extraction):
-                stored_count += 1
-
-        run_summary = {
-            "run_id": payload.get("run_id", "airflow-manual"),
-            "dataset_name": payload.get("dataset_name", "airflow_synthetic_sample_sync"),
-            "records_received": payload.get("records_received", len(normalized)),
-            "records_valid": payload.get("records_valid", len(normalized)),
-            "records_duplicates": payload.get("records_duplicates", 0),
-            "records_failed": payload.get("records_failed", 0),
-            "entities_extracted": entities_count,
-            "relationships_extracted": relationships_count,
-            "extraction_mode": ", ".join(sorted(modes_used)) if modes_used else (extraction_mode or "none"),
-            "started_at": payload.get("started_at", ""),
-            "completed_at": payload.get("completed_at", ""),
-            "neo4j_persisted": store.available,
-        }
-        store.record_ingestion_run(run_summary)
+        persisted = persist_normalized_records(
+            normalized,
+            graph_store=store,
+            run_id=payload.get("run_id", "airflow-manual"),
+            dataset_name=payload.get("dataset_name", "airflow_synthetic_sample_sync"),
+            records_received=payload.get("records_received", len(normalized)),
+            records_valid=payload.get("records_valid", len(normalized)),
+            records_updated=payload.get("records_updated", 0),
+            records_duplicates=payload.get("records_duplicates", 0),
+            records_failed=payload.get("records_failed", 0),
+            started_at=payload.get("started_at", ""),
+            completed_at=payload.get("completed_at", ""),
+            extraction_mode=extraction_mode,
+        )
+        stored_count = persisted["stored_in_neo4j"]
+        entities_count = persisted["entities_extracted"]
+        relationships_count = persisted["relationships_extracted"]
         logger.info(
             "Completed graph persistence: processed=%d neo4j_stored=%d entities=%d relationships=%d",
             len(normalized),

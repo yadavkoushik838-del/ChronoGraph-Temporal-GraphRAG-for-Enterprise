@@ -49,6 +49,14 @@ class SlidingWindowRateLimiter:
             bucket = self._hits[client_host]
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
+            if len(self._hits) > 2048:
+                stale_hosts = [
+                    host
+                    for host, hits in self._hits.items()
+                    if host != client_host and (not hits or hits[-1] < cutoff)
+                ]
+                for host in stale_hosts:
+                    del self._hits[host]
             if len(bucket) >= limit:
                 raise HTTPException(
                     status_code=429,
