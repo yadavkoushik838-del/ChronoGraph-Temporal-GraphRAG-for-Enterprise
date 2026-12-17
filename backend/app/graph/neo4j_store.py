@@ -124,6 +124,13 @@ class GraphStore:
                 pass
             self.driver = None
 
+    @staticmethod
+    def _execute_write(session: Any, work_fn: Any, *args: Any, **kwargs: Any) -> Any:
+        exec_fn = getattr(session, "execute_write", None)
+        if callable(exec_fn):
+            return exec_fn(work_fn, *args, **kwargs)
+        return work_fn(session, *args, **kwargs)
+
     def ensure_schema(self) -> None:
         if not self.available:
             return
@@ -131,78 +138,89 @@ class GraphStore:
             for stmt in SCHEMA_STATEMENTS:
                 session.run(stmt)
 
-    def get_seen_keys(self) -> tuple[set[str], set[str]]:
+    def get_seen_id_hashes(self) -> dict[str, str]:
         if not self.available:
-            return (
-                set(self.local_store.sources.keys()),
-                {
-                    s["content_hash"]
-                    for s in self.local_store.sources.values()
-                    if s.get("content_hash")
-                },
-            )
-        query = "MATCH (s:Source) RETURN s.id AS id, s.content_hash AS content_hash"
+            return {
+                sid: str(s.get("content_hash") or "")
+                for sid, s in self.local_store.sources.items()
+                if sid
+            }
+        query = "MATCH (s:Source) RETURN s.id AS id, coalesce(s.content_hash, '') AS content_hash"
         with self.driver.session() as session:
             rows = list(session.run(query))
-        ids = {r["id"] for r in rows if r.get("id")}
-        hashes = {r["content_hash"] for r in rows if r.get("content_hash")}
-        return ids, hashes
+        return {
+            str(r["id"]): str(r.get("content_hash") or "")
+            for r in rows
+            if r.get("id")
+        }
+
+    def get_seen_keys(self) -> tuple[set[str], set[str]]:
+        id_hashes = self.get_seen_id_hashes()
+        return set(id_hashes.keys()), {h for h in id_hashes.values() if h}
 
     def record_ingestion_run(self, run_summary: dict[str, Any]) -> None:
-        self.local_store.record_ingestion_run(run_summary)
         if not self.available:
+            self.local_store.record_ingestion_run(run_summary)
             return
         with self.driver.session() as session:
-            session.run(
-                """
-                MERGE (r:IngestionRun {run_id: $run_id})
-                SET r.dataset_name = $dataset_name,
-                    r.records_valid = $records_valid,
-                    r.records_duplicates = $records_duplicates,
-                    r.records_failed = $records_failed,
-                    r.entities_extracted = $entities_extracted,
-                    r.relationships_extracted = $relationships_extracted,
-                    r.extraction_mode = $extraction_mode,
-                    r.completed_at = $completed_at
-                """,
-                run_id=run_summary["run_id"],
-                dataset_name=run_summary.get("dataset_name", ""),
-                records_valid=run_summary.get("records_valid", 0),
-                records_duplicates=run_summary.get("records_duplicates", 0),
-                records_failed=run_summary.get("records_failed", 0),
-                entities_extracted=run_summary.get("entities_extracted", 0),
-                relationships_extracted=run_summary.get("relationships_extracted", 0),
-                extraction_mode=run_summary.get("extraction_mode", ""),
-                completed_at=run_summary.get("completed_at", ""),
+            self._execute_write(
+                session,
+                lambda tx: tx.run(
+                    """
+                    MERGE (r:IngestionRun {run_id: $run_id})
+                    SET r.dataset_name = $dataset_name,
+                        r.records_valid = $records_valid,
+                        r.records_updated = $records_updated,
+                        r.records_duplicates = $records_duplicates,
+                        r.records_failed = $records_failed,
+                        r.entities_extracted = $entities_extracted,
+                        r.relationships_extracted = $relationships_extracted,
+                        r.extraction_mode = $extraction_mode,
+                        r.completed_at = $completed_at
+                    """,
+                    run_id=run_summary["run_id"],
+                    dataset_name=run_summary.get("dataset_name", ""),
+                    records_valid=run_summary.get("records_valid", 0),
+                    records_updated=run_summary.get("records_updated", 0),
+                    records_duplicates=run_summary.get("records_duplicates", 0),
+                    records_failed=run_summary.get("records_failed", 0),
+                    entities_extracted=run_summary.get("entities_extracted", 0),
+                    relationships_extracted=run_summary.get("relationships_extracted", 0),
+                    extraction_mode=run_summary.get("extraction_mode", ""),
+                    completed_at=run_summary.get("completed_at", ""),
+                ),
             )
 
     def record_investigation(self, entry: dict[str, Any]) -> None:
-        self.local_store.record_investigation(entry)
         if not self.available:
+            self.local_store.record_investigation(entry)
             return
         with self.driver.session() as session:
-            session.run(
-                """
-                CREATE (i:Investigation {
-                    session_id: $session_id,
-                    question: $question,
-                    evidence_count: $evidence_count,
-                    synthesis_mode: $synthesis_mode,
-                    graph_available: $graph_available,
-                    timestamp: $timestamp
-                })
-                """,
-                session_id=entry.get("session_id", ""),
-                question=entry.get("question", ""),
-                evidence_count=entry.get("evidence_count", 0),
-                synthesis_mode=entry.get("synthesis_mode", ""),
-                graph_available=bool(entry.get("graph_available", True)),
-                timestamp=entry.get("timestamp", ""),
+            self._execute_write(
+                session,
+                lambda tx: tx.run(
+                    """
+                    CREATE (i:Investigation {
+                        session_id: $session_id,
+                        question: $question,
+                        evidence_count: $evidence_count,
+                        synthesis_mode: $synthesis_mode,
+                        graph_available: $graph_available,
+                        timestamp: $timestamp
+                    })
+                    """,
+                    session_id=entry.get("session_id", ""),
+                    question=entry.get("question", ""),
+                    evidence_count=entry.get("evidence_count", 0),
+                    synthesis_mode=entry.get("synthesis_mode", ""),
+                    graph_available=bool(entry.get("graph_available", True)),
+                    timestamp=entry.get("timestamp", ""),
+                ),
             )
 
     def write_source_metadata(self, record: dict[str, Any]) -> None:
-        self.local_store.write_source_metadata(record)
         if not self.available:
+            self.local_store.write_source_metadata(record)
             return
         ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         query = """
@@ -239,110 +257,168 @@ class GraphStore:
             "metadata_json": json.dumps(record.get("metadata", {})),
         }
         with self.driver.session() as session:
-            session.run(query, **params)
+            self._execute_write(session, lambda tx: tx.run(query, **params))
 
-    def write_extraction(self, extraction: ExtractionResult) -> bool:
-        self.local_store.write_extraction(extraction)
+    @staticmethod
+    def _tx_write_extraction(
+        tx: Any,
+        extraction: ExtractionResult,
+        ingested_at: str,
+        replace_source_edges: bool,
+    ) -> None:
+        tx.run(
+            """
+            MERGE (s:Source {id: $source_id})
+            SET s.type = $source_type,
+                s.source_name = coalesce(s.source_name, $source_type),
+                s.original_ref = coalesce(s.original_ref, $source_id),
+                s.timestamp = datetime($timestamp),
+                s.timestamp_str = $timestamp,
+                s.text = $text,
+                s.summary = $summary,
+                s.extraction_mode = $extraction_mode,
+                s.model_used = $model_used,
+                s.ingested_at = coalesce(s.ingested_at, $ingested_at)
+            MERGE (ts:Timestamp {iso_date: $iso_date})
+            MERGE (s)-[:OCCURRED_AT]->(ts)
+            """,
+            source_id=extraction.source_id,
+            source_type=extraction.source_type,
+            timestamp=extraction.timestamp,
+            iso_date=extraction.timestamp[:10] if extraction.timestamp else "1970-01-01",
+            text=extraction.text,
+            summary=extraction.summary,
+            extraction_mode=extraction.extraction_mode,
+            model_used=extraction.model_used,
+            ingested_at=ingested_at,
+        )
+
+        if replace_source_edges:
+            tx.run(
+                """
+                MATCH (s:Source {id: $source_id})-[m:MENTIONS]->(:Entity)
+                DELETE m
+                """,
+                source_id=extraction.source_id,
+            )
+            tx.run(
+                """
+                MATCH (:Entity)-[r {source_id: $source_id}]->(:Entity)
+                DELETE r
+                """,
+                source_id=extraction.source_id,
+            )
+
+        entities_by_label: dict[str, list[dict[str, Any]]] = {}
+        for ent in extraction.entities:
+            label = validate_entity_label(ent.type)
+            entities_by_label.setdefault(label, []).append(
+                {
+                    "canonical_key": make_canonical_key(ent.type, ent.canonical_name),
+                    "name": ent.canonical_name,
+                    "entity_type": ent.type,
+                    "confidence": ent.confidence,
+                }
+            )
+
+        for label, rows in entities_by_label.items():
+            tx.run(
+                f"""
+                UNWIND $rows AS row
+                MERGE (e:Entity {{canonical_key: row.canonical_key}})
+                SET e:{label},
+                    e.name = row.name,
+                    e.entity_type = row.entity_type,
+                    e.first_seen = CASE
+                        WHEN e.first_seen IS NULL OR $timestamp < e.first_seen THEN $timestamp
+                        ELSE e.first_seen
+                    END,
+                    e.last_seen = CASE
+                        WHEN e.last_seen IS NULL OR $timestamp > e.last_seen THEN $timestamp
+                        ELSE e.last_seen
+                    END,
+                    e.confidence = CASE
+                        WHEN e.confidence IS NULL OR e.confidence < row.confidence THEN row.confidence
+                        ELSE e.confidence
+                    END
+                WITH e
+                MATCH (s:Source {{id: $source_id}})
+                MERGE (s)-[:MENTIONS {{timestamp: datetime($timestamp)}}]->(e)
+                """,
+                rows=rows,
+                source_id=extraction.source_id,
+                timestamp=extraction.timestamp,
+            )
+
+        rels_by_signature: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for rel in extraction.relationships:
+            sig = (
+                validate_entity_label(rel.source_type),
+                validate_relation_type(rel.relation),
+                validate_entity_label(rel.target_type),
+            )
+            rels_by_signature.setdefault(sig, []).append(
+                {
+                    "src_key": make_canonical_key(rel.source_type, rel.source),
+                    "src_name": rel.source,
+                    "src_type": rel.source_type,
+                    "tgt_key": make_canonical_key(rel.target_type, rel.target),
+                    "tgt_name": rel.target,
+                    "tgt_type": rel.target_type,
+                    "source_id": rel.source_id,
+                    "timestamp": rel.timestamp,
+                    "evidence": rel.evidence,
+                    "confidence": rel.confidence,
+                    "uncertain": rel.uncertain,
+                }
+            )
+
+        for (src_label, rel_type, tgt_label), rows in rels_by_signature.items():
+            tx.run(
+                f"""
+                UNWIND $rows AS row
+                MERGE (a:Entity {{canonical_key: row.src_key}})
+                SET a:{src_label}, a.name = row.src_name, a.entity_type = row.src_type
+                MERGE (b:Entity {{canonical_key: row.tgt_key}})
+                SET b:{tgt_label}, b.name = row.tgt_name, b.entity_type = row.tgt_type
+                MERGE (a)-[r:{rel_type} {{source_id: row.source_id}}]->(b)
+                SET r.timestamp = datetime($timestamp),
+                    r.timestamp_str = row.timestamp,
+                    r.valid_from = datetime($timestamp),
+                    r.provenance = row.source_id,
+                    r.source_type = $source_type,
+                    r.evidence = row.evidence,
+                    r.confidence = row.confidence,
+                    r.uncertain = row.uncertain
+                """,
+                rows=rows,
+                source_id=extraction.source_id,
+                source_type=extraction.source_type,
+                timestamp=extraction.timestamp,
+            )
+
+    def write_extraction(
+        self,
+        extraction: ExtractionResult,
+        *,
+        replace_source_edges: bool = False,
+    ) -> bool:
         if not self.available:
+            self.local_store.write_extraction(
+                extraction,
+                replace_source_edges=replace_source_edges,
+            )
             return False
 
         ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.driver.session() as session:
-            session.run(
-                """
-                MERGE (s:Source {id: $source_id})
-                SET s.type = $source_type,
-                    s.source_name = coalesce(s.source_name, $source_type),
-                    s.original_ref = coalesce(s.original_ref, $source_id),
-                    s.timestamp = datetime($timestamp),
-                    s.timestamp_str = $timestamp,
-                    s.text = $text,
-                    s.summary = $summary,
-                    s.extraction_mode = $extraction_mode,
-                    s.model_used = $model_used,
-                    s.ingested_at = coalesce(s.ingested_at, $ingested_at)
-                MERGE (ts:Timestamp {iso_date: $iso_date})
-                MERGE (s)-[:OCCURRED_AT]->(ts)
-                """,
-                source_id=extraction.source_id,
-                source_type=extraction.source_type,
-                timestamp=extraction.timestamp,
-                iso_date=extraction.timestamp[:10] if extraction.timestamp else "1970-01-01",
-                text=extraction.text,
-                summary=extraction.summary,
-                extraction_mode=extraction.extraction_mode,
-                model_used=extraction.model_used,
-                ingested_at=ingested_at,
+            self._execute_write(
+                session,
+                self._tx_write_extraction,
+                extraction,
+                ingested_at,
+                replace_source_edges,
             )
-
-            for ent in extraction.entities:
-                label = validate_entity_label(ent.type)
-                canon_key = make_canonical_key(ent.type, ent.canonical_name)
-                session.run(
-                    f"""
-                    MERGE (e:Entity {{canonical_key: $canonical_key}})
-                    SET e:{label},
-                        e.name = $name,
-                        e.entity_type = $entity_type,
-                        e.first_seen = CASE
-                            WHEN e.first_seen IS NULL OR $timestamp < e.first_seen THEN $timestamp
-                            ELSE e.first_seen
-                        END,
-                        e.last_seen = CASE
-                            WHEN e.last_seen IS NULL OR $timestamp > e.last_seen THEN $timestamp
-                            ELSE e.last_seen
-                        END,
-                        e.confidence = CASE
-                            WHEN e.confidence IS NULL OR e.confidence < $confidence THEN $confidence
-                            ELSE e.confidence
-                        END
-                    WITH e
-                    MATCH (s:Source {{id: $source_id}})
-                    MERGE (s)-[:MENTIONS {{timestamp: datetime($timestamp)}}]->(e)
-                    """,
-                    canonical_key=canon_key,
-                    name=ent.canonical_name,
-                    entity_type=ent.type,
-                    confidence=ent.confidence,
-                    source_id=extraction.source_id,
-                    timestamp=extraction.timestamp,
-                )
-
-            for rel in extraction.relationships:
-                rel_type = validate_relation_type(rel.relation)
-                src_label = validate_entity_label(rel.source_type)
-                tgt_label = validate_entity_label(rel.target_type)
-                src_key = make_canonical_key(rel.source_type, rel.source)
-                tgt_key = make_canonical_key(rel.target_type, rel.target)
-                session.run(
-                    f"""
-                    MERGE (a:Entity {{canonical_key: $src_key}})
-                    SET a:{src_label}, a.name = $src_name, a.entity_type = $src_type
-                    MERGE (b:Entity {{canonical_key: $tgt_key}})
-                    SET b:{tgt_label}, b.name = $tgt_name, b.entity_type = $tgt_type
-                    MERGE (a)-[r:{rel_type} {{source_id: $source_id}}]->(b)
-                    SET r.timestamp = datetime($timestamp),
-                        r.timestamp_str = $timestamp,
-                        r.valid_from = datetime($timestamp),
-                        r.provenance = $source_id,
-                        r.source_type = $source_type,
-                        r.evidence = $evidence,
-                        r.confidence = $confidence,
-                        r.uncertain = $uncertain
-                    """,
-                    src_key=src_key,
-                    src_name=rel.source,
-                    src_type=rel.source_type,
-                    tgt_key=tgt_key,
-                    tgt_name=rel.target,
-                    tgt_type=rel.target_type,
-                    source_id=rel.source_id,
-                    source_type=extraction.source_type,
-                    timestamp=rel.timestamp,
-                    evidence=rel.evidence,
-                    confidence=rel.confidence,
-                    uncertain=rel.uncertain,
-                )
         return True
 
     def write_fact(self, fact: dict[str, Any]) -> bool:
@@ -350,8 +426,8 @@ class GraphStore:
             extraction = ExtractionResult.model_validate(fact["structured"])
             return self.write_extraction(extraction)
 
-        self.local_store.write_legacy_fact(fact)
         if not self.available:
+            self.local_store.write_legacy_fact(fact)
             return False
 
         query = """
@@ -367,7 +443,7 @@ class GraphStore:
         MERGE (s)-[:MENTIONS]->(e)
         """
         with self.driver.session() as session:
-            session.run(query, **fact)
+            self._execute_write(session, lambda tx: tx.run(query, **fact))
         return True
 
     def get_decision_anchors(self) -> list[dict[str, str]]:
@@ -794,10 +870,37 @@ class GraphStore:
                     id=resolved_id,
                 )
             ]
+            neighbor_ids = sorted(
+                {
+                    nid
+                    for rel in rels
+                    for nid in (rel.get("source"), rel.get("target"))
+                    if nid
+                }
+            )
+            if resolved_id not in neighbor_ids:
+                neighbor_ids.insert(0, resolved_id)
+            neighbors = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (e:Entity)
+                    WHERE e.canonical_key IN $neighbor_ids AND e.entity_type <> 'Date'
+                    RETURN e.canonical_key AS id,
+                           e.name AS name,
+                           e.entity_type AS type,
+                           coalesce(e.confidence, 0.85) AS confidence,
+                           e.first_seen AS first_seen,
+                           e.last_seen AS last_seen
+                    ORDER BY e.name ASC
+                    """,
+                    neighbor_ids=neighbor_ids,
+                )
+            ]
         return {
             "node": node_dict,
             "relationships": rels,
-            "neighbors": [],
+            "neighbors": neighbors,
             "sources": sources,
         }
 
@@ -1098,6 +1201,6 @@ class GraphStore:
                 {"community_id": cid, "size": len(members), "members": sorted(members)[:10]}
                 for cid, members in sorted(comm_groups.items(), key=lambda x: len(x[1]), reverse=True)
             ],
-            "recent_ingestions": neo4j_runs or list(reversed(self.local_store.ingestion_runs[-10:])),
-            "latest_investigations": neo4j_invs or list(reversed(self.local_store.recent_investigations[-10:])),
+            "recent_ingestions": neo4j_runs,
+            "latest_investigations": neo4j_invs,
         }

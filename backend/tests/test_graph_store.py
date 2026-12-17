@@ -196,3 +196,110 @@ def test_neo4j_query_temporal_rejects_relation_only_hits_when_topic_absent(tmp_p
     assert res["subgraph"]["nodes"] == []
     assert res["subgraph"]["edges"] == []
     store.close()
+
+
+def test_neo4j_transactional_unwind_writes_skip_local_mirror_and_handle_failure(tmp_path):
+    class _TxSession(_FakeSession):
+        def __init__(self, calls_log, exec_calls, fail=False):
+            super().__init__(calls_log)
+            self.exec_calls = exec_calls
+            self.fail = fail
+
+        def execute_write(self, fn, *args, **kwargs):
+            self.exec_calls.append(fn.__name__)
+            if self.fail:
+                raise RuntimeError("simulated Neo4j write transaction failure")
+            return fn(self, *args, **kwargs)
+
+    class _TxDriver(_FakeDriver):
+        def __init__(self):
+            super().__init__()
+            self.exec_calls = []
+            self.fail_next = False
+
+        def session(self):
+            return _TxSession(self.calls, self.exec_calls, fail=self.fail_next)
+
+    driver = _TxDriver()
+    store = GraphStore(storage_dir=str(tmp_path), driver=driver)
+
+    extraction = extract_structured_record(
+        {
+            "id": "slack-tx-1",
+            "source": "slack",
+            "timestamp": "2023-03-04T09:30:00Z",
+            "author": "Bob",
+            "text": "Bob proposed evaluating GCP and Kubernetes instead of AWS.",
+        },
+        mode="heuristic",
+    )
+    assert store.write_extraction(extraction) is True
+    assert "_tx_write_extraction" in driver.exec_calls
+    unwind_queries = [(q, p) for q, p in driver.calls if "UNWIND $rows AS row" in q]
+    assert len(unwind_queries) >= 2
+    assert any(len(p["rows"]) >= 2 for _, p in unwind_queries)
+    # Neo4j active backend must NOT eagerly mirror state to local JSON file
+    assert not (tmp_path / "graph_state.json").exists()
+
+    # Upsert with replace_source_edges=True cleans old source edges inside the transaction
+    driver.calls.clear()
+    assert store.write_extraction(extraction, replace_source_edges=True) is True
+    assert any("DELETE r" in q and p.get("source_id") == "slack-tx-1" for q, p in driver.calls)
+
+    # Transaction failure propagates cleanly without falling back to local_store write
+    driver.fail_next = True
+    with pytest.raises(RuntimeError, match="write transaction failure"):
+        store.write_extraction(extraction)
+    assert not (tmp_path / "graph_state.json").exists()
+    store.close()
+
+
+def test_neo4j_get_node_neighborhood_returns_neighbors(tmp_path):
+    class _NeighborhoodSession(_FakeSession):
+        def run(self, query, **params):
+            self.calls_log.append((query, params))
+            if "RETURN e.canonical_key AS id, e.name AS name" in query:
+                return _FakeResult(
+                    [{"id": "Technology:gcp", "name": "GCP", "type": "Technology", "confidence": 0.9, "first_seen": "2023-03-04T09:30:00Z", "last_seen": "2023-08-28T09:00:00Z"}]
+                )
+            if "MATCH (a:Entity)-[r]->(b:Entity)" in query:
+                return _FakeResult(
+                    [
+                        {
+                            "source": "Person:bob",
+                            "source_name": "Bob",
+                            "source_type": "Person",
+                            "relation": "PROPOSED",
+                            "target": "Technology:gcp",
+                            "target_name": "GCP",
+                            "target_type": "Technology",
+                            "timestamp": "2023-03-04T09:30:00Z",
+                            "source_id": "slack-002",
+                            "evidence": "Bob proposed evaluating GCP.",
+                            "confidence": 0.9,
+                            "uncertain": False,
+                        }
+                    ]
+                )
+            if "MATCH (s:Source)-[:MENTIONS]->(e:Entity" in query:
+                return _FakeResult([{"source_id": "slack-002", "source_type": "slack", "source_name": "Slack", "original_ref": "slack-002", "timestamp": "2023-03-04T09:30:00Z", "text": "Bob proposed evaluating GCP.", "author": "Bob", "team": None}])
+            if "WHERE e.canonical_key IN $neighbor_ids" in query:
+                assert "Person:bob" in params["neighbor_ids"]
+                return _FakeResult(
+                    [
+                        {"id": "Person:bob", "name": "Bob", "type": "Person", "confidence": 0.9, "first_seen": "2023-03-04T09:30:00Z", "last_seen": "2023-03-04T09:30:00Z"},
+                        {"id": "Technology:gcp", "name": "GCP", "type": "Technology", "confidence": 0.9, "first_seen": "2023-03-04T09:30:00Z", "last_seen": "2023-08-28T09:00:00Z"},
+                    ]
+                )
+            return _FakeResult([])
+
+    class _NeighborhoodDriver(_FakeDriver):
+        def session(self):
+            return _NeighborhoodSession(self.calls)
+
+    store = GraphStore(storage_dir=str(tmp_path), driver=_NeighborhoodDriver())
+    detail = store.get_node_neighborhood("Technology:gcp")
+    assert detail is not None
+    assert len(detail["neighbors"]) == 2
+    assert {n["id"] for n in detail["neighbors"]} == {"Person:bob", "Technology:gcp"}
+    store.close()

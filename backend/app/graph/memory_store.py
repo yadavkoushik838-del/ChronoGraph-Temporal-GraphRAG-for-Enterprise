@@ -90,8 +90,26 @@ class LocalGraphStore:
         )
         self.sources[sid] = existing
 
-    def write_extraction(self, extraction: ExtractionResult) -> bool:
+    def write_extraction(
+        self,
+        extraction: ExtractionResult,
+        *,
+        replace_source_edges: bool = False,
+    ) -> bool:
         sid = extraction.source_id
+        if replace_source_edges:
+            stale_ids = [
+                rel_id
+                for rel_id, rel in self.relationships.items()
+                if rel.get("source_id") == sid
+            ]
+            for rel_id in stale_ids:
+                del self.relationships[rel_id]
+            for ent in self.entities.values():
+                sids = ent.get("source_ids") or []
+                if sid in sids:
+                    ent["source_ids"] = [s for s in sids if s != sid]
+
         src_entry = self.sources.get(sid, {})
         src_entry.update(
             {
