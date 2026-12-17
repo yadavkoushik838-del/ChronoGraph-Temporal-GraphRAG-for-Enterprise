@@ -41,10 +41,10 @@ ChronoGraph is an AI-powered **Temporal GraphRAG** platform that reconstructs *w
 
 1. **Multi-Source Ingestion & Enterprise Connectors**: Normalized adapters for Slack, GitHub, Jira, and generic JSON payloads (`UTC` normalization, ID + SHA-256 deduplication, source provenance, incremental cursors).
 2. **Temporal Entity & Relationship Extraction**: Extracts 9 entity types (`Person`, `Team`, `Organization`, `Technology`, `Project`, `Decision`, `Event`, `Problem`, `Date`) and typed relationships (`WORKED_ON`, `PROPOSED`, `DECIDED`, `DEPENDS_ON`, `REPLACED`, `DISCUSSED`, `CAUSED`, `PARTICIPATED_IN`, `ADVOCATED_FOR`, `ARGUED_AGAINST`, `RAISED_CONCERN`, `COMMITTED_CODE`, `IMPLEMENTED`, `RESOLVED`, `EVALUATED`).
-3. **Neo4j 5 Temporal Knowledge Graph**: Parameterized Cypher with strict label/relationship allowlists, valid-time properties, `:IngestionRun` & `:Investigation` persistence, plus explicit Demo Graph Mode when Neo4j is unreachable.
-4. **Temporal GraphRAG Engine**: Query planning for date ranges, quarters, months, `as of` point-in-time queries, before/after decision anchors, and pronoun follow-ups; structures answers into *Confirmed Facts*, *Evidence-Supported Interpretations*, and *Unknown / Insufficient Information* with fabricated-citation scrubbing.
-5. **7 Enterprise UI Views**: **Dashboard** (with explicit synthetic demo-data indicators), **AI Chat** (SSE streaming, session history, citation drawer), **Knowledge Graph** (React Flow interactive exploration), **Timeline Explorer**, **Source Explorer**, **Analytics & Summarization**, and **Settings** (live service probes, optional session `X-API-Key`, SaaS connector test/sync controls).
-6. **API Security & Reliability**: Optional `X-API-Key` / Bearer authentication (`hmac.compare_digest`), sliding-window rate limiter, credential masking in logs/API responses, and prompt-injection delimiters.
+3. **Neo4j 5 Temporal Knowledge Graph**: Parameterized `UNWIND` batched Cypher writes via `session.execute_write`, strict label/relationship allowlists, valid-time properties, stale-edge reconciliation on content updates, `:IngestionRun` & `:Investigation` persistence, plus explicit Demo Graph fallback when Neo4j is unreachable.
+4. **Temporal GraphRAG Engine**: Query planning supporting date ranges, quarters, months, explicit `QueryRequest.as_of` point-in-time cutoffs, before/after decision anchors, and pronoun follow-ups; structures answers into *Confirmed Facts*, *Evidence-Supported Interpretations*, and *Unknown / Insufficient Information* with fabricated-citation scrubbing.
+5. **7 Enterprise UI Views**: **Dashboard** (with explicit synthetic demo-data indicators), **AI Chat** (`AbortController` cancellation, `X-API-Key` SSE streaming, session history, citation drawer), **Knowledge Graph** (debounced search + React Flow exploration), **Timeline Explorer**, **Source Explorer**, **Analytics & Summarization**, and **Settings** (live service probes, optional session `X-API-Key`, SaaS connector test/sync controls honoring LLM extraction mode).
+6. **API Security, Service DI & CI**: FastAPI `app.state.services` dependency injection (`ServiceContainer`), modular `api/` routers & `services/` layer, `APP_ENV=production` secret guard, optional `X-API-Key` / Bearer auth (`hmac.compare_digest`), sliding-window rate limiter, and `.github/workflows/ci.yml` CI verification.
 
 ---
 
@@ -52,6 +52,7 @@ ChronoGraph is an AI-powered **Temporal GraphRAG** platform that reconstructs *w
 
 ```
 ChronoGraph/
+├── .github/workflows/ci.yml          # GitHub Actions CI (backend, Neo4j service, frontend, Gitleaks)
 ├── airflow/
 │   ├── Dockerfile                    # Apache Airflow 2.10 image with backend PYTHONPATH
 │   ├── requirements-airflow.txt      # Backend dependencies installed into Airflow image
@@ -59,16 +60,19 @@ ChronoGraph/
 ├── backend/
 │   ├── Dockerfile
 │   ├── docker-entrypoint.sh          # Waits for containerized Ollama when enabled
+│   ├── pyproject.toml                # Ruff lint configuration
 │   ├── requirements.txt
 │   ├── app/
 │   │   ├── config.py                 # Pydantic settings & secret masking
-│   │   ├── main.py                   # FastAPI application & routes
-│   │   ├── models.py                 # Request/response schemas
-│   │   ├── security.py               # Optional X-API-Key & sliding-window rate limiter
-│   │   ├── connectors/               # Slack, GitHub, Jira REST connectors & state manager
+│   │   ├── main.py                   # create_app() + lifespan DI container setup
+│   │   ├── models.py                 # Request/response schemas (including QueryRequest.as_of)
+│   │   ├── security.py               # Production secret guard, X-API-Key & rate limiter
+│   │   ├── api/                      # Modular FastAPI routers & dependency providers
+│   │   ├── services/                 # ServiceContainer, unified ingestion & investigation services
+│   │   ├── connectors/               # Slack, GitHub, Jira REST connectors & target cursor state
 │   │   ├── conversations/            # Multi-turn session store
 │   │   ├── extraction/               # LlamaIndex + Ollama extractor + deterministic fallback
-│   │   ├── graph/                    # Neo4j 5 driver store, schema allowlists, demo mirror
+│   │   ├── graph/                    # Neo4j 5 batched UNWIND driver store & demo fallback
 │   │   ├── ingestion/                # Pipeline, adapters, UTC normalizer, synthetic loaders
 │   │   ├── retrieval/                # Temporal query planner & graph retrieval
 │   │   ├── summarization/            # Community & entity summarization
@@ -86,6 +90,7 @@ ChronoGraph/
 │   ├── DOCKER.md                     # Container stack & persistence guide
 │   └── SCHEMA.md                     # Neo4j temporal graph schema
 ├── frontend/
+│   ├── .eslintrc.json                # ESLint config (next/core-web-vitals + next/typescript)
 │   ├── Dockerfile
 │   ├── app/                          # Next.js entry page & layout
 │   ├── components/                   # Dashboard, Chat, Graph, Timeline, Sources, Analytics, Settings
@@ -215,6 +220,9 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentTy
 
 $q3 = @{ question = "What was the historical state of the project as of 2023-07-01?" } | ConvertTo-Json
 Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentType "application/json" -Body $q3
+
+$q4 = @{ question = "What concerns were raised about AWS?"; as_of = "2023-07-01" } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentType "application/json" -Body $q4
 ```
 
 ---
@@ -222,8 +230,11 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/query" -ContentTy
 ## Testing Instructions
 
 ```powershell
-# Backend tests (ingestion, extractors, mocked connectors, mocked & conditional live Neo4j, API E2E, Docker config)
+# Backend integrity, Ruff lint, compile check & unit tests (isolated mode when NEO4J_URI unset)
 cd backend
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\ruff.exe check --config pyproject.toml app tests ..\airflow\dags
+.\.venv\Scripts\python.exe -m compileall -q app tests ..\airflow\dags
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Optional: Verify live Neo4j persistence test from host against Dockerized Neo4j (Bolt on localhost:7687)
@@ -232,10 +243,11 @@ cd backend
 # Optional: Enable live SaaS credential checks (only when real tokens are configured in environment)
 # $env:RUN_LIVE_SAAS_TESTS = "1"; .\.venv\Scripts\python.exe -m pytest tests/test_connectors.py -v
 
-# Frontend TypeScript check, Jest tests, and Next.js production build
+# Frontend TypeScript check, ESLint check, Jest tests, and Next.js production build
 cd ..\frontend
 npm run typecheck
-npm test
+npm run lint
+npm test -- --watchAll=false
 npm run build
 ```
 

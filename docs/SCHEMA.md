@@ -52,3 +52,10 @@ Every relationship between `:Entity` nodes stores temporal & provenance properti
 - `BELONGS_TO`
 - `OCCURRED_AT` (`:Source` or `:Event` -> `:Timestamp` / `:Date`)
 - `MENTIONS` (`:Source` -> `:Entity`)
+
+## Transactional Persistence & Storage Semantics
+
+- **Batched `execute_write` Writes**: When Neo4j 5 is connected (`GraphStore.available == True`), ingestion writes `:Source`, `:Timestamp`, `:Entity` (grouped by allowlisted label), and relationships (grouped by `(relation_type, from_label, to_label)`) via parameterized `UNWIND $rows AS row` queries inside managed write transactions (`session.execute_write`).
+- **Content-Hash Upserts & Edge Replacement**: During connector or update-aware re-ingestion (`replace_source_edges=True`), existing relationships tagged with an updated `source_id` are removed transactionally before inserting the newly extracted relationships.
+- **No Eager Disk Mirroring in Neo4j Mode**: `graph_state.json` writes are bypassed while Neo4j is active, avoiding split-brain analytics and unnecessary disk churn while preserving JSON/NetworkX fallback storage when Neo4j is offline.
+- **Neighbor Hydration**: `get_node_neighborhood` executes a parameterized neighbor query to return full `neighbors` node summaries alongside incident relationships and supporting source records.

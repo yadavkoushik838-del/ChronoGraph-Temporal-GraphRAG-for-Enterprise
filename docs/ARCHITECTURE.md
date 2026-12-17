@@ -7,10 +7,10 @@ Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datas
         │
         ▼
 [Module 1: Ingestion Pipeline & Enterprise Connectors]
-  - Slack Web API (OAuth bot token, channels, threads, users, permalinks, oldest cursor)
-  - GitHub REST API (PAT, issues, PRs, reviews, comments, commits, Link pagination, since cursor)
-  - Jira REST API (Cloud Basic Auth / Data Center PAT, JQL, ADF text, changelog transitions)
-  - Retry/429 backoff, UTC ISO-8601 Normalization, SHA-256 Content-Hash Deduplication
+  - Slack Web API (OAuth bot token, channels, paginated threads, users, permalinks, per-channel cursors)
+  - GitHub REST API (PAT, issues, PRs, paginated reviews & comments, commits, per-repo cursors)
+  - Jira REST API (Cloud Basic Auth / Data Center PAT, JQL, ADF text, changelog transitions, per-project cursors)
+  - Retry/429/5xx backoff, UTC ISO-8601 Normalization, SHA-256 Content-Hash Upsert & Deduplication
   - Provenance Metadata (source_name, original_ref, synthetic flag)
         │
         ▼
@@ -24,27 +24,34 @@ Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datas
         ▼
 [Module 3: Neo4j 5 Temporal Knowledge Graph]
   - Parameterized Cypher with allowlisted Labels & Relationship Types
+  - Transactional batched `UNWIND` writes via `execute_write` and stale-edge replacement on content updates
   - Valid-time (`valid_from`), `first_seen`/`last_seen`, provenance & `:Timestamp` links
-  - Synchronized In-Memory / JSON Demo Graph mirror when Neo4j is offline (`demo_mode: true`)
+  - In-Memory / JSON Demo Graph fallback when Neo4j is offline (`demo_mode: true`; disk mirror skipped when Neo4j is active)
         │
         ▼
 [Module 4 & 9: Temporal GraphRAG & Summarization Engine]
-  - Query Planner (entities, relation intents, point-in-time/quarter/month/between bounds, before/after anchors, follow-up coreference)
+  - Query Planner (entities, relation intents, explicit `as_of`/date bounds, before/after anchors, follow-up coreference)
   - Chronological Graph Retrieval + Subgraph Path Extraction
   - Ollama Synthesis (Confirmed Facts / Evidence-Supported Interpretations / Unknown Information)
   - Strict Citation Verifier (normalizes `[source_id=...]` and strips fabricated IDs)
   - SSE Token Streaming & Community Summarization
         │
         ▼
+[FastAPI Application Services & Modular Routers]
+  - `create_app()` + `lifespan()` DI via `app.state.services` (`ServiceContainer`)
+  - Shared `ingestion_service` & `investigation_service` powering REST routes & Airflow DAG tasks
+        │
+        ▼
 [Next.js + Tailwind + React Flow Enterprise UI]
   - Dashboard (with Synthetic Demo Dataset indicator) · AI Chat · Knowledge Graph
   - Timeline Explorer · Source Explorer · Analytics & Summarization · Settings (API Auth + SaaS Connectors)
+  - `AbortController` request cancellation, debounced search filtering, and `X-API-Key` SSE headers
 ```
 
 ## Security & Trust Boundaries
 
 1. **Untrusted Data Isolation & Delimiter Escaping**: Historical Slack/GitHub/Jira payloads are wrapped in `<UNTRUSTED_RECORD_CONTENT>` and `<HISTORICAL_EVIDENCE>` delimiters, and embedded closing tags inside record text are neutralized (`[delimiter-escaped]`) so untrusted records cannot break prompt boundaries.
 2. **Cypher Injection Prevention**: Every Cypher query uses `$parameter` bindings. Node labels and relationship types are strictly validated against allowlists in `backend/app/graph/schema.py`.
-3. **API Authentication, Security Headers & Rate Limiting**: When `CHRONOGRAPH_API_KEY` is configured, mutating/admin routes (`POST`/`PATCH`/`DELETE` ingestion, connectors, settings, conversations) require `X-API-Key` or `Authorization: Bearer` (constant-time `hmac.compare_digest` check), paired with a thread-safe `SlidingWindowRateLimiter` and defensive HTTP headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, and `Cache-Control: no-store` on `/api/`).
+3. **API Authentication, Production Startup Guard & Rate Limiting**: When `CHRONOGRAPH_API_KEY` is configured, mutating/admin routes (`POST`/`PATCH`/`DELETE` ingestion, connectors, settings, conversations) and streaming/query auth headers require `X-API-Key` or `Authorization: Bearer` (constant-time `hmac.compare_digest` check), paired with a thread-safe `SlidingWindowRateLimiter` and defensive HTTP headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, and `Cache-Control: no-store` on `/api/`). Setting `APP_ENV=production` fails startup unless `CHRONOGRAPH_API_KEY` is configured and non-default Neo4j credentials are set.
 4. **Citation Grounding**: Every `[source_id]` emitted by the LLM is cross-checked against retrieved evidence IDs; unverified IDs are scrubbed before delivery, and UI external links allow only `http://` / `https://` URLs with `rel="noopener noreferrer"`.
-5. **Credential Hygiene**: `.env` is excluded from Git via `.gitignore`; `GET /api/settings`, `GET /api/health`, `GET /api/connectors`, `ConnectorError` messages, and `GraphStore.connection_error` redact tokens and passwords.
+5. **Credential Hygiene & CI Checks**: `.env` is excluded from Git via `.gitignore`; `GET /api/settings`, `GET /api/health`, `GET /api/connectors`, `ConnectorError` messages, and `GraphStore.connection_error` redact tokens and passwords. `.github/workflows/ci.yml` validates dependency integrity, Ruff, TypeScript, ESLint, Jest, pytest + Neo4j 5 integration, Next.js build, and Gitleaks secret scanning without production credentials.
