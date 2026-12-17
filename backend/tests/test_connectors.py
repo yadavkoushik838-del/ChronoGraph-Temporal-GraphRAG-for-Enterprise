@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
 
 import httpx
 import pytest
@@ -359,6 +358,255 @@ def test_connector_manager_syncs_and_deduplicates_provenance(tmp_path):
     assert second["records_valid"] == 0
     assert second["records_duplicates"] == 1
     assert store.get_analytics()["totals"]["source_records"] == 1
+
+
+def test_connector_manager_reconciles_github_pr_and_jira_updates(tmp_path):
+    gh_phase = {"step": 1}
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/platform/issues":
+            if gh_phase["step"] == 1:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "number": 42,
+                            "title": "Evaluate AWS RDS vs Cloud SQL",
+                            "body": "Chen proposed evaluating Cloud SQL.",
+                            "state": "open",
+                            "updated_at": "2023-06-01T10:00:00Z",
+                            "user": {"login": "Chen"},
+                            "comments": 0,
+                            "pull_request": {},
+                            "html_url": "https://github.com/acme/platform/pull/42",
+                        }
+                    ],
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 42,
+                        "title": "Evaluate AWS RDS vs Cloud SQL",
+                        "body": "Chen proposed evaluating Cloud SQL.",
+                        "state": "closed",
+                        "updated_at": "2023-06-05T15:00:00Z",
+                        "user": {"login": "Chen"},
+                        "comments": 0,
+                        "pull_request": {"merged_at": "2023-06-05T15:00:00Z"},
+                        "html_url": "https://github.com/acme/platform/pull/42",
+                    }
+                ],
+            )
+        if request.url.path == "/repos/acme/platform/pulls/42/reviews":
+            if gh_phase["step"] == 1:
+                return httpx.Response(200, json=[])
+            return httpx.Response(
+                200,
+                json=[{"user": {"login": "Priya"}, "state": "APPROVED", "body": "SOC2 verified on GCP Cloud SQL."}],
+            )
+        if request.url.path == "/repos/acme/platform/commits":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    jira_phase = {"step": 1}
+
+    def jira_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            if jira_phase["step"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "isLast": True,
+                        "issues": [
+                            {
+                                "key": "OPS-99",
+                                "fields": {
+                                    "summary": "Review Kubernetes throttling incident",
+                                    "description": {"type": "doc", "content": [{"type": "text", "text": "Marcus reported EKS control-plane throttling."}]},
+                                    "updated": "2023-07-01T09:00:00Z",
+                                    "reporter": {"displayName": "Marcus"},
+                                    "status": {"name": "Open"},
+                                    "comment": {"total": 0, "comments": []},
+                                },
+                                "changelog": {"histories": []},
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "isLast": True,
+                    "issues": [
+                        {
+                            "key": "OPS-99",
+                            "fields": {
+                                "summary": "Review Kubernetes throttling incident",
+                                "description": {"type": "doc", "content": [{"type": "text", "text": "Marcus resolved incident by migrating to GKE Autopilot."}]},
+                                "updated": "2023-07-10T11:30:00Z",
+                                "reporter": {"displayName": "Marcus"},
+                                "status": {"name": "Done"},
+                                "comment": {
+                                    "total": 1,
+                                    "comments": [
+                                        {"author": {"displayName": "Maya"}, "body": {"type": "doc", "content": [{"type": "text", "text": "Maya approved GKE Autopilot rollout."}]}}
+                                    ],
+                                },
+                            },
+                            "changelog": {
+                                "histories": [
+                                    {"author": {"displayName": "Maya"}, "items": [{"field": "status", "fromString": "Open", "toString": "Done"}]}
+                                ]
+                            },
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    gh = GitHubConnector(token="ghp_mock", repos=["acme/platform"], transport=httpx.MockTransport(gh_handler))
+    jira = JiraConnector(base_url="https://acme.atlassian.net", email="ops@acme.dev", api_token="tok", project_keys=["OPS"], transport=httpx.MockTransport(jira_handler))
+    manager = ConnectorManager(storage_dir=str(tmp_path), connectors={"github": gh, "jira": jira})
+
+    gh_first = manager.sync_connector("github", graph_store=store, extraction_mode="heuristic")
+    assert gh_first["records_valid"] == 1
+    assert gh_first["records_updated"] == 0
+
+    gh_phase["step"] = 2
+    gh_second = manager.sync_connector("github", graph_store=store, extraction_mode="heuristic")
+    assert gh_second["records_valid"] == 1
+    assert gh_second["records_updated"] == 1
+    assert "Priya review [APPROVED]: SOC2 verified on GCP Cloud SQL." in store.local_store.sources["github-acme-platform-pr-42"]["text"]
+    assert "SOC2" in store.local_store.sources["github-acme-platform-pr-42"]["entities"]
+
+    # Third unchanged sync must be strictly idempotent
+    gh_third = manager.sync_connector("github", graph_store=store, extraction_mode="heuristic")
+    assert gh_third["records_valid"] == 0
+    assert gh_third["records_updated"] == 0
+    assert gh_third["records_duplicates"] == 1
+
+    jira_first = manager.sync_connector("jira", graph_store=store, extraction_mode="heuristic")
+    assert jira_first["records_valid"] == 1
+    assert jira_first["records_updated"] == 0
+
+    jira_phase["step"] = 2
+    jira_second = manager.sync_connector("jira", graph_store=store, extraction_mode="heuristic")
+    assert jira_second["records_valid"] == 1
+    assert jira_second["records_updated"] == 1
+    assert "Maya transitioned status from Open to Done" in store.local_store.sources["OPS-99"]["text"]
+    assert store.get_analytics()["totals"]["source_records"] == 2
+
+    jira_third = manager.sync_connector("jira", graph_store=store, extraction_mode="heuristic")
+    assert jira_third["records_valid"] == 0
+    assert jira_third["records_duplicates"] == 1
+
+
+def test_per_target_cursors_isolated_across_slack_github_and_jira(tmp_path):
+    slack_seen_oldest: dict[str, list[str | None]] = {"C100": [], "C200": []}
+
+    def slack_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.split("/")[-1]
+        if path == "auth.test":
+            return httpx.Response(200, json={"ok": True, "team": "Acme", "url": "https://acme.slack.com"})
+        if path == "conversations.history":
+            ch = request.url.params.get("channel", "")
+            oldest = request.url.params.get("oldest")
+            slack_seen_oldest.setdefault(ch, []).append(oldest)
+            if ch == "C100":
+                msgs = [] if oldest and float(oldest) >= 1700000000.0 else [{"ts": "1700000000.000100", "user": "U1", "text": "Alice discussed EKS costs."}]
+                return httpx.Response(200, json={"ok": True, "has_more": False, "messages": msgs})
+            if ch == "C200":
+                msgs = [] if oldest and float(oldest) >= 1680000000.0 else [{"ts": "1680000000.000100", "user": "U2", "text": "Bob proposed GCP GKE."}]
+                return httpx.Response(200, json={"ok": True, "has_more": False, "messages": msgs})
+        if path == "users.info":
+            return httpx.Response(200, json={"ok": True, "user": {"profile": {"real_name": "Engineer"}}})
+        return httpx.Response(404)
+
+    gh_seen_since: dict[str, list[str | None]] = {}
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        parts = [p for p in request.url.path.split("/") if p]
+        if len(parts) >= 4 and parts[0] == "repos" and parts[3] == "issues":
+            repo = f"{parts[1]}/{parts[2]}"
+            gh_seen_since.setdefault(repo, []).append(request.url.params.get("since"))
+            if repo == "acme/infra":
+                return httpx.Response(200, json=[{"number": 1, "title": "Infra PR", "body": "Chen tested GCP.", "updated_at": "2024-02-01T00:00:00Z", "user": {"login": "Chen"}, "comments": 0, "pull_request": {}, "html_url": "https://github.com/acme/infra/pull/1"}])
+            if repo == "acme/api":
+                return httpx.Response(200, json=[{"number": 2, "title": "API PR", "body": "Elena updated Payments API.", "updated_at": "2023-05-01T00:00:00Z", "user": {"login": "Elena"}, "comments": 0, "pull_request": {}, "html_url": "https://github.com/acme/api/pull/2"}])
+        return httpx.Response(200, json=[])
+
+    jira_jqls: list[str] = []
+
+    def jira_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            jql = request.url.params.get("jql", "")
+            jira_jqls.append(jql)
+            if 'project IN ("ARCH")' in jql and "2024-02-01" not in jql:
+                return httpx.Response(200, json={"isLast": True, "issues": [{"key": "ARCH-1", "fields": {"summary": "ARCH item", "description": "Architecture review.", "updated": "2024-02-01T10:00:00Z", "comment": {"comments": []}}}]})
+            if 'project IN ("OPS")' in jql and "2023-06-01" not in jql:
+                return httpx.Response(200, json={"isLast": True, "issues": [{"key": "OPS-1", "fields": {"summary": "OPS item", "description": "Operations runbook.", "updated": "2023-06-01T10:00:00Z", "comment": {"comments": []}}}]})
+            return httpx.Response(200, json={"isLast": True, "issues": []})
+        return httpx.Response(404)
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    slack = SlackConnector(bot_token="mock-slack-token", channel_ids=["C100", "C200"], transport=httpx.MockTransport(slack_handler))
+    gh = GitHubConnector(token="ghp-multi", repos=["acme/infra"], transport=httpx.MockTransport(gh_handler))
+    jira = JiraConnector(base_url="https://acme.atlassian.net", email="ops@acme.dev", api_token="tok", project_keys=["ARCH", "OPS"], transport=httpx.MockTransport(jira_handler))
+    mgr = ConnectorManager(storage_dir=str(tmp_path), connectors={"slack": slack, "github": gh, "jira": jira})
+
+    # Slack run 1 stops at limit=1 after C100; C200 must keep an empty cursor rather than inheriting C100's 1700000000
+    s1 = mgr.sync_connector("slack", graph_store=store, limit=1, extraction_mode="heuristic")
+    assert s1["target_cursors_after"] == {"C100": "1700000000.000100"}
+
+    # Slack run 2 queries C100 with oldest=1700000000.000100 and C200 with oldest=None so historical 1680000000 arrives
+    s2 = mgr.sync_connector("slack", graph_store=store, limit=10, extraction_mode="heuristic")
+    assert slack_seen_oldest["C100"] == [None, "1700000000.000100"]
+    assert slack_seen_oldest["C200"] == [None]
+    assert s2["target_cursors_after"]["C200"] == "1680000000.000100"
+    assert "slack-C200-1680000000.000100" in store.local_store.sources
+
+    # GitHub newly added second repository must NOT inherit first repo's newer cursor
+    mgr.sync_connector("github", graph_store=store, targets=["acme/infra"], extraction_mode="heuristic")
+    gh2 = mgr.sync_connector("github", graph_store=store, targets=["acme/infra", "acme/api"], extraction_mode="heuristic")
+    assert gh_seen_since["acme/api"] == [None]
+    assert gh2["target_cursors_after"]["acme/infra"] == "2024-02-01T00:00:00Z"
+    assert gh2["target_cursors_after"]["acme/api"] == "2023-05-01T00:00:00Z"
+
+    # Jira maintains independent JQL cursors per project and blocks invalid JQL project keys
+    mgr.sync_connector("jira", graph_store=store, extraction_mode="heuristic")
+    jira2 = mgr.sync_connector("jira", graph_store=store, extraction_mode="heuristic")
+    assert jira2["target_cursors_after"] == {"ARCH": "2024-02-01T10:00:00Z", "OPS": "2023-06-01T10:00:00Z"}
+    assert any('project IN ("ARCH") AND updated >= "2024-02-01 10:00"' in q for q in jira_jqls)
+    assert any('project IN ("OPS") AND updated >= "2023-06-01 10:00"' in q for q in jira_jqls)
+
+    from app.connectors.base import ConnectorError
+
+    with pytest.raises(ConnectorError, match="Invalid Jira project key"):
+        jira.fetch_records(targets=['OPS" OR 1=1'])
+
+
+def test_base_connector_retries_transient_503():
+    attempts = {"n": 0}
+
+    def retry_handler(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(503, headers={"Retry-After": "0"}, json={"error": "unavailable"})
+        return httpx.Response(200, json={"login": "recovered-bot"})
+
+    gh = GitHubConnector(
+        token="ghp_retry",
+        repos=["acme/infra"],
+        max_retries=2,
+        sleep_fn=lambda _: None,
+        transport=httpx.MockTransport(retry_handler),
+    )
+    res = gh.test_connection()
+    assert res["ok"] is True
+    assert res["login"] == "recovered-bot"
+    assert attempts["n"] == 2
 
 
 @pytest.mark.skipif(

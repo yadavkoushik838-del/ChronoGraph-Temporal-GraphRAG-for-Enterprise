@@ -36,8 +36,10 @@ class IngestionBatchResult(BaseModel):
     dataset_name: str
     records_received: int
     records_valid: int
+    records_updated: int = 0
     records_duplicates: int
     records_failed: int
+    updated_record_ids: list[str] = Field(default_factory=list)
     normalized_records: list[NormalizedRecord] = Field(default_factory=list)
     errors: list[IngestionError] = Field(default_factory=list)
     started_at: str

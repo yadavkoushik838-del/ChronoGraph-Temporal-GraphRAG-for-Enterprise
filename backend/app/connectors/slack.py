@@ -42,6 +42,7 @@ class SlackConnector(BaseConnector):
             "token_configured": bool(self.bot_token),
             "last_sync_at": st.get("last_sync_at"),
             "cursor": st.get("cursor"),
+            "target_cursors": st.get("target_cursors") or {},
             "last_error": st.get("last_error"),
         }
 
@@ -85,6 +86,7 @@ class SlackConnector(BaseConnector):
         since: str | None = None,
         targets: list[str] | None = None,
         limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
         if not self.is_configured():
             raise ConnectorAuthError("SLACK_BOT_TOKEN is not configured.")
@@ -92,6 +94,7 @@ class SlackConnector(BaseConnector):
         warnings: list[str] = []
         records: list[dict[str, Any]] = []
         max_ts = since
+        per_channel_cursors: dict[str, str] = dict(target_cursors or {})
         user_cache: dict[str, str] = {}
 
         with self._build_client(headers=self._headers()) as client:
@@ -104,7 +107,7 @@ class SlackConnector(BaseConnector):
 
             if not target_channels:
                 cursor: str | None = None
-                while len(target_channels) < 20:
+                while len(target_channels) < 100:
                     params: dict[str, Any] = {"types": "public_channel,private_channel", "limit": 50}
                     if cursor:
                         params["cursor"] = cursor
@@ -120,6 +123,7 @@ class SlackConnector(BaseConnector):
 
             if not target_channels:
                 warnings.append("No Slack channels found or configured in SLACK_CHANNEL_IDS.")
+                self.last_target_cursors = per_channel_cursors
                 return [], since, warnings
 
             def resolve_user(uid: str | None) -> str | None:
@@ -141,12 +145,14 @@ class SlackConnector(BaseConnector):
                 if len(records) >= limit:
                     break
                 ch_label = channel_names.get(ch_id, ch_id)
+                ch_since = since if since is not None else per_channel_cursors.get(ch_id)
+                ch_max_ts = ch_since
                 hist_cursor: str | None = None
 
                 while len(records) < limit:
                     params = {"channel": ch_id, "limit": min(100, limit - len(records))}
-                    if since:
-                        params["oldest"] = since
+                    if ch_since:
+                        params["oldest"] = ch_since
                     if hist_cursor:
                         params["cursor"] = hist_cursor
 
@@ -168,20 +174,32 @@ class SlackConnector(BaseConnector):
                             else f"{ch_id}/{ts}"
                         )
 
-                        # Fetch thread replies when present
+                        # Fetch all pages of thread replies when present
                         thread_texts = [text]
                         if int(msg.get("reply_count") or 0) > 0:
                             try:
-                                replies_resp = self._slack_get(
-                                    client,
-                                    "conversations.replies",
-                                    params={"channel": ch_id, "ts": ts, "limit": 25},
-                                )
-                                for rep in replies_resp.get("messages", [])[1:]:
-                                    rep_text = str(rep.get("text") or "").strip()
-                                    if rep_text:
-                                        rep_author = resolve_user(rep.get("user")) or "Reply"
-                                        thread_texts.append(f"{rep_author} replied: {rep_text}")
+                                rep_cursor: str | None = None
+                                page_idx = 0
+                                while True:
+                                    rep_params: dict[str, Any] = {"channel": ch_id, "ts": ts, "limit": 100}
+                                    if rep_cursor:
+                                        rep_params["cursor"] = rep_cursor
+                                    replies_resp = self._slack_get(
+                                        client,
+                                        "conversations.replies",
+                                        params=rep_params,
+                                    )
+                                    rep_msgs = replies_resp.get("messages", [])
+                                    sliced = rep_msgs[1:] if page_idx == 0 else rep_msgs
+                                    for rep in sliced:
+                                        rep_text = str(rep.get("text") or "").strip()
+                                        if rep_text:
+                                            rep_author = resolve_user(rep.get("user")) or "Reply"
+                                            thread_texts.append(f"{rep_author} replied: {rep_text}")
+                                    rep_cursor = (replies_resp.get("response_metadata") or {}).get("next_cursor") or None
+                                    page_idx += 1
+                                    if not rep_cursor or not replies_resp.get("has_more"):
+                                        break
                             except ConnectorError as exc:
                                 warnings.append(f"Failed fetching thread {ts}: {exc}")
 
@@ -200,6 +218,8 @@ class SlackConnector(BaseConnector):
                                 "synthetic": False,
                             }
                         )
+                        if not ch_max_ts or float(ts) > float(ch_max_ts):
+                            ch_max_ts = ts
                         if not max_ts or float(ts) > float(max_ts):
                             max_ts = ts
                         if len(records) >= limit:
@@ -209,4 +229,24 @@ class SlackConnector(BaseConnector):
                     if not hist_cursor or not history.get("has_more"):
                         break
 
+                if ch_max_ts:
+                    per_channel_cursors[ch_id] = ch_max_ts
+
+        self.last_target_cursors = per_channel_cursors
         return records, max_ts, warnings
+
+    def fetch_with_target_cursors(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, dict[str, str], list[str]]:
+        records, next_cursor, warnings = self.fetch_records(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+        return records, next_cursor, dict(self.last_target_cursors), warnings

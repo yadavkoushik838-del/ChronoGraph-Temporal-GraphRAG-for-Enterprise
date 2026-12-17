@@ -8,9 +8,7 @@ from app.connectors.base import BaseConnector, ConnectorError, ConnectorStateSto
 from app.connectors.github import GitHubConnector
 from app.connectors.jira import JiraConnector
 from app.connectors.slack import SlackConnector
-from app.extraction.extractor import extract_structured_record
 from app.extraction.ollama_client import OllamaClientManager
-from app.ingestion.pipeline import IngestionPipeline
 
 
 class ConnectorManager:
@@ -57,14 +55,17 @@ class ConnectorManager:
     ) -> dict[str, Any]:
         conn = self.get_connector(provider)
         saved_state = self.state_store.get(provider)
-        effective_since = since or saved_state.get("cursor")
+        saved_target_cursors: dict[str, str] = dict(saved_state.get("target_cursors") or {})
+        legacy_cursor = saved_state.get("cursor") if not saved_target_cursors else None
+        effective_since = since if since is not None else legacy_cursor
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         try:
-            raw_records, next_cursor, warnings = conn.fetch_records(
+            raw_records, next_cursor, next_target_cursors, warnings = conn.fetch_with_target_cursors(
                 since=effective_since,
                 targets=targets,
                 limit=limit,
+                target_cursors=None if since is not None else saved_target_cursors,
             )
         except ConnectorError as exc:
             self.state_store.update(
@@ -73,69 +74,50 @@ class ConnectorManager:
             )
             raise
 
-        seen_ids, seen_hashes = graph_store.get_seen_keys()
-        pipeline = IngestionPipeline(existing_ids=seen_ids, existing_hashes=seen_hashes)
-        batch = pipeline.process_batch(raw_records, dataset_name=f"connector_{provider}")
+        from app.services.ingestion_service import ingest_records_batch
 
-        stored_neo4j = 0
-        entities_count = 0
-        relationships_count = 0
-        modes_used: set[str] = set()
+        res = ingest_records_batch(
+            raw_records,
+            graph_store=graph_store,
+            ollama_manager=ollama_manager,
+            dataset_name=f"connector_{provider}",
+            extraction_mode=extraction_mode,
+            allow_content_updates=True,
+        )
 
-        for record in batch.normalized_records:
-            rec_dict = record.model_dump()
-            graph_store.write_source_metadata(rec_dict)
-            extraction = extract_structured_record(
-                rec_dict,
-                mode=extraction_mode,
-                ollama_manager=ollama_manager,
-            )
-            modes_used.add(extraction.extraction_mode)
-            entities_count += len(extraction.entities)
-            relationships_count += len(extraction.relationships)
-            if graph_store.write_extraction(extraction):
-                stored_neo4j += 1
-
-        resolved_mode = ", ".join(sorted(modes_used)) if modes_used else (extraction_mode or settings.extraction_mode)
-        run_summary = {
-            "run_id": batch.run_id,
-            "dataset_name": f"connector_{provider}",
-            "records_received": batch.records_received,
-            "records_valid": batch.records_valid,
-            "records_duplicates": batch.records_duplicates,
-            "records_failed": batch.records_failed,
-            "entities_extracted": entities_count,
-            "relationships_extracted": relationships_count,
-            "extraction_mode": resolved_mode,
-            "started_at": batch.started_at,
-            "completed_at": batch.completed_at,
-            "neo4j_persisted": graph_store.available,
-        }
-        graph_store.record_ingestion_run(run_summary)
-
+        merged_cursors = {**saved_target_cursors, **next_target_cursors}
+        summary_cursor = (
+            next_cursor
+            or (max(merged_cursors.values()) if merged_cursors else None)
+            or saved_state.get("cursor")
+        )
         self.state_store.update(
             provider,
             {
                 "last_sync_at": now_utc,
-                "cursor": next_cursor or effective_since,
+                "cursor": summary_cursor,
+                "target_cursors": merged_cursors,
                 "last_error": None,
-                "last_records_valid": batch.records_valid,
+                "last_records_valid": res["records_valid"],
+                "last_records_updated": res["records_updated"],
             },
         )
 
         return {
             "provider": provider,
-            "run_id": batch.run_id,
+            "run_id": res["run_id"],
             "records_fetched": len(raw_records),
-            "records_valid": batch.records_valid,
-            "records_duplicates": batch.records_duplicates,
-            "records_failed": batch.records_failed,
-            "records_stored_in_neo4j": stored_neo4j,
-            "entities_extracted": entities_count,
-            "relationships_extracted": relationships_count,
+            "records_valid": res["records_valid"],
+            "records_updated": res["records_updated"],
+            "records_duplicates": res["records_duplicates"],
+            "records_failed": res["records_failed"],
+            "records_stored_in_neo4j": res["records_stored_in_neo4j"],
+            "entities_extracted": res["entities_extracted"],
+            "relationships_extracted": res["relationships_extracted"],
             "cursor_before": effective_since,
-            "cursor_after": next_cursor or effective_since,
+            "cursor_after": summary_cursor,
+            "target_cursors_after": merged_cursors,
             "demo_mode": not graph_store.available,
             "warnings": warnings,
-            "errors": [e.model_dump() for e in batch.errors],
+            "errors": res["errors"],
         }

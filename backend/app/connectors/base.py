@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -18,10 +19,11 @@ class ConnectorAuthError(ConnectorError):
 
 
 class ConnectorStateStore:
-    """Persists incremental sync cursors and last-run metadata (never stores credentials)."""
+    """Thread-safe atomic JSON persistence for connector incremental cursors (never stores secrets)."""
 
     def __init__(self, storage_dir: str | Path):
         self.file_path = Path(storage_dir) / "connector_state.json"
+        self._lock = threading.Lock()
         self.state: dict[str, dict[str, Any]] = {}
         self._load()
 
@@ -35,17 +37,28 @@ class ConnectorStateStore:
 
     def _save(self) -> None:
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self.file_path.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
+        tmp_path = self.file_path.with_name(f"{self.file_path.name}.tmp")
+        tmp_path.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
+        tmp_path.replace(self.file_path)
 
     def get(self, provider: str) -> dict[str, Any]:
-        return dict(self.state.get(provider, {}))
+        with self._lock:
+            entry = dict(self.state.get(provider, {}))
+            if "target_cursors" in entry and isinstance(entry["target_cursors"], dict):
+                entry["target_cursors"] = dict(entry["target_cursors"])
+            return entry
 
     def update(self, provider: str, patch: dict[str, Any]) -> dict[str, Any]:
-        cur = self.state.get(provider, {})
-        cur.update(patch)
-        self.state[provider] = cur
-        self._save()
-        return dict(cur)
+        with self._lock:
+            cur = dict(self.state.get(provider, {}))
+            if "target_cursors" in patch and isinstance(patch["target_cursors"], dict):
+                merged = dict(cur.get("target_cursors") or {})
+                merged.update(patch["target_cursors"])
+                patch = {**patch, "target_cursors": merged}
+            cur.update(patch)
+            self.state[provider] = cur
+            self._save()
+            return dict(cur)
 
 
 class BaseConnector(ABC):
@@ -106,12 +119,12 @@ class BaseConnector(ABC):
                         f"{self.provider} authorization denied (HTTP 403): check token scopes or workspace access."
                     )
 
-            if resp.status_code in {429, 403} and attempt < self.max_retries:
+            if resp.status_code in {429, 403, 502, 503, 504} and attempt < self.max_retries:
                 retry_after_raw = resp.headers.get("Retry-After")
                 try:
-                    wait_seconds = min(float(retry_after_raw), 10.0) if retry_after_raw else (1.0 * (attempt + 1))
+                    wait_seconds = min(float(retry_after_raw), 10.0) if retry_after_raw else (1.0 * (2**attempt))
                 except ValueError:
-                    wait_seconds = 1.0 * (attempt + 1)
+                    wait_seconds = 1.0 * (2**attempt)
                 self.sleep_fn(max(0.0, wait_seconds))
                 attempt += 1
                 continue
@@ -148,3 +161,20 @@ class BaseConnector(ABC):
         limit: int = 100,
     ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
         """Fetch records incrementally. Returns (raw_records, next_cursor, warnings)."""
+
+    def fetch_with_target_cursors(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, dict[str, str], list[str]]:
+        """Fetch records returning (raw_records, summary_cursor, per_target_cursors, warnings)."""
+        records, next_cursor, warnings = self.fetch_records(
+            since=since,
+            targets=targets,
+            limit=limit,
+        )
+        per_target = dict(getattr(self, "last_target_cursors", {}) or {})
+        return records, next_cursor, per_target, warnings

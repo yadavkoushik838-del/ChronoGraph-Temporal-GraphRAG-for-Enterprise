@@ -48,6 +48,7 @@ class QueryRequest(BaseModel):
     question: str = Field(min_length=3, max_length=1500)
     session_id: str | None = None
     conversation_history: list[ChatTurn] = Field(default_factory=list)
+    as_of: str | None = None
     start_date: str | None = None
     end_date: str | None = None
     source_types: list[str] = Field(default_factory=list)
@@ -164,6 +165,7 @@ class IngestResponse(BaseModel):
     run_id: str
     records_received: int
     records_valid: int
+    records_updated: int = 0
     records_duplicates: int
     records_failed: int
     records_loaded: int

@@ -43,6 +43,7 @@ class GitHubConnector(BaseConnector):
             "token_configured": bool(self.token),
             "last_sync_at": st.get("last_sync_at"),
             "cursor": st.get("cursor"),
+            "target_cursors": st.get("target_cursors") or {},
             "last_error": st.get("last_error"),
         }
 
@@ -102,6 +103,7 @@ class GitHubConnector(BaseConnector):
         since: str | None = None,
         targets: list[str] | None = None,
         limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
         if not self.token:
             raise ConnectorAuthError("GITHUB_TOKEN is not configured.")
@@ -112,30 +114,38 @@ class GitHubConnector(BaseConnector):
         warnings: list[str] = []
         records: list[dict[str, Any]] = []
         max_ts = since
+        per_repo_cursors: dict[str, str] = dict(target_cursors or {})
 
         with self._build_client(headers=self._headers()) as client:
-            for repo in repo_list:
+            for idx, repo in enumerate(repo_list):
                 if len(records) >= limit:
                     break
-                per_repo_budget = max(10, (limit - len(records)) // 2)
+                remaining_global = limit - len(records)
+                remaining_repos = max(1, len(repo_list) - idx)
+                repo_quota = max(2, remaining_global // remaining_repos)
+                issue_budget = max(1, repo_quota if len(repo_list) == 1 else (repo_quota // 2 + repo_quota % 2))
+                repo_since = since if since is not None else per_repo_cursors.get(repo)
+                repo_max_ts = repo_since
 
                 # 1. Issues & Pull Requests (GitHub /issues returns both; pull_request key distinguishes PRs)
                 issue_params: dict[str, Any] = {
                     "state": "all",
                     "sort": "updated",
                     "direction": "asc",
-                    "per_page": min(50, per_repo_budget),
+                    "per_page": min(50, issue_budget),
                 }
-                if since:
-                    issue_params["since"] = since
+                if repo_since:
+                    issue_params["since"] = repo_since
 
                 issues = self._get_paginated(
                     client,
                     f"{self.api_url}/repos/{repo}/issues",
                     issue_params,
-                    max_items=per_repo_budget,
+                    max_items=issue_budget,
                 )
                 for item in issues:
+                    if len(records) >= limit:
+                        break
                     number = item.get("number")
                     is_pr = "pull_request" in item
                     kind = "pull_request" if is_pr else "issue"
@@ -144,14 +154,14 @@ class GitHubConnector(BaseConnector):
                     labels = [lbl.get("name") for lbl in (item.get("labels") or []) if lbl.get("name")]
                     body_parts = [str(item.get("body") or "").strip()]
 
-                    # Fetch comments
+                    # Fetch paginated issue/PR comments
                     if int(item.get("comments") or 0) > 0:
                         try:
                             comments = self._get_paginated(
                                 client,
                                 f"{self.api_url}/repos/{repo}/issues/{number}/comments",
-                                {"per_page": 20},
-                                max_items=20,
+                                {"per_page": 50},
+                                max_items=100,
                             )
                             for c in comments:
                                 c_author = (c.get("user") or {}).get("login") or "reviewer"
@@ -161,14 +171,14 @@ class GitHubConnector(BaseConnector):
                         except ConnectorError as exc:
                             warnings.append(f"Comments fetch failed for {repo}#{number}: {exc}")
 
-                    # Fetch PR reviews (approvals, change requests / objections)
+                    # Fetch paginated PR reviews (approvals, change requests / objections)
                     if is_pr:
                         try:
                             reviews = self._get_paginated(
                                 client,
                                 f"{self.api_url}/repos/{repo}/pulls/{number}/reviews",
-                                {"per_page": 20},
-                                max_items=20,
+                                {"per_page": 50},
+                                max_items=100,
                             )
                             for rev in reviews:
                                 r_author = (rev.get("user") or {}).get("login") or "reviewer"
@@ -203,21 +213,26 @@ class GitHubConnector(BaseConnector):
                     else:
                         rec["issue_number"] = number
                     records.append(rec)
+                    if ts and (not repo_max_ts or ts > repo_max_ts):
+                        repo_max_ts = ts
                     if ts and (not max_ts or ts > max_ts):
                         max_ts = ts
 
                 # 2. Commits
-                if len(records) < limit:
-                    commit_params: dict[str, Any] = {"per_page": min(50, limit - len(records))}
-                    if since:
-                        commit_params["since"] = since
+                commit_budget = max(0, min(limit - len(records), repo_quota if len(repo_list) == 1 else max(1, repo_quota // 2)))
+                if commit_budget > 0:
+                    commit_params: dict[str, Any] = {"per_page": min(50, commit_budget)}
+                    if repo_since:
+                        commit_params["since"] = repo_since
                     commits = self._get_paginated(
                         client,
                         f"{self.api_url}/repos/{repo}/commits",
                         commit_params,
-                        max_items=limit - len(records),
+                        max_items=commit_budget,
                     )
                     for c_item in commits:
+                        if len(records) >= limit:
+                            break
                         sha = str(c_item.get("sha") or "")
                         commit_meta = c_item.get("commit") or {}
                         c_author_meta = commit_meta.get("author") or {}
@@ -241,7 +256,29 @@ class GitHubConnector(BaseConnector):
                                 "synthetic": False,
                             }
                         )
+                        if c_ts and (not repo_max_ts or c_ts > repo_max_ts):
+                            repo_max_ts = c_ts
                         if c_ts and (not max_ts or c_ts > max_ts):
                             max_ts = c_ts
 
+                if repo_max_ts:
+                    per_repo_cursors[repo] = repo_max_ts
+
+        self.last_target_cursors = per_repo_cursors
         return records[:limit], max_ts, warnings
+
+    def fetch_with_target_cursors(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, dict[str, str], list[str]]:
+        records, next_cursor, warnings = self.fetch_records(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+        return records, next_cursor, dict(self.last_target_cursors), warnings
