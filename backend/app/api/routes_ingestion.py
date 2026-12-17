@@ -14,13 +14,17 @@ from app.models import IngestRecordsRequest, IngestResponse
 from app.security import rate_limiter, require_api_key
 from app.services.ingestion_service import ingest_records_batch
 
-router = APIRouter(prefix="/api", tags=["ingestion"])
+router = APIRouter(
+    prefix="/api",
+    tags=["ingestion"],
+    dependencies=[Depends(require_api_key)],
+)
 
 
 @router.post(
     "/ingest/sample",
     response_model=IngestResponse,
-    dependencies=[Depends(require_api_key), Depends(rate_limiter.check)],
+    dependencies=[Depends(rate_limiter.check)],
 )
 def ingest_sample(
     include_all: bool = Query(default=True, description="Include extended Slack/GitHub/Jira sample sets"),
@@ -45,7 +49,7 @@ def ingest_sample(
 @router.post(
     "/ingest/records",
     response_model=IngestResponse,
-    dependencies=[Depends(require_api_key), Depends(rate_limiter.check)],
+    dependencies=[Depends(rate_limiter.check)],
 )
 def ingest_records(
     request: IngestRecordsRequest,
@@ -67,7 +71,7 @@ def ingest_records(
 @router.post(
     "/ingest/upload",
     response_model=IngestResponse,
-    dependencies=[Depends(require_api_key), Depends(rate_limiter.check)],
+    dependencies=[Depends(rate_limiter.check)],
 )
 async def ingest_upload(
     file: UploadFile = File(...),

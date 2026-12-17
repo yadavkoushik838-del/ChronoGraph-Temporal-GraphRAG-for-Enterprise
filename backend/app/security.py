@@ -10,13 +10,42 @@ from fastapi import Header, HTTPException, Request
 from app.config import settings
 
 
+_PRODUCTION_ENV_NAMES = frozenset({"prod", "production"})
+
+
+def is_production_env(app_env: str | None = None) -> bool:
+    """Return True when runtime environment is configured for production."""
+    raw = app_env if app_env is not None else settings.app_env
+    return (raw or "development").strip().lower() in _PRODUCTION_ENV_NAMES
+
+
+def validate_cors_origins(
+    origins: list[str] | None = None,
+    *,
+    allow_credentials: bool = True,
+) -> None:
+    """Reject wildcard CORS origins whenever credentials are enabled."""
+    if not allow_credentials:
+        return
+    configured = origins if origins is not None else settings.cors_origins
+    if any("*" in origin.strip() for origin in configured):
+        raise RuntimeError(
+            "Wildcard CORS_ORIGINS ('*') is not permitted when allow_credentials=True."
+        )
+
+
 def require_api_key(
     x_api_key: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ) -> None:
-    """Protect mutating/admin routes when CHRONOGRAPH_API_KEY is configured."""
+    """Protect forensic read and mutating routes when CHRONOGRAPH_API_KEY is set or in production."""
     configured = settings.chronograph_api_key.strip()
     if not configured:
+        if is_production_env():
+            raise HTTPException(
+                status_code=503,
+                detail="API authentication is not configured for production mode.",
+            )
         return
 
     candidate = (x_api_key or "").strip()

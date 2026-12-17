@@ -7,8 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.api.deps import get_graph_store, get_ollama_manager
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
+from app.security import require_api_key
 
-router = APIRouter(prefix="/api", tags=["graph-and-sources"])
+router = APIRouter(
+    prefix="/api",
+    tags=["graph-and-sources"],
+    dependencies=[Depends(require_api_key)],
+)
 
 
 @router.get("/graph")

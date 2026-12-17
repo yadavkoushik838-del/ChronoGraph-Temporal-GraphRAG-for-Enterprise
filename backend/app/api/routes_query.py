@@ -13,7 +13,11 @@ from app.security import rate_limiter, require_api_key
 from app.services.investigation_service import run_query, stream_query
 from app.summarization.summarizer import summarize_graph_scope
 
-router = APIRouter(prefix="/api", tags=["graphrag-and-conversations"])
+router = APIRouter(
+    prefix="/api",
+    tags=["graphrag-and-conversations"],
+    dependencies=[Depends(require_api_key)],
+)
 
 
 @router.post("/query", response_model=QueryResponse, dependencies=[Depends(rate_limiter.check)])
@@ -53,7 +57,7 @@ def list_conversations(
     return {"conversations": conversations.list_sessions()}
 
 
-@router.post("/conversations", dependencies=[Depends(require_api_key)])
+@router.post("/conversations")
 def create_conversation(
     title: str = "New Investigation",
     conversations: ConversationStore = Depends(get_conversation_store),
@@ -72,7 +76,7 @@ def get_conversation(
     return session
 
 
-@router.delete("/conversations/{session_id}", dependencies=[Depends(require_api_key)])
+@router.delete("/conversations/{session_id}")
 def delete_conversation(
     session_id: str,
     conversations: ConversationStore = Depends(get_conversation_store),

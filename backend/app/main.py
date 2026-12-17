@@ -31,6 +31,7 @@ async def lifespan(application: FastAPI):
 
 
 def create_app() -> FastAPI:
+    validate_runtime_security()
     application = FastAPI(
         title="ChronoGraph API",
         version=settings.app_version,

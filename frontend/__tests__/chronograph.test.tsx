@@ -617,4 +617,64 @@ describe("ChronoGraph Frontend", () => {
       jest.useRealTimers();
     }
   });
+
+  it("allows entering Session X-API-Key and retrying when SettingsView receives HTTP 401", async () => {
+    setStoredApiKey("");
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers || {}) as Record<string, string>;
+      if (url.includes("/api/settings")) {
+        if (headers["X-API-Key"] !== "prod-ui-secret-key") {
+          return mockJsonResponse({ detail: "Invalid or missing ChronoGraph API key." }, 401);
+        }
+        return mockJsonResponse({
+          config: {
+            app_name: "ChronoGraph API",
+            app_version: "1.0.0",
+            app_env: "production",
+            neo4j_uri: "bolt://localhost:7687",
+            neo4j_username: "neo4j",
+            neo4j_password_configured: true,
+            ollama_base_url: "http://localhost:11434",
+            ollama_model: "llama3.2:3b",
+            ollama_timeout_seconds: 120,
+            extraction_mode: "auto",
+            synthesis_mode: "auto",
+            cors_origins: ["http://localhost:3000"],
+            api_auth_enabled: true,
+            rate_limit_requests_per_minute: 120,
+            data_dir: "/app/data",
+          },
+          status: {
+            neo4j_available: true,
+            neo4j_error: null,
+            demo_mode: false,
+            ollama_available: true,
+            active_ollama_model: "llama3.2:3b",
+            available_ollama_models: ["llama3.2:3b"],
+            ollama_error: null,
+          },
+        });
+      }
+      if (url.includes("/api/connectors")) {
+        return mockJsonResponse({ connectors: [] });
+      }
+      return mockJsonResponse({});
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    render(<SettingsView />);
+    await waitFor(() => {
+      expect(screen.getByText(/Invalid or missing ChronoGraph API key/i)).toBeInTheDocument();
+    });
+
+    const keyInput = screen.getByLabelText(/Session X-API-Key Header/i);
+    fireEvent.change(keyInput, { target: { value: "prod-ui-secret-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Enabled \(X-API-Key required/i)).toBeInTheDocument();
+    });
+    setStoredApiKey("");
+  });
 });

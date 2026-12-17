@@ -572,3 +572,187 @@ def test_explicit_as_of_excludes_future_events_and_preserves_citations(tmp_path)
         },
     )
     assert bad_resp.status_code == 400
+
+
+def test_production_api_auth_covers_all_forensic_routes_and_probes(tmp_path):
+    client = _isolated_client(tmp_path)
+
+    # Local dev mode (blank API key) retains open access
+    orig_env = settings.app_env
+    orig_key = settings.chronograph_api_key
+    orig_pw = settings.neo4j_password
+    settings.app_env = "development"
+    settings.chronograph_api_key = ""
+    try:
+        assert client.post("/api/ingest/sample?include_all=false&extraction_mode=heuristic").status_code == 200
+        seeded_q = client.post("/api/query", json={"question": "Why did the company migrate from AWS to GCP?"})
+        assert seeded_q.status_code == 200
+        sid = seeded_q.json()["session_id"]
+
+        # Enable strong API key in production mode
+        prod_secret = "chronograph-prod-api-key-2026"
+        settings.app_env = "production"
+        settings.chronograph_api_key = prod_secret
+        settings.neo4j_password = "non-default-prod-secret"
+
+        # 1. Public probes remain reachable without API key and redact sensitive metadata
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        h_json = health.json()
+        assert h_json["status"] == "ok"
+        assert h_json["connectors"] == []
+        assert "uri" not in h_json["neo4j"]
+        assert "base_url" not in h_json["ollama"]
+        assert prod_secret not in health.text
+
+        ready = client.get("/api/ready?allow_demo=true")
+        assert ready.status_code == 200
+
+        # 2. Every protected endpoint must reject missing and invalid keys (HTTP 401)
+        protected_calls = [
+            ("POST", "/api/query", {"json": {"question": "Who proposed GCP?"}}),
+            ("POST", "/api/query/stream", {"json": {"question": "Who proposed GCP?"}}),
+            ("POST", "/api/summarize", {"json": {"target_type": "technology", "target_name": "GCP"}}),
+            ("GET", "/api/conversations", {}),
+            ("POST", "/api/conversations", {}),
+            ("GET", f"/api/conversations/{sid}", {}),
+            ("DELETE", f"/api/conversations/{sid}", {}),
+            ("GET", "/api/sources", {}),
+            ("GET", "/api/sources/slack-001", {}),
+            ("GET", "/api/graph", {}),
+            ("GET", "/api/graph/node/Technology:gcp", {}),
+            ("GET", "/api/timeline", {}),
+            ("GET", "/api/analytics", {}),
+            ("POST", "/api/ingest/sample?extraction_mode=heuristic", {}),
+            ("POST", "/api/ingest/records", {"json": {"records": [], "use_llm_extraction": False}}),
+            (
+                "POST",
+                "/api/ingest/upload",
+                {"files": {"file": ("batch.json", b"[]", "application/json")}},
+            ),
+            ("GET", "/api/ingest/history", {}),
+            ("GET", "/api/settings", {}),
+            ("PATCH", "/api/settings", {"json": {"extraction_mode": "heuristic"}}),
+            ("POST", "/api/settings/test-connection", {}),
+            ("GET", "/api/connectors", {}),
+            ("POST", "/api/connectors/github/test", {}),
+            ("POST", "/api/connectors/github/sync", {"json": {"use_llm_extraction": False}}),
+        ]
+
+        wrong_headers = [
+            {},
+            {"X-API-Key": "wrong-secret-key"},
+            {"Authorization": "Bearer wrong-secret-key"},
+        ]
+        for method, path, kwargs in protected_calls:
+            for hdrs in wrong_headers:
+                resp = client.request(method, path, headers=hdrs, **kwargs)
+                assert resp.status_code == 401, f"Expected 401 for {method} {path} with {hdrs}, got {resp.status_code}"
+                assert prod_secret not in resp.text
+                assert "wrong-secret-key" not in resp.text
+
+        # 3. Valid X-API-Key and Authorization Bearer restore access across forensic & mutation endpoints
+        for auth_header in (
+            {"X-API-Key": prod_secret},
+            {"Authorization": f"Bearer {prod_secret}"},
+        ):
+            assert client.post(
+                "/api/query",
+                json={"question": "Why did the company migrate from AWS to GCP?"},
+                headers=auth_header,
+            ).status_code == 200
+            stream_res = client.post(
+                "/api/query/stream",
+                json={"question": "Who proposed the GCP migration?"},
+                headers=auth_header,
+            )
+            assert stream_res.status_code == 200
+            assert "data:" in stream_res.text
+            assert client.post(
+                "/api/summarize",
+                json={"target_type": "technology", "target_name": "GCP"},
+                headers=auth_header,
+            ).status_code == 200
+            assert client.get("/api/graph", headers=auth_header).status_code == 200
+            assert client.get("/api/graph/node/Technology:gcp", headers=auth_header).status_code == 200
+            assert client.get("/api/timeline", headers=auth_header).status_code == 200
+            assert client.get("/api/sources", headers=auth_header).status_code == 200
+            assert client.get("/api/sources/slack-001", headers=auth_header).status_code == 200
+            assert client.get("/api/analytics", headers=auth_header).status_code == 200
+            assert client.get("/api/conversations", headers=auth_header).status_code == 200
+            assert client.get(f"/api/conversations/{sid}", headers=auth_header).status_code == 200
+            assert client.get("/api/ingest/history", headers=auth_header).status_code == 200
+            assert client.post("/api/ingest/sample?include_all=false&extraction_mode=heuristic", headers=auth_header).status_code == 200
+            assert client.get("/api/settings", headers=auth_header).status_code == 200
+            assert client.get("/api/connectors", headers=auth_header).status_code == 200
+
+        created = client.post("/api/conversations", headers={"X-API-Key": prod_secret})
+        assert created.status_code == 200
+        del_res = client.delete(
+            f"/api/conversations/{created.json()['session_id']}",
+            headers={"Authorization": f"Bearer {prod_secret}"},
+        )
+        assert del_res.status_code == 200
+    finally:
+        settings.app_env = orig_env
+        settings.chronograph_api_key = orig_key
+        settings.neo4j_password = orig_pw
+
+
+def test_production_security_fail_closed_cors_and_non_lifespan_mount_guard(tmp_path):
+    orig_env = settings.app_env
+    orig_key = settings.chronograph_api_key
+    orig_pw = settings.neo4j_password
+    orig_cors = settings.cors_origins_raw
+    orig_storage = settings.storage_dir
+    settings.storage_dir = str(tmp_path)
+    try:
+        # 1. Wildcard CORS origins with allow_credentials=True rejected at create_app()
+        settings.app_env = "development"
+        settings.cors_origins_raw = "*"
+        with pytest.raises(RuntimeError, match="Wildcard CORS_ORIGINS"):
+            create_app()
+
+        settings.cors_origins_raw = "https://*,http://localhost:3000"
+        with pytest.raises(RuntimeError, match="Wildcard CORS_ORIGINS"):
+            validate_runtime_security()
+
+        settings.cors_origins_raw = "http://localhost:3000"
+
+        # 2. create_app() rejects production without valid API key or with weak secrets
+        settings.app_env = "production"
+        settings.chronograph_api_key = ""
+        settings.neo4j_password = "non-default-prod-secret"
+        with pytest.raises(RuntimeError, match="CHRONOGRAPH_API_KEY"):
+            create_app()
+
+        settings.chronograph_api_key = "changeme"
+        with pytest.raises(RuntimeError, match="12 characters"):
+            create_app()
+
+        settings.chronograph_api_key = "strong-prod-secret-2026"
+        settings.neo4j_password = "password"
+        with pytest.raises(RuntimeError, match="NEO4J_PASSWORD"):
+            create_app()
+
+        # 3. Bypassing lifespan via non-context TestClient / mounted app still fails closed
+        settings.app_env = "development"
+        settings.chronograph_api_key = ""
+        settings.neo4j_password = "chronograph_dev_password"
+        dev_app = create_app()
+        non_lifespan_client = TestClient(dev_app, raise_server_exceptions=False)
+
+        settings.app_env = "production"
+        settings.chronograph_api_key = ""
+        # Protected route fails closed at require_api_key (503) before reaching handler
+        res_unconfigured = non_lifespan_client.get("/api/graph")
+        assert res_unconfigured.status_code == 503
+        # Public route resolving get_services still triggers validate_runtime_security()
+        res_health = non_lifespan_client.get("/api/health")
+        assert res_health.status_code == 500
+    finally:
+        settings.app_env = orig_env
+        settings.chronograph_api_key = orig_key
+        settings.neo4j_password = orig_pw
+        settings.cors_origins_raw = orig_cors
+        settings.storage_dir = orig_storage

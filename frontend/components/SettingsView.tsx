@@ -203,10 +203,67 @@ export function SettingsView({ onStatusUpdated }: SettingsViewProps) {
     setMessage(value.trim() ? "Session API key stored in browser sessionStorage." : "Session API key cleared.");
   }
 
-  if (loading || !data) {
+  if (loading) {
     return (
       <div className="rounded-2xl border border-navy-700 bg-navy-900 p-8 text-xs text-slate-400">
-        {error || "Loading system configuration..."}
+        Loading system configuration...
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div className="space-y-4">
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
+            <span>{error || "Failed to load settings."}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              loadAbortRef.current?.abort();
+              const controller = new AbortController();
+              loadAbortRef.current = controller;
+              load(controller.signal).then(() => onStatusUpdated?.());
+            }}
+            className="rounded-lg border border-rose-400/40 bg-navy-900 px-3 py-1 font-semibold text-slate-100 hover:border-blue-400"
+          >
+            Retry
+          </button>
+        </div>
+
+        <div className="rounded-2xl border border-navy-700/80 bg-navy-900 p-5 text-xs">
+          <label
+            htmlFor="chronograph-api-key"
+            className="flex items-center gap-1.5 font-semibold text-slate-200"
+          >
+            <KeyRound className="h-3.5 w-3.5 text-cyan-400" />
+            Session X-API-Key Header
+            <span className="font-normal text-slate-400">
+              (Required when CHRONOGRAPH_API_KEY is enabled on the backend)
+            </span>
+          </label>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <input
+              id="chronograph-api-key"
+              type="password"
+              value={apiKeyInput}
+              onChange={(e) => handleSaveSessionApiKey(e.target.value)}
+              placeholder="Enter X-API-Key to authenticate..."
+              className="min-w-[240px] flex-1 rounded-xl border border-navy-700 bg-navy-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+            />
+            {apiKeyInput && (
+              <button
+                type="button"
+                onClick={() => handleSaveSessionApiKey("")}
+                className="rounded-xl border border-navy-700 bg-navy-950 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:border-rose-400 hover:text-rose-200"
+              >
+                Clear Key
+              </button>
+            )}
+          </div>
+        </div>
       </div>
     );
   }

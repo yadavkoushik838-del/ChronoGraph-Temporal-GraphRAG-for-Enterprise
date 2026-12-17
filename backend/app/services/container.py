@@ -7,6 +7,14 @@ from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
+from app.security import is_production_env, validate_cors_origins
+
+_WEAK_API_KEY_PLACEHOLDERS = frozenset(
+    {"changeme", "change_me", "default", "secret", "password", "chronograph_dev_password", "test"}
+)
+_WEAK_NEO4J_PASSWORDS = frozenset(
+    {"", "chronograph_dev_password", "neo4j", "password", "changeme", "admin"}
+)
 
 
 @dataclass
@@ -23,17 +31,24 @@ class ServiceContainer:
 
 
 def validate_runtime_security() -> None:
-    """Fail closed when production mode is launched with unsafe default secrets or open auth."""
-    env = (settings.app_env or "development").strip().lower()
-    if env not in {"prod", "production"}:
+    """Fail closed when CORS or production credentials/auth configuration is insecure."""
+    validate_cors_origins(settings.cors_origins, allow_credentials=True)
+    if not is_production_env():
         return
-    if not settings.chronograph_api_key.strip():
+
+    api_key = (settings.chronograph_api_key or "").strip()
+    if not api_key:
         raise RuntimeError(
             "CHRONOGRAPH_API_KEY must be configured when APP_ENV=production."
         )
-    if (settings.neo4j_password or "").strip() in {"", "chronograph_dev_password"}:
+    if len(api_key) < 12 or api_key.lower() in _WEAK_API_KEY_PLACEHOLDERS:
         raise RuntimeError(
-            "Default or empty NEO4J_PASSWORD is not allowed when APP_ENV=production."
+            "CHRONOGRAPH_API_KEY must be a non-placeholder secret of at least 12 characters in production."
+        )
+    neo4j_pw = (settings.neo4j_password or "").strip()
+    if neo4j_pw.lower() in _WEAK_NEO4J_PASSWORDS:
+        raise RuntimeError(
+            "Default or weak NEO4J_PASSWORD is not allowed when APP_ENV=production."
         )
 
 

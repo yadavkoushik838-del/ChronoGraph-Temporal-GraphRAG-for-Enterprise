@@ -53,7 +53,7 @@ def readiness(
     return JSONResponse(status_code=503, content=report)
 
 
-@router.get("/settings")
+@router.get("/settings", dependencies=[Depends(require_api_key)])
 def get_settings(
     graph_store: GraphStore = Depends(get_graph_store),
     ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
@@ -108,7 +108,7 @@ def test_connections(
     }
 
 
-@router.get("/connectors")
+@router.get("/connectors", dependencies=[Depends(require_api_key)])
 def list_connectors(
     connector_manager: ConnectorManager = Depends(get_connector_manager),
 ) -> dict[str, Any]:

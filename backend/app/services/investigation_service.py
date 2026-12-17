@@ -48,6 +48,23 @@ def build_health_report(
     elif not ollama_ready:
         blockers.append("ollama_model_missing")
 
+    auth_enabled = bool(settings.chronograph_api_key.strip())
+    public_neo4j = (
+        {"available": neo4j_ok, "mode": neo4j_status["mode"]}
+        if auth_enabled
+        else neo4j_status
+    )
+    public_ollama = (
+        {
+            "available": ollama_ok,
+            "ready": ollama_ready,
+            "active_model": ollama_status["active_model"],
+            "models": ollama_status["models"],
+        }
+        if auth_enabled
+        else ollama_status
+    )
+
     return {
         "status": "ok",
         "readiness_status": "ready" if ready else "degraded",
@@ -57,21 +74,21 @@ def build_health_report(
             "available": True,
             "version": settings.app_version,
             "env": settings.app_env,
-            "api_auth_enabled": bool(settings.chronograph_api_key.strip()),
+            "api_auth_enabled": auth_enabled,
             "rate_limit_requests_per_minute": settings.rate_limit_requests_per_minute,
         },
         "neo4j_available": neo4j_ok,
-        "neo4j_error": neo4j_status["error"],
-        "neo4j": neo4j_status,
+        "neo4j_error": None if auth_enabled else neo4j_status["error"],
+        "neo4j": public_neo4j,
         "demo_mode": not neo4j_ok,
         "storage_mode": neo4j_status["mode"],
         "ollama_available": ollama_ok,
         "ollama_ready": ollama_ready,
         "ollama_model": ollama_status["active_model"],
         "ollama_models": ollama_status["models"],
-        "ollama_error": ollama_status["error"],
-        "ollama": ollama_status,
-        "connectors": connector_statuses,
+        "ollama_error": None if auth_enabled else ollama_status["error"],
+        "ollama": public_ollama,
+        "connectors": [] if auth_enabled else connector_statuses,
         "connectors_configured": {
             c["provider"]: bool(c["configured"]) for c in connector_statuses
         },
