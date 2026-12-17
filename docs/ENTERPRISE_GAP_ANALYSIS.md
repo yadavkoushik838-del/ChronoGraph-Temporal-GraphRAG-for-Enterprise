@@ -1,0 +1,41 @@
+# ChronoGraph — Enterprise Gap Analysis (Current Baseline vs. Target Standard)
+
+**Baseline Audited:** Branch `main`, Commit `6e7549a`  
+**Methodology:** Comparison of directly inspected source files, test outputs, and runtime behavior against production multi-team enterprise SaaS / self-hosted intelligence standards.
+
+---
+
+## 1. Domain-by-Domain Gap Matrix
+
+| Domain | Current Verified State | Enterprise Target Standard | Classification | Priority | Primary File / Symbol Evidence |
+| --- | --- | --- | --- | --- | --- |
+| **Authentication & RBAC** | Optional static `CHRONOGRAPH_API_KEY`; fail-open when blank; `GET` routes unauthenticated | Mandatory OIDC/JWT auth in non-dev modes, RBAC roles (`Admin`, `Investigator`, `Viewer`), fails closed if auth secret unset | `Verified issue` | **P0** | `backend/app/security.py::require_api_key`, `backend/app/main.py` GET routes |
+| **Multi-Tenancy & Source ACLs** | Single flat workspace; every user sees all ingested Slack/GitHub/Jira records | `tenant_id` / `workspace_id` isolation across Neo4j & Postgres + channel/repo ACL enforcement per query | `Verified issue` | **P0** | `backend/app/graph/schema.py`, `backend/app/graph/neo4j_store.py` |
+| **Operational State Persistence** | `conversations.json` (5.8 MB), `graph_state.json`, `connector_state.json` written non-atomically by single worker | PostgreSQL-backed transactional stores (`conversations`, `connector_cursors`, `ingestion_jobs`, `app_settings`, `audit_log`); disable eager JSON mirror when Neo4j active | `Verified issue` | **P0** | `backend/app/conversations/store.py`, `backend/app/graph/neo4j_store.py` L245, `backend/app/connectors/base.py::ConnectorStateStore` |
+| **API Architecture & Concurrency** | Monolithic `main.py` with module-level singletons and blocking sync batch ingestion/sync endpoints | Clean service/repository DI via `app.state`; async worker queue for ingestion/connector backfills with job status API & multi-worker safe rate limiting | `Verified issue` | **P0** | `backend/app/main.py` L45-48, L225-288, L667-688; `backend/app/security.py::SlidingWindowRateLimiter` |
+| **Neo4j Write Atomicity & Indexes** | Loop of single `session.run()` writes without `execute_write`; linear full `:Source` `CONTAINS` scans | Single atomic `execute_write` `UNWIND` batch per document/batch; Neo4j Full-Text Lucene + Vector HNSW indexes + 1-2 hop entity neighborhood retrieval | `Verified issue` | **P0** | `backend/app/graph/neo4j_store.py::write_extraction`, `::query_temporal` L447-487 |
+| **Connector Incremental Updates** | `IngestionPipeline` rejects updated PRs/Jira tickets with matching `id` (`allow_overwrite_ids=False`); single flat cursor across channels/repos | Hash/revision-aware upsert (`allow_overwrite_ids=True` when `content_hash` changes) + old-edge reconciliation + per-channel/per-repo/per-project watermark cursors | `Verified issue` | **P0** | `backend/app/connectors/manager.py` L77, `slack.py`, `github.py`, `jira.py`, `ingestion/pipeline.py` L49-54 |
+| **Connector Pagination & Retries** | Slack replies capped at 25; GitHub comments/reviews capped at 20; Jira inline comments only; 2 retries / 10s cap | Full cursor/Link pagination up to configurable depth, transient `5xx` + `Retry-After` / `X-RateLimit-Reset` backoff, JQL parameterization/validation | `Verified issue` | **P1** | `slack.py` L178, `github.py` L154/L171, `jira.py` L114/L135, `base.py` L109-117 |
+| **Live SaaS Verification** | Mocked `httpx.MockTransport` passes (`4 passed`); live workspace sync `SKIPPED` (`NOT CONFIGURED`) | Staging/integration test harness verified against live Slack/GitHub/Jira sandbox workspaces (`RUN_LIVE_SAAS_TESTS=1`) | `Not tested / requires credentials` | **P0** | `backend/tests/test_connectors.py`, `.env.example` |
+| **Temporal Graph Semantics** | Valid-time `valid_from` only; global `anchors[0]` decision anchor; hardcoded sample `_KNOWN_ENTITIES` & 47-entry alias map; no explicit `as_of` field on `QueryRequest` | Bitemporal (`valid_from`, `valid_to`, `SUPERSEDED_BY`), query-scoped decision anchors, dynamic graph-backed entity linking + alias resolution, explicit `as_of` request field | `Verified issue` | **P1** | `neo4j_store.py` L326/L373, `temporal.py` L120, `query_planner.py` L48-56, `canonicalizer.py`, `models.py` |
+| **Hybrid Retrieval & Grounding** | Keyword + entity-match retrieval only; prompt capped at 10 records x 180 chars; citation sanitizer checks bracketed IDs only | Hybrid Full-Text + Vector + Graph RRF ranking, dynamic token budgeting, claim-level entailment checks, automated RAGAS / Recall@K benchmark suite | `Verified issue` | **P0/P1** | `temporal_rag/answer.py`, `retrieval/temporal.py`, `extraction/llm_extractor.py` |
+| **AI Provider Abstraction & Resilience** | Tight `llama_index.llms.ollama.Ollama` coupling; double LLM call on structured failure without backoff; `with-ollama` profile untested on live weights | Pluggable `LLMProvider` & `EmbeddingProvider` (Ollama dev, vLLM/OpenAI-compatible prod), jittered retries, circuit breaker, telemetry, verified `with-ollama` smoke run | `Verified issue` / `Not tested` | **P1** | `extraction/ollama_client.py`, `extraction/llm_extractor.py` L169-182, `docker-compose.ollama.yml` |
+| **Frontend Routing, UX & A11y** | Client `useState` tabs (`page.tsx`); un-debounced keystroke API fetches; raw `<pre>`/`**` text; basic 5-col graph layout; missing API key on SSE stream; `use_llm_extraction: false` hardcoded in Settings sync | App Router URL routes (`/chat/[id]`, `/sources/[id]`), debounced `AbortController` hooks, proper Markdown renderer, ELK/Dagre clustering, accessible interactive controls, CSP headers & ESLint | `Verified issue` | **P1** | `frontend/app/page.tsx`, `lib/api.ts`, `lib/graphLayout.ts`, `components/*.tsx`, `next.config.ts` |
+| **Security Hardening & Audit** | Dev fallback Neo4j/Airflow passwords permitted; `sessionStorage` API key; `next@15.5.31` internal `postcss@8.4.31` advisories (`2` prod); no immutable audit log | Fail-closed secret policy in `production`, HttpOnly session cookies (OIDC BFF), immutable security/access audit table, Next `16.x` upgrade in Linux CI / containerized build | `Verified issue` | **P0/P2** | `backend/app/config.py`, `docker-compose.yml`, `frontend/package.json` |
+| **DevOps, CI/CD & Observability** | Zero `.github/workflows`; basic stdout logs; no metrics/traces/backups; hardcoded 16 GB laptop limits in default Compose | GitHub Actions CI (`pytest`, `tsc`, `jest`, `next build`, `ruff`, `eslint`, `gitleaks`, `trivy`), OpenTelemetry + `/metrics`, versioned Neo4j/Postgres backups, environment overlays | `Verified issue` | **P0/P1** | Missing `.github/workflows/`, `backend/app/main.py` L42, `docker-compose.yml` |
+| **Testing & Load Benchmarks** | 25 unit + 1 live Neo4j + 2 Jest unit tests; zero concurrency, Playwright E2E, or scale benchmarks | Live multi-record E2E Playwright CI, Postgres/Neo4j transaction concurrency tests, k6 load targets (50k+ nodes, concurrent SSE queries) | `Verified issue` | **P1** | `backend/tests/*`, `frontend/__tests__/chronograph.test.tsx` |
+
+---
+
+## 2. Quick-Win vs. Foundational Gaps
+
+- **Immediate Correctness Bugs Fixable Early (Phase 2):**
+  1. `GraphStore.get_node_neighborhood` returning empty `neighbors: []` while `LocalGraphStore` populates them.
+  2. Incremental update drop (`allow_overwrite_ids=False` skipping updated PRs/Jira tickets) & global flat connector cursor.
+  3. Frontend `streamQueryGraphRAG` omitting `X-API-Key`, `SourcesView` upload ignoring `useLlm`, `SettingsView` sync hardcoding `use_llm_extraction: false`, and keystroke fetch storms.
+  4. `QueryRequest` lacking an explicit `as_of` schema field, and `RuleExtractor`/`QueryPlanner` hardcoding demo corpus entities.
+- **Structural Platform Investments (Phases 3–5):**
+  1. PostgreSQL state migration (replacing `conversations.json`, `connector_state.json`, in-memory `settings`, and dual-write `graph_state.json`).
+  2. Neo4j Full-Text + Vector indexes, atomic `UNWIND` `execute_write` batches, and bitemporal `valid_to` / `SUPERSEDED_BY` modeling.
+  3. OIDC/JWT RBAC + tenant/ACL isolation + Redis-backed rate limiting + immutable audit trail.
+  4. Async ingestion job worker + pluggable LLM/Embedding gateway + CI/CD & OpenTelemetry observability.
