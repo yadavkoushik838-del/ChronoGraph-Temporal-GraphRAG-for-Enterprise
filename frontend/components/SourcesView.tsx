@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,7 +11,7 @@ import {
   Search,
   Upload,
 } from "lucide-react";
-import { fetchSourceById, fetchSources, ingestRecords, uploadRecordsFile } from "../lib/api";
+import { fetchSourceById, fetchSources, ingestRecords, isAbortError, uploadRecordsFile } from "../lib/api";
 import type { IngestResponse, TimelineEvent } from "../lib/types";
 
 interface SourcesViewProps {
@@ -39,6 +39,7 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
   const [sources, setSources] = useState<TimelineEvent[]>([]);
   const [sourceType, setSourceType] = useState("");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [selected, setSelected] = useState<TimelineEvent | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -50,14 +51,29 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
   const [importResult, setImportResult] = useState<IngestResponse | null>(null);
   const [importError, setImportError] = useState("");
 
+  const listAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+
   const loadSources = useCallback(async () => {
+    listAbortRef.current?.abort();
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+
     setLoading(true);
     setLoadError("");
     try {
-      const res = await fetchSources({
-        source_type: sourceType || undefined,
-        search: search.trim() || undefined,
-      });
+      const res = await fetchSources(
+        {
+          source_type: sourceType || undefined,
+          search: debouncedSearch.trim() || undefined,
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setSources(res.sources);
       setSelected((prev) => {
         if (prev && res.sources.some((s) => s.source_id === prev.source_id)) {
@@ -66,27 +82,36 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
         return res.sources.length > 0 ? res.sources[0] : null;
       });
     } catch (err) {
+      if (isAbortError(err)) return;
       setLoadError(err instanceof Error ? err.message : "Failed to load source archive.");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  }, [sourceType, search]);
+  }, [sourceType, debouncedSearch]);
 
   useEffect(() => {
     loadSources();
+    return () => listAbortRef.current?.abort();
   }, [loadSources]);
 
   useEffect(() => {
     if (!initialSourceId) return;
-    fetchSourceById(initialSourceId)
-      .then((rec) => setSelected(rec))
-      .catch(() => {
+    const controller = new AbortController();
+    fetchSourceById(initialSourceId, controller.signal)
+      .then((rec) => {
+        if (!controller.signal.aborted) setSelected(rec);
+      })
+      .catch((err) => {
+        if (isAbortError(err)) return;
         setSources((prevSources) => {
           const match = prevSources.find((s) => s.source_id === initialSourceId);
           if (match) setSelected(match);
           return prevSources;
         });
       });
+    return () => controller.abort();
   }, [initialSourceId]);
 
   async function handleJsonImport() {
@@ -114,7 +139,7 @@ export function SourcesView({ initialSourceId, onIngested }: SourcesViewProps) {
     setImportError("");
     setImportResult(null);
     try {
-      const res = await uploadRecordsFile(file);
+      const res = await uploadRecordsFile(file, useLlm ? "auto" : "heuristic");
       setImportResult(res);
       await loadSources();
       onIngested?.();

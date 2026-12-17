@@ -1,6 +1,6 @@
 "use client";
 
-import React, { FormEvent, useEffect, useState } from "react";
+import React, { FormEvent, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bot,
@@ -27,6 +27,7 @@ import {
   createConversation,
   deleteConversation,
   getConversation,
+  isAbortError,
   listConversations,
   queryGraphRAG,
   streamQueryGraphRAG,
@@ -71,21 +72,41 @@ export function ChatView({
   const [highlightedSourceId, setHighlightedSourceId] = useState<string | null>(null);
   const [activeFollowUps, setActiveFollowUps] = useState<string[]>([]);
   const [synthesisMode, setSynthesisMode] = useState<string>("");
+  const queryAbortRef = useRef<AbortController | null>(null);
+  const sessionAbortRef = useRef<AbortController | null>(null);
 
-  async function loadConversationsList() {
+  useEffect(() => {
+    return () => {
+      queryAbortRef.current?.abort();
+      sessionAbortRef.current?.abort();
+    };
+  }, []);
+
+  async function loadConversationsList(signal?: AbortSignal) {
     try {
-      const list = await listConversations();
-      setConversations(list);
+      const list = await listConversations(signal);
+      if (!signal?.aborted) {
+        setConversations(list);
+      }
     } catch {
-      // silent non-fatal
+      // silent non-fatal (including AbortError)
     }
   }
 
   async function selectSession(sid: string) {
+    queryAbortRef.current?.abort();
+    queryAbortRef.current = null;
+    sessionAbortRef.current?.abort();
+    const controller = new AbortController();
+    sessionAbortRef.current = controller;
+
+    setLoading(false);
+    setStreamingText("");
     setError("");
     setActiveSessionId(sid);
     try {
-      const sess = await getConversation(sid);
+      const sess = await getConversation(sid, controller.signal);
+      if (controller.signal.aborted) return;
       setMessages(sess.messages || []);
       const lastAssistant = [...(sess.messages || [])]
         .reverse()
@@ -102,12 +123,15 @@ export function ChatView({
         setSelectedSubgraph(null);
       }
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : "Failed loading session");
     }
   }
 
   useEffect(() => {
-    loadConversationsList();
+    const controller = new AbortController();
+    loadConversationsList(controller.signal);
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -124,6 +148,13 @@ export function ChatView({
   }, [initialPrompt, onConsumeInitialPrompt]);
 
   async function handleNewConversation() {
+    queryAbortRef.current?.abort();
+    queryAbortRef.current = null;
+    sessionAbortRef.current?.abort();
+    sessionAbortRef.current = null;
+
+    setLoading(false);
+    setStreamingText("");
     setError("");
     setMessages([]);
     setSelectedCitations([]);
@@ -161,6 +192,10 @@ export function ChatView({
     const trimmed = questionText.trim();
     if (!trimmed || loading) return;
 
+    queryAbortRef.current?.abort();
+    const controller = new AbortController();
+    queryAbortRef.current = controller;
+
     setLoading(true);
     setError("");
     setStreamingText("");
@@ -176,6 +211,7 @@ export function ChatView({
     setInput("");
 
     let streamFailed = false;
+    let aborted = false;
     let resolvedSessionId = activeSessionId;
 
     try {
@@ -189,6 +225,7 @@ export function ChatView({
         { question: trimmed, session_id: activeSessionId },
         {
           onMetadata: (meta) => {
+            if (controller.signal.aborted) return;
             metaEvidence = (meta.evidence as EvidenceRecord[]) || [];
             metaSubgraph = (meta.subgraph as SubgraphDTO) || null;
             metaFollowUps = (meta.follow_up_questions as string[]) || [];
@@ -201,6 +238,7 @@ export function ChatView({
             setActiveFollowUps(metaFollowUps);
           },
           onToken: (delta) => {
+            if (controller.signal.aborted) return;
             accumulated += delta;
             const now = Date.now();
             if (now - lastStreamFlush >= 45 || delta.includes("\n")) {
@@ -209,6 +247,7 @@ export function ChatView({
             }
           },
           onFinal: (finalData) => {
+            if (controller.signal.aborted) return;
             const answer = (finalData.answer as string) || accumulated;
             const citations = (finalData.citations as CitationDetail[]) || [];
             const mode = (finalData.synthesis_mode as string) || "";
@@ -237,57 +276,76 @@ export function ChatView({
               },
             ]);
           },
-        }
+        },
+        controller.signal
       );
-    } catch {
-      streamFailed = true;
-    }
-
-    if (streamFailed) {
-      try {
-        const res = await queryGraphRAG({
-          question: trimmed,
-          session_id: activeSessionId,
-        });
-        if (res.session_id) {
-          resolvedSessionId = res.session_id;
-          setActiveSessionId(res.session_id);
-        }
-        setSelectedCitations(res.citations);
-        setSelectedEvidence(res.evidence);
-        setSelectedSubgraph(res.subgraph);
-        setActiveFollowUps(res.follow_up_questions);
-        setSynthesisMode(res.synthesis_mode);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `assistant-${Date.now()}`,
-            role: "assistant",
-            content: res.answer,
-            timestamp: new Date().toISOString(),
-            metadata: {
-              citations: res.citations,
-              evidence: res.evidence,
-              subgraph: res.subgraph,
-              follow_up_questions: res.follow_up_questions,
-              synthesis_mode: res.synthesis_mode,
-            },
-          },
-        ]);
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Failed to reach ChronoGraph API. Verify backend is running."
-        );
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        aborted = true;
+      } else {
+        streamFailed = true;
       }
     }
 
-    setStreamingText("");
-    setLoading(false);
-    await loadConversationsList();
-    if (resolvedSessionId) {
-      onInvestigationDone?.();
+    if (!aborted && streamFailed) {
+      try {
+        const res = await queryGraphRAG(
+          {
+            question: trimmed,
+            session_id: activeSessionId,
+          },
+          controller.signal
+        );
+        if (!controller.signal.aborted) {
+          if (res.session_id) {
+            resolvedSessionId = res.session_id;
+            setActiveSessionId(res.session_id);
+          }
+          setSelectedCitations(res.citations);
+          setSelectedEvidence(res.evidence);
+          setSelectedSubgraph(res.subgraph);
+          setActiveFollowUps(res.follow_up_questions);
+          setSynthesisMode(res.synthesis_mode);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `assistant-${Date.now()}`,
+              role: "assistant",
+              content: res.answer,
+              timestamp: new Date().toISOString(),
+              metadata: {
+                citations: res.citations,
+                evidence: res.evidence,
+                subgraph: res.subgraph,
+                follow_up_questions: res.follow_up_questions,
+                synthesis_mode: res.synthesis_mode,
+              },
+            },
+          ]);
+        }
+      } catch (err) {
+        if (isAbortError(err) || controller.signal.aborted) {
+          aborted = true;
+        } else {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Failed to reach ChronoGraph API. Verify backend is running."
+          );
+        }
+      }
+    }
+
+    if (queryAbortRef.current === controller) {
+      queryAbortRef.current = null;
+      setStreamingText("");
+      setLoading(false);
+    }
+    if (!aborted && !controller.signal.aborted) {
+      await loadConversationsList(controller.signal);
+      if (resolvedSessionId) {
+        onInvestigationDone?.();
+      }
     }
   }
 

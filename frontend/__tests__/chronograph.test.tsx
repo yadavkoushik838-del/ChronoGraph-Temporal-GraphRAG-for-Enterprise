@@ -1,8 +1,12 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { TextDecoder as NodeTextDecoder, TextEncoder as NodeTextEncoder } from "node:util";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom/jest-globals";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { buildReactFlowElements } from "../lib/graphLayout";
+import { setStoredApiKey, streamQueryGraphRAG } from "../lib/api";
+import { SettingsView } from "../components/SettingsView";
+import { GraphView } from "../components/GraphView";
 import Home from "../app/page";
 
 function mockJsonResponse(body: unknown, status = 200): Response {
@@ -415,5 +419,202 @@ describe("ChronoGraph Frontend", () => {
         screen.getByText(/Synced 1 new \(0 duplicates\), extracted 2 entities & 1 relationships/i)
       ).toBeInTheDocument();
     });
+  });
+
+  it("maps Organization and Problem schema nodes in graphLayout and attaches X-API-Key + AbortSignal on SSE stream", async () => {
+    const { nodes } = buildReactFlowElements(
+      [
+        { id: "Organization:acme", label: "Acme", type: "Organization", degree: 1 },
+        { id: "Problem:latency", label: "Latency", type: "Problem", degree: 1 },
+      ],
+      [],
+      null
+    );
+    expect(nodes[0].position.x).toBe(60);
+    expect(nodes[1].position.x).toBe(345);
+
+    setStoredApiKey("phase2-secret-key");
+    if (typeof globalThis.TextEncoder === "undefined") {
+      globalThis.TextEncoder = NodeTextEncoder as unknown as typeof TextEncoder;
+    }
+    if (typeof globalThis.TextDecoder === "undefined") {
+      globalThis.TextDecoder = NodeTextDecoder as unknown as typeof TextDecoder;
+    }
+    const encoder = new globalThis.TextEncoder();
+    let reads = 0;
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            reads += 1;
+            if (reads === 1) {
+              return {
+                done: false,
+                value: encoder.encode('data: {"type":"final","answer":"Verified SSE","citations":[]}\n\n'),
+              };
+            }
+            return { done: true, value: undefined };
+          },
+        }),
+      },
+    }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    let finalAnswer = "";
+    await streamQueryGraphRAG(
+      { question: "Who proposed GCP?", as_of: "2023-07-01" },
+      {
+        onFinal: (data) => {
+          finalAnswer = String(data.answer || "");
+        },
+      },
+      controller.signal
+    );
+
+    expect(finalAnswer).toBe("Verified SSE");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const headers = init.headers as Record<string, string>;
+    expect(headers["X-API-Key"]).toBe("phase2-secret-key");
+    expect(init.signal).toBe(controller.signal);
+    expect(JSON.parse(String(init.body))).toMatchObject({ as_of: "2023-07-01" });
+    setStoredApiKey("");
+  });
+
+  it("synchronizes SettingsView connector extraction mode and reports updated records + target cursors", async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/settings")) {
+        return mockJsonResponse({
+          config: {
+            app_name: "ChronoGraph API",
+            app_version: "1.0.0",
+            app_env: "development",
+            neo4j_uri: "bolt://localhost:7687",
+            neo4j_username: "neo4j",
+            neo4j_password_configured: true,
+            ollama_base_url: "http://localhost:11434",
+            ollama_model: "llama3.2:3b",
+            ollama_timeout_seconds: 60,
+            extraction_mode: "auto",
+            synthesis_mode: "auto",
+            cors_origins: ["http://localhost:3000"],
+            api_auth_enabled: false,
+            rate_limit_requests_per_minute: 120,
+            data_dir: "/app/data",
+          },
+          status: {
+            neo4j_available: true,
+            neo4j_error: null,
+            demo_mode: false,
+            ollama_available: true,
+            active_ollama_model: "llama3.2:3b",
+            available_ollama_models: ["llama3.2:3b"],
+            ollama_error: null,
+          },
+        });
+      }
+      if (url.includes("/api/connectors/github/sync")) {
+        const body = JSON.parse(String(init?.body || "{}"));
+        expect(body.use_llm_extraction).toBe(true);
+        return mockJsonResponse({
+          provider: "github",
+          run_id: "run-gh-2",
+          records_fetched: 2,
+          records_valid: 1,
+          records_updated: 1,
+          records_duplicates: 0,
+          records_failed: 0,
+          records_stored_in_neo4j: 2,
+          entities_extracted: 3,
+          relationships_extracted: 2,
+          cursor_before: null,
+          cursor_after: "2024-02-02T00:00:00Z",
+          target_cursors_after: { "acme/infra": "2024-02-02T00:00:00Z", "acme/web": "2024-02-01T00:00:00Z" },
+          demo_mode: false,
+          warnings: [],
+          errors: [],
+        });
+      }
+      if (url.includes("/api/connectors")) {
+        return mockJsonResponse({
+          connectors: [
+            {
+              provider: "github",
+              configured: true,
+              token_configured: true,
+              repos_configured: ["acme/infra", "acme/web"],
+              last_sync_at: "2024-02-02T00:00:00Z",
+              cursor: "2024-02-02T00:00:00Z",
+              target_cursors: { "acme/infra": "2024-02-02T00:00:00Z", "acme/web": "2024-02-01T00:00:00Z" },
+              last_error: null,
+            },
+          ],
+        });
+      }
+      return mockJsonResponse({});
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    render(<SettingsView />);
+    await waitFor(() => {
+      expect(screen.getByText(/2 tracked/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Incremental Sync" }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Synced 1 new, 1 updated \(0 duplicates\), extracted 3 entities & 2 relationships/i)
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("debounces GraphView search requests and passes AbortSignal cleanly", async () => {
+    jest.useFakeTimers();
+    try {
+      const signals: AbortSignal[] = [];
+      const fetchMock = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.signal) signals.push(init.signal);
+        return mockJsonResponse({
+          nodes: [{ id: "Person:bob", label: "Bob", type: "Person", degree: 1 }],
+          edges: [],
+          graph_available: false,
+          demo_mode: true,
+        });
+      });
+      global.fetch = fetchMock as unknown as typeof fetch;
+
+      let unmountFn!: () => void;
+      await act(async () => {
+        const rendered = render(<GraphView />);
+        unmountFn = rendered.unmount;
+      });
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+
+      const searchInput = screen.getByPlaceholderText(/Filter nodes or evidence/i);
+      fireEvent.change(searchInput, { target: { value: "G" } });
+      fireEvent.change(searchInput, { target: { value: "GCP" } });
+
+      // Debounce avoids firing intermediate requests before 250ms elapses.
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        jest.advanceTimersByTime(300);
+      });
+
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+      expect(String(fetchMock.mock.calls[1][0])).toContain("search=GCP");
+
+      unmountFn();
+      expect(signals[signals.length - 1]?.aborted).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

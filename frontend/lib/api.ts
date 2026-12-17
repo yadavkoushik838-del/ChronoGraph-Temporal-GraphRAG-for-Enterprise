@@ -68,8 +68,12 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
-export async function fetchHealth(): Promise<HealthStatus> {
-  return apiFetch<HealthStatus>("/api/health");
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+export async function fetchHealth(signal?: AbortSignal): Promise<HealthStatus> {
+  return apiFetch<HealthStatus>("/api/health", { signal });
 }
 
 export async function ingestSample(options?: {
@@ -107,24 +111,33 @@ export async function ingestRecords(
   });
 }
 
-export async function uploadRecordsFile(file: File): Promise<IngestResponse> {
+export async function uploadRecordsFile(
+  file: File,
+  extractionMode?: "auto" | "ollama" | "heuristic"
+): Promise<IngestResponse> {
   const formData = new FormData();
   formData.append("file", file);
-  return apiFetch<IngestResponse>("/api/ingest/upload", {
+  const qs = extractionMode ? `?extraction_mode=${encodeURIComponent(extractionMode)}` : "";
+  return apiFetch<IngestResponse>(`/api/ingest/upload${qs}`, {
     method: "POST",
     body: formData,
   });
 }
 
-export async function queryGraphRAG(payload: {
-  question: string;
-  session_id?: string | null;
-  start_date?: string | null;
-  end_date?: string | null;
-}): Promise<QueryResponse> {
+export async function queryGraphRAG(
+  payload: {
+    question: string;
+    session_id?: string | null;
+    as_of?: string | null;
+    start_date?: string | null;
+    end_date?: string | null;
+  },
+  signal?: AbortSignal
+): Promise<QueryResponse> {
   return apiFetch<QueryResponse>("/api/query", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
@@ -132,6 +145,7 @@ export async function streamQueryGraphRAG(
   payload: {
     question: string;
     session_id?: string | null;
+    as_of?: string | null;
     start_date?: string | null;
     end_date?: string | null;
   },
@@ -139,15 +153,28 @@ export async function streamQueryGraphRAG(
     onMetadata?: (meta: Record<string, unknown>) => void;
     onToken?: (delta: string) => void;
     onFinal?: (finalData: Record<string, unknown>) => void;
-  }
+  },
+  signal?: AbortSignal
 ): Promise<void> {
+  const apiKey = getStoredApiKey();
   const response = await fetch(`${API_BASE}/api/query/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(apiKey ? { "X-API-Key": apiKey } : {}),
+    },
     body: JSON.stringify(payload),
+    signal,
   });
   if (!response.ok || !response.body) {
-    throw new Error(`Streaming request failed (${response.status})`);
+    let detail = `Streaming request failed (${response.status})`;
+    try {
+      const errJson = await response.json();
+      if (errJson?.detail) detail = String(errJson.detail);
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(detail);
   }
 
   const reader = response.body.getReader();
@@ -180,8 +207,13 @@ export async function streamQueryGraphRAG(
   }
 }
 
-export async function listConversations(): Promise<ConversationSummary[]> {
-  const data = await apiFetch<{ conversations: ConversationSummary[] }>("/api/conversations");
+export async function listConversations(
+  signal?: AbortSignal
+): Promise<ConversationSummary[]> {
+  const data = await apiFetch<{ conversations: ConversationSummary[] }>(
+    "/api/conversations",
+    { signal }
+  );
   return data.conversations;
 }
 
@@ -190,8 +222,14 @@ export async function createConversation(title?: string): Promise<ConversationSe
   return apiFetch<ConversationSession>(`/api/conversations${qs}`, { method: "POST" });
 }
 
-export async function getConversation(sessionId: string): Promise<ConversationSession> {
-  return apiFetch<ConversationSession>(`/api/conversations/${encodeURIComponent(sessionId)}`);
+export async function getConversation(
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<ConversationSession> {
+  return apiFetch<ConversationSession>(
+    `/api/conversations/${encodeURIComponent(sessionId)}`,
+    { signal }
+  );
 }
 
 export async function deleteConversation(sessionId: string): Promise<void> {
@@ -200,13 +238,16 @@ export async function deleteConversation(sessionId: string): Promise<void> {
   });
 }
 
-export async function fetchGraph(filters?: {
-  entity_types?: string[];
-  relation_types?: string[];
-  search?: string;
-  start_date?: string;
-  end_date?: string;
-}): Promise<{
+export async function fetchGraph(
+  filters?: {
+    entity_types?: string[];
+    relation_types?: string[];
+    search?: string;
+    start_date?: string;
+    end_date?: string;
+  },
+  signal?: AbortSignal
+): Promise<{
   nodes: GraphNodeDTO[];
   edges: GraphEdgeDTO[];
   graph_available: boolean;
@@ -219,22 +260,30 @@ export async function fetchGraph(filters?: {
   if (filters?.start_date) params.set("start_date", filters.start_date);
   if (filters?.end_date) params.set("end_date", filters.end_date);
   const qs = params.toString();
-  return apiFetch(`/api/graph${qs ? `?${qs}` : ""}`);
+  return apiFetch(`/api/graph${qs ? `?${qs}` : ""}`, { signal });
 }
 
-export async function fetchGraphNode(nodeId: string): Promise<NodeDetailsResponse> {
-  return apiFetch<NodeDetailsResponse>(`/api/graph/node/${encodeURIComponent(nodeId)}`);
+export async function fetchGraphNode(
+  nodeId: string,
+  signal?: AbortSignal
+): Promise<NodeDetailsResponse> {
+  return apiFetch<NodeDetailsResponse>(`/api/graph/node/${encodeURIComponent(nodeId)}`, {
+    signal,
+  });
 }
 
-export async function fetchTimeline(filters?: {
-  start_date?: string;
-  end_date?: string;
-  person?: string;
-  technology?: string;
-  event_type?: string;
-  source_type?: string;
-  search?: string;
-}): Promise<{ events: TimelineEvent[]; total: number; graph_available: boolean }> {
+export async function fetchTimeline(
+  filters?: {
+    start_date?: string;
+    end_date?: string;
+    person?: string;
+    technology?: string;
+    event_type?: string;
+    source_type?: string;
+    search?: string;
+  },
+  signal?: AbortSignal
+): Promise<{ events: TimelineEvent[]; total: number; graph_available: boolean }> {
   const params = new URLSearchParams();
   if (filters) {
     Object.entries(filters).forEach(([k, v]) => {
@@ -242,26 +291,32 @@ export async function fetchTimeline(filters?: {
     });
   }
   const qs = params.toString();
-  return apiFetch(`/api/timeline${qs ? `?${qs}` : ""}`);
+  return apiFetch(`/api/timeline${qs ? `?${qs}` : ""}`, { signal });
 }
 
-export async function fetchSources(filters?: {
-  source_type?: string;
-  search?: string;
-}): Promise<{ sources: TimelineEvent[]; total: number }> {
+export async function fetchSources(
+  filters?: {
+    source_type?: string;
+    search?: string;
+  },
+  signal?: AbortSignal
+): Promise<{ sources: TimelineEvent[]; total: number }> {
   const params = new URLSearchParams();
   if (filters?.source_type) params.set("source_type", filters.source_type);
   if (filters?.search) params.set("search", filters.search);
   const qs = params.toString();
-  return apiFetch(`/api/sources${qs ? `?${qs}` : ""}`);
+  return apiFetch(`/api/sources${qs ? `?${qs}` : ""}`, { signal });
 }
 
-export async function fetchSourceById(sourceId: string): Promise<TimelineEvent> {
-  return apiFetch<TimelineEvent>(`/api/sources/${encodeURIComponent(sourceId)}`);
+export async function fetchSourceById(
+  sourceId: string,
+  signal?: AbortSignal
+): Promise<TimelineEvent> {
+  return apiFetch<TimelineEvent>(`/api/sources/${encodeURIComponent(sourceId)}`, { signal });
 }
 
-export async function fetchAnalytics(): Promise<AnalyticsData> {
-  return apiFetch<AnalyticsData>("/api/analytics");
+export async function fetchAnalytics(signal?: AbortSignal): Promise<AnalyticsData> {
+  return apiFetch<AnalyticsData>("/api/analytics", { signal });
 }
 
 export async function summarizeScope(payload: {
@@ -277,8 +332,8 @@ export async function summarizeScope(payload: {
   });
 }
 
-export async function fetchSettings(): Promise<SettingsPayload> {
-  return apiFetch<SettingsPayload>("/api/settings");
+export async function fetchSettings(signal?: AbortSignal): Promise<SettingsPayload> {
+  return apiFetch<SettingsPayload>("/api/settings", { signal });
 }
 
 export async function updateSettings(payload: {
@@ -298,8 +353,10 @@ export async function testConnections(): Promise<Record<string, unknown>> {
   });
 }
 
-export async function fetchConnectors(): Promise<{ connectors: ConnectorStatus[] }> {
-  return apiFetch<{ connectors: ConnectorStatus[] }>("/api/connectors");
+export async function fetchConnectors(
+  signal?: AbortSignal
+): Promise<{ connectors: ConnectorStatus[] }> {
+  return apiFetch<{ connectors: ConnectorStatus[] }>("/api/connectors", { signal });
 }
 
 export async function testConnector(

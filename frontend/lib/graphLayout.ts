@@ -4,8 +4,10 @@ import type { GraphEdgeDTO, GraphNodeDTO } from "./types";
 const TYPE_COLUMN: Record<string, number> = {
   Person: 0,
   Team: 0,
+  Organization: 0,
   Decision: 1,
   Event: 1,
+  Problem: 1,
   Project: 2,
   Technology: 3,
   Date: 4,

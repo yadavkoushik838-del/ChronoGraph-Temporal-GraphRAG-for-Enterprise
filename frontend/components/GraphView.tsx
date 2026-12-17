@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   Controls,
@@ -24,7 +24,7 @@ import {
 } from "lucide-react";
 import { EntityNode } from "./EntityNode";
 import { buildReactFlowElements } from "../lib/graphLayout";
-import { fetchGraph, fetchGraphNode } from "../lib/api";
+import { fetchGraph, fetchGraphNode, isAbortError } from "../lib/api";
 import type { GraphEdgeDTO, GraphNodeDTO, NodeDetailsResponse } from "../lib/types";
 
 interface GraphViewProps {
@@ -76,6 +76,7 @@ export function GraphView({
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
   const [search, setSearch] = useState(initialSearch);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialSearch);
   const [selectedEntityTypes, setSelectedEntityTypes] = useState<string[]>([]);
   const [relationFilter, setRelationFilter] = useState("");
   const [startDate, setStartDate] = useState("");
@@ -90,33 +91,61 @@ export function GraphView({
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [detailsError, setDetailsError] = useState("");
 
+  const graphAbortRef = useRef<AbortController | null>(null);
+  const nodeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(search), 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+
   const loadGraph = useCallback(async () => {
+    graphAbortRef.current?.abort();
+    const controller = new AbortController();
+    graphAbortRef.current = controller;
+
     setLoading(true);
     setError("");
     try {
-      const res = await fetchGraph({
-        entity_types: selectedEntityTypes.length ? selectedEntityTypes : undefined,
-        relation_types: relationFilter ? [relationFilter] : undefined,
-        search: search.trim() || undefined,
-        start_date: startDate ? `${startDate}T00:00:00Z` : undefined,
-        end_date: endDate ? `${endDate}T23:59:59Z` : undefined,
-      });
-      setRawNodes(res.nodes);
-      setRawEdges(res.edges);
-      setDemoMode(res.demo_mode);
+      const res = await fetchGraph(
+        {
+          entity_types: selectedEntityTypes.length ? selectedEntityTypes : undefined,
+          relation_types: relationFilter ? [relationFilter] : undefined,
+          search: debouncedSearch.trim() || undefined,
+          start_date: startDate ? `${startDate}T00:00:00Z` : undefined,
+          end_date: endDate ? `${endDate}T23:59:59Z` : undefined,
+        },
+        controller.signal
+      );
+      if (!controller.signal.aborted) {
+        setRawNodes(res.nodes);
+        setRawEdges(res.edges);
+        setDemoMode(res.demo_mode);
+      }
     } catch (err) {
+      if (isAbortError(err)) return;
       setError(err instanceof Error ? err.message : "Failed to load knowledge graph.");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  }, [selectedEntityTypes, relationFilter, search, startDate, endDate]);
+  }, [selectedEntityTypes, relationFilter, debouncedSearch, startDate, endDate]);
 
   useEffect(() => {
     loadGraph();
+    return () => graphAbortRef.current?.abort();
   }, [loadGraph]);
 
   useEffect(() => {
-    if (initialSearch) setSearch(initialSearch);
+    return () => nodeAbortRef.current?.abort();
+  }, []);
+
+  useEffect(() => {
+    if (initialSearch) {
+      setSearch(initialSearch);
+      setDebouncedSearch(initialSearch);
+    }
   }, [initialSearch]);
 
   const highlightIds = useMemo(() => {
@@ -142,17 +171,26 @@ export function GraphView({
   }, [rawNodes, rawEdges, selectedNodeId, highlightIds, setNodes, setEdges]);
 
   async function handleNodeClick(_evt: React.MouseEvent, node: Node) {
+    nodeAbortRef.current?.abort();
+    const controller = new AbortController();
+    nodeAbortRef.current = controller;
+
     setSelectedNodeId(node.id);
     setLoadingDetails(true);
     setDetailsError("");
     try {
-      const detail = await fetchGraphNode(node.id);
-      setNodeDetails(detail);
+      const detail = await fetchGraphNode(node.id, controller.signal);
+      if (!controller.signal.aborted) {
+        setNodeDetails(detail);
+      }
     } catch (err) {
+      if (isAbortError(err)) return;
       setNodeDetails(null);
       setDetailsError(err instanceof Error ? err.message : "Failed to load node details.");
     } finally {
-      setLoadingDetails(false);
+      if (!controller.signal.aborted) {
+        setLoadingDetails(false);
+      }
     }
   }
 

@@ -277,6 +277,7 @@ export interface IngestResponse {
   run_id: string;
   records_received: number;
   records_valid: number;
+  records_updated?: number;
   records_duplicates: number;
   records_failed: number;
   records_loaded: number;
@@ -337,6 +338,7 @@ export interface ConnectorStatus {
   projects_configured?: string[];
   last_sync_at?: string | null;
   cursor?: string | null;
+  target_cursors?: Record<string, string>;
   last_error?: string | null;
 }
 
@@ -355,6 +357,7 @@ export interface ConnectorSyncResponse {
   run_id: string;
   records_fetched: number;
   records_valid: number;
+  records_updated?: number;
   records_duplicates: number;
   records_failed: number;
   records_stored_in_neo4j: number;
@@ -362,6 +365,7 @@ export interface ConnectorSyncResponse {
   relationships_extracted: number;
   cursor_before?: string | null;
   cursor_after?: string | null;
+  target_cursors_after?: Record<string, string>;
   demo_mode: boolean;
   warnings: string[];
   errors: Array<{ index?: number; record_id?: string | null; reason: string }>;

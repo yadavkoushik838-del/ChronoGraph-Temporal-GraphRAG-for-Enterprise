@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Calendar,
   Clock,
@@ -11,7 +11,7 @@ import {
   Sparkles,
   User,
 } from "lucide-react";
-import { fetchTimeline } from "../lib/api";
+import { fetchTimeline, isAbortError } from "../lib/api";
 import type { TimelineEvent } from "../lib/types";
 
 interface TimelineViewProps {
@@ -36,19 +36,35 @@ export function TimelineView({
   const [sourceType, setSourceType] = useState("");
   const [search, setSearch] = useState("");
 
+  const [debouncedText, setDebouncedText] = useState({ person: "", technology: "", search: "" });
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedText({ person, technology, search }), 250);
+    return () => clearTimeout(timer);
+  }, [person, technology, search]);
+
   const loadTimeline = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
     setError("");
     try {
-      const res = await fetchTimeline({
-        start_date: startDate ? `${startDate}T00:00:00Z` : undefined,
-        end_date: endDate ? `${endDate}T23:59:59Z` : undefined,
-        person,
-        technology,
-        event_type: eventType,
-        source_type: sourceType,
-        search,
-      });
+      const res = await fetchTimeline(
+        {
+          start_date: startDate ? `${startDate}T00:00:00Z` : undefined,
+          end_date: endDate ? `${endDate}T23:59:59Z` : undefined,
+          person: debouncedText.person,
+          technology: debouncedText.technology,
+          event_type: eventType,
+          source_type: sourceType,
+          search: debouncedText.search,
+        },
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setEvents(res.events);
       if (res.events.length > 0) {
         setSelected((prev) =>
@@ -60,14 +76,18 @@ export function TimelineView({
         setSelected(null);
       }
     } catch (err) {
+      if (isAbortError(err)) return;
       setError(err instanceof Error ? err.message : "Failed to load timeline.");
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  }, [startDate, endDate, person, technology, eventType, sourceType, search]);
+  }, [startDate, endDate, debouncedText, eventType, sourceType]);
 
   useEffect(() => {
     loadTimeline();
+    return () => abortRef.current?.abort();
   }, [loadTimeline]);
 
   return (
@@ -109,6 +129,7 @@ export function TimelineView({
             <option value="slack">Slack</option>
             <option value="github">GitHub</option>
             <option value="jira">Jira</option>
+            <option value="document">Document</option>
           </select>
           <select
             value={eventType}

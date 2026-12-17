@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   Clock,
@@ -12,7 +12,7 @@ import {
   Settings,
   X,
 } from "lucide-react";
-import { fetchAnalytics, fetchHealth } from "../lib/api";
+import { fetchAnalytics, fetchHealth, isAbortError } from "../lib/api";
 import type { AnalyticsData, HealthStatus, NavSection } from "../lib/types";
 import { DashboardView } from "../components/DashboardView";
 import { ChatView } from "../components/ChatView";
@@ -91,26 +91,41 @@ export default function Home() {
     targetName?: string;
   } | null>(null);
 
+  const telemetryAbortRef = useRef<AbortController | null>(null);
+
   const refreshTelemetry = useCallback(async () => {
+    telemetryAbortRef.current?.abort();
+    const controller = new AbortController();
+    telemetryAbortRef.current = controller;
+
     setLoadingTelemetry(true);
     setBackendError("");
     try {
-      const [h, a] = await Promise.all([fetchHealth(), fetchAnalytics()]);
-      setHealth(h);
-      setAnalytics(a);
+      const [h, a] = await Promise.all([
+        fetchHealth(controller.signal),
+        fetchAnalytics(controller.signal),
+      ]);
+      if (!controller.signal.aborted) {
+        setHealth(h);
+        setAnalytics(a);
+      }
     } catch (err) {
+      if (isAbortError(err)) return;
       setBackendError(
         err instanceof Error
           ? err.message
           : "Backend API unreachable at configured NEXT_PUBLIC_API_URL."
       );
     } finally {
-      setLoadingTelemetry(false);
+      if (!controller.signal.aborted) {
+        setLoadingTelemetry(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     refreshTelemetry();
+    return () => telemetryAbortRef.current?.abort();
   }, [refreshTelemetry]);
 
   const activeMeta = NAV_ITEMS.find((item) => item.id === activeNav) || NAV_ITEMS[0];

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -16,6 +16,7 @@ import {
   fetchConnectors,
   fetchSettings,
   getStoredApiKey,
+  isAbortError,
   setStoredApiKey,
   syncConnector,
   testConnections,
@@ -57,26 +58,40 @@ export function SettingsView({ onStatusUpdated }: SettingsViewProps) {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const loadAbortRef = useRef<AbortController | null>(null);
 
-  async function load() {
+  async function load(signal?: AbortSignal) {
     setLoading(true);
     setError("");
     try {
       const [res, connRes] = await Promise.all([
-        fetchSettings(),
-        fetchConnectors().catch(() => ({ connectors: [] })),
+        fetchSettings(signal),
+        fetchConnectors(signal).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return { connectors: [] };
+        }),
       ]);
+      if (signal?.aborted) return;
       setData(res);
       setConnectors(connRes?.connectors || []);
     } catch (err) {
+      if (isAbortError(err) || signal?.aborted) return;
       setError(err instanceof Error ? err.message : "Failed to load settings.");
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }
 
   useEffect(() => {
-    load();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    load(controller.signal);
+    return () => {
+      controller.abort();
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
+    };
   }, []);
 
   async function handleTestConnections() {
@@ -85,7 +100,7 @@ export function SettingsView({ onStatusUpdated }: SettingsViewProps) {
     setError("");
     try {
       await testConnections();
-      await load();
+      await load(loadAbortRef.current?.signal);
       onStatusUpdated?.();
       setMessage("Connectivity probe completed.");
     } catch (err) {
@@ -102,6 +117,7 @@ export function SettingsView({ onStatusUpdated }: SettingsViewProps) {
   }) {
     setSaving(true);
     setMessage("");
+    setError("");
     try {
       const updated = await updateSettings(patch);
       setData(updated);
@@ -134,7 +150,7 @@ export function SettingsView({ onStatusUpdated }: SettingsViewProps) {
             : res.error || "Connection test failed.",
         },
       }));
-      await load();
+      await load(loadAbortRef.current?.signal);
     } catch (err) {
       setConnectorNotice((prev) => ({
         ...prev,
@@ -156,15 +172,17 @@ export function SettingsView({ onStatusUpdated }: SettingsViewProps) {
       return next;
     });
     try {
-      const res = await syncConnector(provider, { use_llm_extraction: false });
+      const useLlmForSync = data ? data.config.extraction_mode !== "heuristic" : false;
+      const res = await syncConnector(provider, { use_llm_extraction: useLlmForSync });
+      const updatedPart = res.records_updated ? `, ${res.records_updated} updated` : "";
       setConnectorNotice((prev) => ({
         ...prev,
         [provider]: {
           ok: true,
-          text: `Synced ${res.records_valid} new (${res.records_duplicates} duplicates), extracted ${res.entities_extracted} entities & ${res.relationships_extracted} relationships.${res.warnings?.length ? ` Note: ${res.warnings[0]}` : ""}`,
+          text: `Synced ${res.records_valid} new${updatedPart} (${res.records_duplicates} duplicates), extracted ${res.entities_extracted} entities & ${res.relationships_extracted} relationships.${res.warnings?.length ? ` Note: ${res.warnings[0]}` : ""}`,
         },
       }));
-      await load();
+      await load(loadAbortRef.current?.signal);
       onStatusUpdated?.();
     } catch (err) {
       setConnectorNotice((prev) => ({
@@ -378,7 +396,7 @@ export function SettingsView({ onStatusUpdated }: SettingsViewProps) {
           />
           <InfoRow
             label="Rate Limit"
-            value={`${data.config.rate_limit_requests_per_minute ?? 60} req / min`}
+            value={`${data.config.rate_limit_requests_per_minute ?? 120} req / min`}
           />
         </div>
 
@@ -511,6 +529,14 @@ export function SettingsView({ onStatusUpdated }: SettingsViewProps) {
                         <div className="truncate">
                           Cursor:{" "}
                           <span className="font-mono text-slate-300">{conn.cursor}</span>
+                        </div>
+                      )}
+                      {conn.target_cursors && Object.keys(conn.target_cursors).length > 0 && (
+                        <div className="truncate">
+                          Target cursors:{" "}
+                          <span className="font-mono text-slate-300">
+                            {Object.keys(conn.target_cursors).length} tracked
+                          </span>
                         </div>
                       )}
                       {conn.last_error && (
