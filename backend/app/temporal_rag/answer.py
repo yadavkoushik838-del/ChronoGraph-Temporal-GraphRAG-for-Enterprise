@@ -172,10 +172,10 @@ def _format_evidence_prompt(
         f"{hist_block}"
         f"Question: {question}\n"
         f"{plan_note}"
-        f"<HISTORICAL_EVIDENCE>\n"
-        f"Records:\n" + "\n".join(ev_lines) + "\n\n"
-        f"Graph Edges:\n" + ("\n".join(edge_lines) if edge_lines else "None") + "\n"
-        f"</HISTORICAL_EVIDENCE>"
+        "<HISTORICAL_EVIDENCE>\n"
+        "Records:\n" + "\n".join(ev_lines) + "\n\n"
+        "Graph Edges:\n" + ("\n".join(edge_lines) if edge_lines else "None") + "\n"
+        "</HISTORICAL_EVIDENCE>"
     )
 
 

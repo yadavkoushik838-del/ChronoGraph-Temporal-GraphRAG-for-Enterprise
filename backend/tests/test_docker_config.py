@@ -81,3 +81,32 @@ def test_docker_compose_and_dockerfiles_valid():
         encoding="utf-8"
     )
     assert "apache-airflow==" not in airflow_reqs
+
+
+def test_ci_workflow_valid():
+    ci_path = PROJECT_ROOT / ".github" / "workflows" / "ci.yml"
+    assert ci_path.exists()
+    workflow = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    jobs = workflow.get("jobs", {})
+    assert {
+        "backend-ci",
+        "neo4j-integration-ci",
+        "frontend-ci",
+        "security-and-compose-ci",
+    }.issubset(set(jobs.keys()))
+
+    raw = ci_path.read_text(encoding="utf-8")
+    for required_token in (
+        "pip check",
+        "ruff check",
+        "compileall",
+        "pytest",
+        "test_neo4j_live.py",
+        "neo4j:5",
+        "npm run typecheck",
+        "npm run lint",
+        "npm test",
+        "npm run build",
+        "gitleaks",
+    ):
+        assert required_token in raw
