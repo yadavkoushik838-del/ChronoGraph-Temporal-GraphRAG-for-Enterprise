@@ -65,7 +65,7 @@ def _evidence_supports_subject(
         e_low = ent.lower()
         return any(
             e_low in blob or any(e_low in en or en in e_low for en in eset)
-            for blob, eset in zip(blobs, entity_sets)
+            for blob, eset in zip(blobs, entity_sets, strict=True)
         )
 
     matched_entities = [ent for ent in explicit_entities if _entity_present(ent)]
@@ -105,6 +105,7 @@ def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[s
         conversation_history=request.conversation_history,
         explicit_start_date=request.start_date,
         explicit_end_date=request.end_date,
+        explicit_as_of=getattr(request, "as_of", None),
     )
     explicit_entities, topic_terms = extract_subject_constraints(request.question)
 
@@ -149,11 +150,12 @@ def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[s
             limit=request.limit,
         )
 
-    # Only clear inferred date bounds if no explicit start/end date was provided AND temporal_focus was not a range/before/after
+    # Only clear inferred date bounds if no explicit start/end/as_of date was provided AND temporal_focus allows
+    has_explicit_bound = bool(request.start_date or request.end_date or getattr(request, "as_of", None))
     if (
         not result.get("evidence")
         and (plan.start_date or plan.end_date)
-        and not (request.start_date or request.end_date)
+        and not has_explicit_bound
         and plan.temporal_focus not in {"range", "period", "point", "point_in_time", "before", "after"}
     ):
         result = _query_store_temporal(
@@ -170,6 +172,38 @@ def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[s
 
     evidence = result.get("evidence", [])
     subgraph = result.get("subgraph", dict(_EMPTY_SUBGRAPH))
+
+    # Strict temporal boundary enforcement so future events can never leak past explicit bounds / as_of
+    if evidence and (plan.start_date or plan.end_date):
+        filtered_evidence = []
+        for row in evidence:
+            ts = str(row.get("timestamp") or "")
+            if plan.start_date and ts and ts < plan.start_date:
+                continue
+            if plan.end_date and ts and ts > plan.end_date:
+                continue
+            filtered_evidence.append(row)
+        evidence = filtered_evidence
+        kept_sids = {r.get("source_id") for r in evidence}
+        if not evidence:
+            subgraph = dict(_EMPTY_SUBGRAPH)
+        else:
+            edges = [
+                e
+                for e in (subgraph.get("edges") or [])
+                if e.get("source_id") in kept_sids
+                and (not plan.end_date or not e.get("timestamp") or str(e.get("timestamp")) <= plan.end_date)
+                and (not plan.start_date or not e.get("timestamp") or str(e.get("timestamp")) >= plan.start_date)
+            ]
+            node_ids = {nid for e in edges for nid in (e.get("source"), e.get("target"))}
+            nodes = [n for n in (subgraph.get("nodes") or []) if not node_ids or n.get("id") in node_ids]
+            subgraph = {
+                "nodes": nodes,
+                "edges": edges,
+                "highlighted_node_ids": [n["id"] for n in nodes],
+                "highlighted_edge_ids": [e["id"] for e in edges],
+            }
+
     if evidence and not _evidence_supports_subject(explicit_entities, topic_terms, evidence):
         evidence = []
         subgraph = dict(_EMPTY_SUBGRAPH)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 import re
 
+from app.ingestion.normalizer import normalize_timestamp
 from app.models import ChatTurn, QueryPlanSummary
 
 
@@ -246,11 +247,24 @@ def extract_subject_constraints(question: str) -> tuple[list[str], list[str]]:
     return explicit_entities, topic_terms
 
 
+def _normalize_bound(raw_value: str | None, *, end_of_day: bool = True) -> str | None:
+    if raw_value is None:
+        return None
+    stripped = raw_value.strip()
+    if not stripped:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", stripped):
+        suffix = "T23:59:59Z" if end_of_day else "T00:00:00Z"
+        return f"{stripped}{suffix}"
+    return normalize_timestamp(stripped)
+
+
 def plan_temporal_query(
     question: str,
     conversation_history: list[ChatTurn] | None = None,
     explicit_start_date: str | None = None,
     explicit_end_date: str | None = None,
+    explicit_as_of: str | None = None,
 ) -> tuple[QueryPlanSummary, list[str]]:
     """Analyze a natural-language question for entities, temporal range, intents, and follow-up context."""
     rewritten = question.strip()
@@ -281,8 +295,15 @@ def plan_temporal_query(
             rewritten = f"{rewritten} (context: {', '.join(list(dict.fromkeys(prior_entities))[:4])})"
 
     parsed_start, parsed_end, temporal_focus = _parse_temporal_bounds(question)
-    start_date = explicit_start_date or parsed_start
-    end_date = explicit_end_date or parsed_end
+    norm_start = _normalize_bound(explicit_start_date, end_of_day=False)
+    norm_end = _normalize_bound(explicit_end_date, end_of_day=True)
+    norm_as_of = _normalize_bound(explicit_as_of, end_of_day=True)
+
+    start_date = norm_start or parsed_start
+    end_date = norm_end or parsed_end
+    if norm_as_of:
+        end_date = min(end_date, norm_as_of) if end_date else norm_as_of
+        temporal_focus = "point_in_time"
     relation_intents = _infer_relation_intents(question)
 
     raw_tokens = re.findall(r"[A-Za-z0-9_-]+", rewritten)

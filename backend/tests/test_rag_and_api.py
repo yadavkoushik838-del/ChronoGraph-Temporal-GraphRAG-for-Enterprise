@@ -1,12 +1,34 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
 
+from app.api.deps import get_services
 from app.config import settings
-from app.main import app, conversations, store
+from app.connectors.manager import ConnectorManager
+from app.conversations.store import ConversationStore
+from app.extraction.ollama_client import OllamaClientManager
+from app.graph.neo4j_store import GraphStore
+from app.main import create_app
 from app.models import ChatTurn
 from app.retrieval.query_planner import plan_temporal_query
+from app.services.container import ServiceContainer, validate_runtime_security
 from app.temporal_rag.answer import verify_and_sanitize_citations
+
+
+def _isolated_client(tmp_path: Path) -> TestClient:
+    app = create_app()
+    services = ServiceContainer(
+        graph_store=GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path)),
+        conversations=ConversationStore(tmp_path),
+        ollama_manager=OllamaClientManager(),
+        connector_manager=ConnectorManager(storage_dir=str(tmp_path)),
+    )
+    app.state.services = services
+    app.dependency_overrides[get_services] = lambda: services
+    return TestClient(app)
 
 
 def test_query_planner_temporal_bounds_and_followups():
@@ -54,13 +76,7 @@ def test_citation_verifier_removes_fabricated_ids():
 
 
 def test_api_end_to_end_workflow(tmp_path):
-    # Isolate local store and conversation state for clean test repeatability
-    store.local_store.state_file = tmp_path / "test_state.json"
-    store.local_store.clear()
-    conversations.file_path = tmp_path / "conversations.json"
-    conversations.sessions.clear()
-
-    client = TestClient(app)
+    client = _isolated_client(tmp_path)
 
     # 1. Health & masked settings
     health = client.get("/api/health")
@@ -295,7 +311,8 @@ def test_health_and_readiness_endpoints_and_ollama_probe_fallback():
     assert down_probe["error"]
 
     # 2. Verify /api/health and /api/ready structure and status codes
-    client = TestClient(app)
+    app_inst = create_app()
+    client = TestClient(app_inst)
     health_data = client.get("/api/health").json()
     assert health_data["status"] == "ok"
     assert health_data["backend"]["available"] is True
@@ -326,12 +343,7 @@ def test_security_headers_delimiter_escaping_and_point_in_time_preservation(tmp_
     assert plan_nl.end_date == "2023-07-01T23:59:59Z"
     assert plan_nl.temporal_focus == "point_in_time"
 
-    store.local_store.state_file = tmp_path / "pit_state.json"
-    store.local_store.clear()
-    conversations.file_path = tmp_path / "pit_conversations.json"
-    conversations.sessions.clear()
-
-    client = TestClient(app)
+    client = _isolated_client(tmp_path)
     client.post("/api/ingest/sample?include_all=false&extraction_mode=heuristic")
 
     zero_hit = client.post(
@@ -422,12 +434,7 @@ def test_security_headers_delimiter_escaping_and_point_in_time_preservation(tmp_
 
 def test_out_of_scope_queries_rejected_while_valid_queries_preserved(tmp_path):
     """Ensure broad decision verbs do not match unrelated entities/topics while valid queries still work."""
-    store.local_store.state_file = tmp_path / "oos_state.json"
-    store.local_store.clear()
-    conversations.file_path = tmp_path / "oos_conversations.json"
-    conversations.sessions.clear()
-
-    client = TestClient(app)
+    client = _isolated_client(tmp_path)
     ingest = client.post("/api/ingest/sample?extraction_mode=heuristic")
     assert ingest.status_code == 200
     assert ingest.json()["records_valid"] >= 20
@@ -470,3 +477,98 @@ def test_out_of_scope_queries_rejected_while_valid_queries_preserved(tmp_path):
             assert all(e["timestamp"] <= "2023-07-01T23:59:59Z" for e in data["evidence"])
         elif check_kind == "causal":
             assert any(e["source_id"] == "slack-001" for e in data["evidence"])
+
+
+def test_app_state_di_lifecycle_and_production_security_guard(tmp_path):
+    fresh_app = create_app()
+    assert fresh_app.state.services is None
+
+    orig_storage = settings.storage_dir
+    orig_env = settings.app_env
+    orig_key = settings.chronograph_api_key
+    orig_pw = settings.neo4j_password
+    settings.storage_dir = str(tmp_path)
+    try:
+        with TestClient(fresh_app) as client:
+            assert fresh_app.state.services is not None
+            resp = client.get("/api/health")
+            assert resp.status_code == 200
+
+        settings.app_env = "production"
+        settings.chronograph_api_key = ""
+        with pytest.raises(RuntimeError, match="CHRONOGRAPH_API_KEY"):
+            validate_runtime_security()
+
+        settings.chronograph_api_key = "strong-prod-key"
+        settings.neo4j_password = "chronograph_dev_password"
+        with pytest.raises(RuntimeError, match="NEO4J_PASSWORD"):
+            validate_runtime_security()
+
+        settings.neo4j_password = "non-default-prod-secret"
+        validate_runtime_security()
+    finally:
+        settings.storage_dir = orig_storage
+        settings.app_env = orig_env
+        settings.chronograph_api_key = orig_key
+        settings.neo4j_password = orig_pw
+
+
+def test_explicit_as_of_excludes_future_events_and_preserves_citations(tmp_path):
+    client = _isolated_client(tmp_path)
+    ingest = client.post("/api/ingest/sample?extraction_mode=heuristic")
+    assert ingest.status_code == 200
+
+    # Date-only explicit as_of (without writing date inside question text)
+    as_of_resp = client.post(
+        "/api/query",
+        json={
+            "question": "Why did the company migrate from AWS to GCP?",
+            "as_of": "2023-04-01",
+        },
+    )
+    assert as_of_resp.status_code == 200
+    data = as_of_resp.json()
+    assert data["query_plan"]["end_date"] == "2023-04-01T23:59:59Z"
+    assert data["query_plan"]["temporal_focus"] == "point_in_time"
+    assert len(data["evidence"]) >= 3
+    evidence_ids = {e["source_id"] for e in data["evidence"]}
+    assert {"slack-001", "slack-002", "slack-003"}.issubset(evidence_ids)
+    assert all(e["timestamp"] <= "2023-04-01T23:59:59Z" for e in data["evidence"])
+    assert all(c["timestamp"] <= "2023-04-01T23:59:59Z" for c in data["citations"])
+    assert {c["source_id"] for c in data["citations"]} == {e["source_id"] for e in data["evidence"]}
+    assert not any(e["source_id"] in {"jira-188", "jira-270", "github-pr-014"} for e in data["evidence"])
+
+    # Exact timestamp boundary just before slack-002 (2023-03-04T09:30:00Z) excludes slack-002
+    exact_resp = client.post(
+        "/api/query",
+        json={
+            "question": "What concerns were discussed about AWS?",
+            "as_of": "2023-03-04T09:29:59Z",
+        },
+    )
+    assert exact_resp.status_code == 200
+    exact_ids = {e["source_id"] for e in exact_resp.json()["evidence"]}
+    assert "slack-002" not in exact_ids
+    assert all(e["timestamp"] <= "2023-03-04T09:29:59Z" for e in exact_resp.json()["evidence"])
+
+    # Cutoff before any ingested events yields honest no_evidence response with zero citations
+    early_resp = client.post(
+        "/api/query",
+        json={
+            "question": "Why did the company migrate from AWS to GCP?",
+            "as_of": "2022-01-01",
+        },
+    )
+    assert early_resp.status_code == 200
+    assert early_resp.json()["synthesis_mode"] == "no_evidence"
+    assert early_resp.json()["citations"] == []
+
+    # Invalid as_of format returns HTTP 400
+    bad_resp = client.post(
+        "/api/query",
+        json={
+            "question": "Why did the company migrate from AWS to GCP?",
+            "as_of": "not-a-valid-date",
+        },
+    )
+    assert bad_resp.status_code == 400
