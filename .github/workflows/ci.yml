@@ -50,7 +50,7 @@ jobs:
           DATA_DIR: ../data
           CHRONOGRAPH_STORAGE_DIR: ${{ runner.temp }}/chronograph_unit_state
           CHRONOGRAPH_API_KEY: ""
-        run: pytest --ignore=tests/test_neo4j_live.py -v
+        run: python -m pytest --ignore=tests/test_neo4j_live.py -v
 
   neo4j-integration-ci:
     name: Neo4j 5 Live Integration Suite
@@ -116,7 +116,7 @@ jobs:
           NEO4J_PASSWORD: chronograph_ci_password
           DATA_DIR: ../data
           CHRONOGRAPH_STORAGE_DIR: ${{ runner.temp }}/chronograph_neo4j_state
-        run: pytest tests/test_neo4j_live.py -v
+        run: python -m pytest tests/test_neo4j_live.py -v
 
   frontend-ci:
     name: Frontend Typecheck, Lint, Tests & Build

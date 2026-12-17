@@ -100,7 +100,7 @@ def test_ci_workflow_valid():
         "pip check",
         "ruff check",
         "compileall",
-        "pytest",
+        "python -m pytest",
         "test_neo4j_live.py",
         "neo4j:5",
         "npm run typecheck",
@@ -110,3 +110,6 @@ def test_ci_workflow_valid():
         "gitleaks",
     ):
         assert required_token in raw
+
+    pytest_ini = (PROJECT_ROOT / "backend" / "pytest.ini").read_text(encoding="utf-8")
+    assert "pythonpath = ." in pytest_ini
