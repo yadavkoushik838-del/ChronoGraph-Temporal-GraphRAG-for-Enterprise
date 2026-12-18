@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -10,6 +11,7 @@ from app.connectors.base import (
     BaseConnector,
     ConnectorAuthError,
     ConnectorError,
+    ConnectorFetchResult,
     format_utc_cursor,
     parse_utc_datetime,
 )
@@ -72,6 +74,7 @@ class JiraConnector(BaseConnector):
         self.base_url = (base_url if base_url is not None else settings.jira_base_url).strip().rstrip("/")
         self.email = (email if email is not None else settings.jira_email).strip()
         self.api_token = (api_token if api_token is not None else settings.jira_api_token).strip()
+        self._tz_lock = threading.Lock()
         self.jql_timezone = (jql_timezone or "UTC").strip() or "UTC"
         if project_keys is not None:
             self.project_keys = [p.strip() for p in project_keys if p.strip()]
@@ -122,14 +125,16 @@ class JiraConnector(BaseConnector):
                     secrets_to_redact=(self.api_token,),
                 )
                 me = resp.json()
-            if isinstance(me, dict) and isinstance(me.get("timeZone"), str) and me["timeZone"].strip():
-                self.jql_timezone = me["timeZone"].strip()
+            with self._tz_lock:
+                if isinstance(me, dict) and isinstance(me.get("timeZone"), str) and me["timeZone"].strip():
+                    self.jql_timezone = me["timeZone"].strip()
+                active_tz = self.jql_timezone
             return {
                 "ok": True,
                 "provider": self.provider,
                 "account": me.get("displayName") or me.get("emailAddress") or me.get("name"),
                 "projects": self.project_keys,
-                "timezone": self.jql_timezone,
+                "timezone": active_tz,
             }
         except ConnectorError as exc:
             return {"ok": False, "provider": self.provider, "error": str(exc)}
@@ -141,8 +146,10 @@ class JiraConnector(BaseConnector):
         except ValueError as exc:
             raise ConnectorError(f"Invalid Jira since timestamp {raw_since!r}: {exc}") from exc
 
+        with self._tz_lock:
+            tz_name = self.jql_timezone
         try:
-            target_tz: Any = ZoneInfo(self.jql_timezone) if self.jql_timezone.upper() != "UTC" else timezone.utc
+            target_tz: Any = ZoneInfo(tz_name) if tz_name.upper() != "UTC" else timezone.utc
         except Exception:
             target_tz = timezone.utc
 
@@ -192,14 +199,14 @@ class JiraConnector(BaseConnector):
             start_at += len(page_comments)
         return collected, None
 
-    def fetch_records(
+    def _fetch_sync_result_impl(
         self,
         *,
         since: str | None = None,
         targets: list[str] | None = None,
         limit: int = 100,
         target_cursors: dict[str, str] | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
+    ) -> ConnectorFetchResult:
         if not self.is_configured():
             raise ConnectorAuthError("JIRA_BASE_URL and JIRA_API_TOKEN are not configured.")
 
@@ -242,6 +249,8 @@ class JiraConnector(BaseConnector):
 
                 start_at = 0
                 next_page_token: str | None = None
+                use_offset_param = False
+                used_v2_endpoint = False
                 fetched_for_scope = 0
                 seen_page_tokens: set[str] = set()
                 seen_offsets: set[int] = {0}
@@ -259,32 +268,46 @@ class JiraConnector(BaseConnector):
                             "expand": "changelog",
                             "fields": "summary,description,created,updated,reporter,assignee,issuetype,status,priority,labels,comment",
                         }
-                        if next_page_token:
+                        if next_page_token and not used_v2_endpoint:
                             params["nextPageToken"] = next_page_token
-                        else:
+                        elif use_offset_param:
                             params["startAt"] = start_at
 
-                        used_v2 = False
-                        try:
+                        used_v2 = used_v2_endpoint
+                        if used_v2_endpoint:
+                            params["startAt"] = start_at
                             resp = self._request_with_retry(
                                 client,
                                 "GET",
-                                f"{self.base_url}/rest/api/3/search/jql",
+                                f"{self.base_url}/rest/api/2/search",
                                 params=params,
                                 secrets_to_redact=(self.api_token,),
                             )
-                        except ConnectorError as exc:
-                            if "HTTP 404" in str(exc) or "HTTP 410" in str(exc):
-                                used_v2 = True
+                        else:
+                            try:
                                 resp = self._request_with_retry(
                                     client,
                                     "GET",
-                                    f"{self.base_url}/rest/api/2/search",
+                                    f"{self.base_url}/rest/api/3/search/jql",
                                     params=params,
                                     secrets_to_redact=(self.api_token,),
                                 )
-                            else:
-                                raise
+                            except ConnectorError as exc:
+                                if "HTTP 404" in str(exc) or "HTTP 410" in str(exc):
+                                    used_v2 = True
+                                    used_v2_endpoint = True
+                                    use_offset_param = True
+                                    v2_params = {k: v for k, v in params.items() if k != "nextPageToken"}
+                                    v2_params["startAt"] = start_at
+                                    resp = self._request_with_retry(
+                                        client,
+                                        "GET",
+                                        f"{self.base_url}/rest/api/2/search",
+                                        params=v2_params,
+                                        secrets_to_redact=(self.api_token,),
+                                    )
+                                else:
+                                    raise
 
                         data = resp.json()
                         if not isinstance(data, dict):
@@ -309,12 +332,15 @@ class JiraConnector(BaseConnector):
                             scope_had_error = True
                             failed_targets[scope_key] = msg
                             break
-                        seen_issue_keys.update(page_keys)
 
                         for issue in issues:
                             if not isinstance(issue, dict):
                                 continue
                             key = str(issue.get("key") or "")
+                            if key:
+                                if key in seen_issue_keys:
+                                    continue
+                                seen_issue_keys.add(key)
                             fields = issue.get("fields") or {}
                             if not isinstance(fields, dict):
                                 continue
@@ -429,27 +455,30 @@ class JiraConnector(BaseConnector):
                         if total is not None:
                             if next_start >= total:
                                 break
+                            use_offset_param = True
                             seen_offsets.add(next_start)
                             start_at = next_start
                             continue
 
                         if is_last_raw is False:
+                            use_offset_param = True
                             seen_offsets.add(next_start)
                             start_at = next_start
                             continue
 
+                        if not used_v2 and "startAt" not in data:
+                            break
+
                         expected_page = min(page_size, resp_max) if (resp_max is not None and resp_max > 0) else page_size
                         if len(issues) < expected_page:
                             break
+                        use_offset_param = True
                         seen_offsets.add(next_start)
                         start_at = next_start
                 except ConnectorAuthError:
                     raise
                 except ConnectorError as exc:
                     if len(project_scopes) == 1:
-                        self.last_target_cursors = dict(target_cursors or {})
-                        self.last_failed_targets = {scope_key: str(exc)}
-                        self.last_truncated_targets = set()
                         raise
                     warnings.append(f"Jira sync failed for {scope_key}: {exc}")
                     failed_targets[scope_key] = str(exc)
@@ -463,15 +492,55 @@ class JiraConnector(BaseConnector):
                     if max_dt is None or scope_max_dt > max_dt:
                         max_dt = scope_max_dt
 
-        self.last_target_cursors = per_project_cursors
-        self.last_failed_targets = failed_targets
-        self.last_truncated_targets = set()
-
         if failed_targets and not records and len(failed_targets) >= len(project_scopes):
             raise ConnectorError("; ".join(failed_targets.values()))
 
         summary_cursor = format_utc_cursor(max_dt) if (max_dt is not None and not failed_targets) else since
-        return records[:limit], summary_cursor, warnings
+        return ConnectorFetchResult(
+            records=records[:limit],
+            summary_cursor=summary_cursor,
+            target_cursors=per_project_cursors,
+            warnings=warnings,
+            failed_targets=failed_targets,
+            truncated_targets=frozenset(),
+        )
+
+    def fetch_sync_result(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> ConnectorFetchResult:
+        """Fetch records and return immutable invocation-scoped cursor/error metadata."""
+        return self._fetch_sync_result_impl(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+
+    def fetch_records(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
+        result = self._fetch_sync_result_impl(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+        self._update_legacy_metadata(
+            target_cursors=result.target_cursors,
+            failed_targets=result.failed_targets,
+            truncated_targets=result.truncated_targets,
+        )
+        return result.records, result.summary_cursor, result.warnings
 
     def fetch_with_target_cursors(
         self,
@@ -481,10 +550,15 @@ class JiraConnector(BaseConnector):
         limit: int = 100,
         target_cursors: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, dict[str, str], list[str]]:
-        records, next_cursor, warnings = self.fetch_records(
+        result = self._fetch_sync_result_impl(
             since=since,
             targets=targets,
             limit=limit,
             target_cursors=target_cursors,
         )
-        return records, next_cursor, dict(self.last_target_cursors), warnings
+        self._update_legacy_metadata(
+            target_cursors=result.target_cursors,
+            failed_targets=result.failed_targets,
+            truncated_targets=result.truncated_targets,
+        )
+        return result.records, result.summary_cursor, dict(result.target_cursors), result.warnings

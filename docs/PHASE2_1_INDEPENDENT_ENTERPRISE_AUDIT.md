@@ -73,22 +73,26 @@ ChronoGraph is **APPROVED WITH CONDITIONS** as a stable single-tenant foundation
 ### Ingestion & Connector Findings
 
 #### `AUD-ING-01` — Shared Stateful Connector Singletons Without Per-Provider Sync Lock
+- **Status**: **RESOLVED IN PHASE 2.1F** *(Single-Process Scope)*
 - **Severity**: **Medium**
-- **Affected Component**: Connector Orchestration (`backend/app/connectors/manager.py`, `slack.py`, `github.py`, `jira.py`)
-- **File & Line References**: `backend/app/connectors/manager.py:75-79, 108-146, 179-249`, `backend/app/connectors/slack.py:383-385`, `backend/app/connectors/github.py:497-499`, `backend/app/connectors/jira.py:126, 466-468`
-- **Evidence**: `ConnectorManager` instantiates one persistent instance per provider (`SlackConnector`, `GitHubConnector`, `JiraConnector`). During `fetch_records`, each connector writes `self.last_target_cursors`, `self.last_failed_targets`, and `self.last_truncated_targets` onto `self` (and `JiraConnector.test_connection()` writes `self.jql_timezone`). `ConnectorManager.sync_connector()` acquires no per-provider mutex around reading `saved_target_cursors`, fetching/ingesting, inspecting `conn.last_*`, and writing `replace_target_cursors=True`.
-- **Potential Impact**: Two concurrent sync requests for the same provider (e.g., manual API sync overlapping another API trigger) can corrupt each other's `last_failed_targets`/`last_truncated_targets` read and cause a lost-update overwrite of `target_cursors`.
-- **Recommended Correction**: Guard `sync_connector(provider, ...)` with a per-provider lock (`RLock` in single-process / distributed lock in Phase 3) and return failure/truncation metadata explicitly in a result object instead of mutating connector instance attributes.
-- **Blocks Phase 3?**: **Yes** before allowing concurrent per-tenant connector schedules.
+- **Affected Component**: Connector Orchestration (`backend/app/connectors/base.py`, `manager.py`, `slack.py`, `github.py`, `jira.py`)
+- **File & Line References**: `backend/app/connectors/base.py`, `backend/app/connectors/manager.py`, `backend/app/connectors/slack.py`, `backend/app/connectors/github.py`, `backend/app/connectors/jira.py`
+- **Original Evidence**: `ConnectorManager` instantiates one persistent instance per provider (`SlackConnector`, `GitHubConnector`, `JiraConnector`). Previously, `fetch_records()` wrote `self.last_target_cursors`, `self.last_failed_targets`, and `self.last_truncated_targets` onto `self` (and `JiraConnector.test_connection()` mutated `self.jql_timezone` without a lock), while `ConnectorManager.sync_connector()` read/wrote cursor state without synchronization.
+- **Remediation Evidence (Phase 2.1F)**:
+  - Added immutable invocation-scoped `ConnectorFetchResult` and `fetch_sync_result()` on `BaseConnector`, `SlackConnector`, `GitHubConnector`, and `JiraConnector`, isolating fetch outputs into local variables while keeping legacy `fetch_records()` / `fetch_with_target_cursors()` wrappers lock-protected for compatibility; guarded `JiraConnector.jql_timezone` access with `threading.Lock()`.
+  - Added `_TargetSyncCoordinator` and `ConnectorStateStore.apply_update()` in `manager.py` / `base.py` so overlapping targets or wildcard (`targets=None`) syncs on the same provider serialize with guaranteed `finally` lock release, while disjoint targets on the same provider and distinct providers execute concurrently and merge only their scoped target keys atomically under lock.
+  - Verified with deterministic `threading.Barrier` / `threading.Condition` / `threading.Event` regression tests in `backend/tests/test_connectors.py`.
+- **Remaining Phase 3 Prerequisite**: Distributed locking and externalized cursor state are still required before multi-worker (`--workers > 1`) horizontal scaling (`AUD-OPS-01`).
 
 #### `AUD-ING-02` — Jira Cloud `/rest/api/3/search/jql` Receives `startAt=0` & Falls Back Only on `404`/`410`
-- **Severity**: **Medium** *(Unverified Against Live Jira Cloud)*
+- **Status**: **RESOLVED IN PHASE 2.1F** *(Mocked HTTP Verification; Live Jira Cloud Token Pending)*
+- **Severity**: **Medium** *(Live Jira Cloud Workspace Verification Still Pending External Credentials)*
 - **Affected Component**: Jira Connector Pagination (`backend/app/connectors/jira.py`)
-- **File & Line References**: `backend/app/connectors/jira.py:262-287`
-- **Evidence**: When `next_page_token` is absent (including page 1, `start_at == 0`), `jira.py:265` unconditionally sets `params["startAt"] = start_at` before calling `GET /rest/api/3/search/jql`, and lines `277-285` only fall back to `/rest/api/2/search` on HTTP `404` or `410`. On Jira Cloud's newer `/rest/api/3/search/jql` endpoint, pagination is token-based (`nextPageToken`) and sending `startAt` can trigger `HTTP 400`.
-- **Potential Impact**: Live Jira Cloud workspaces strictly rejecting `startAt` on `/rest/api/3/search/jql` may fail initial sync with HTTP `400` (`ConnectorError`), whereas `test_connectors.py` only mocked `410` fallback to `/rest/api/2/search` or ignored unknown query params.
-- **Recommended Correction**: Omit `startAt` when calling `/rest/api/3/search/jql` (only inject `startAt` after fallback to `/rest/api/2/search` or on v2 endpoints), and execute `test_live_jira` with real staging credentials.
-- **Blocks Phase 3?**: **No** (targeted bugfix; does not alter architecture).
+- **File & Line References**: `backend/app/connectors/jira.py`
+- **Original Evidence**: When `next_page_token` was absent (including page 1, `start_at == 0`), `jira.py` unconditionally sent `params["startAt"] = start_at` on `GET /rest/api/3/search/jql`, where Jira Cloud uses `nextPageToken` and rejects `startAt` with HTTP `400`.
+- **Remediation Evidence (Phase 2.1F)**:
+  - Updated `JiraConnector` so `GET /rest/api/3/search/jql` omits `startAt` on the initial request and during `nextPageToken` pagination, injects `startAt` only upon `/rest/api/2/search` (`404`/`410`) fallback or subsequent offset pages (`next_start > 0`) when the server response returns offset metadata (`startAt` / `total`), and skips overlapping duplicate issue keys across pages before record construction.
+  - Verified in `backend/tests/test_connectors.py` (`test_jira_cloud_search_jql_initial_request_omits_start_at_and_paginates_by_token` rejecting `startAt` with HTTP `400`, plus `test_jira_search_jql_edge_cases_and_v2_fallback` and existing v2/error pagination tests). Live Jira Cloud staging validation remains gated on external credentials (`test_live_jira_connector_auth`).
 
 ---
 
@@ -211,9 +215,9 @@ All checks below were executed directly against unmodified commit `c4c733fae7c28
 | --- | --- | --- | --- |
 | **P1** | `AUD-SEC-01` | Introduce OIDC/JWT user auth, RBAC dependencies, and `tenant_id` partitioning across Neo4j nodes, conversations, and connector state | **Phase 3 (Step 1)** |
 | **P1** | `AUD-OPS-01` | Move rate limiter, distributed ingestion/connector locks, runtime config, and connector cursors to Redis/PostgreSQL/Neo4j for `--workers > 1` | **Phase 3 (Step 1)** |
-| **P1** | `AUD-ING-01` | Add per-provider synchronization locks in `ConnectorManager` and return fetch status/errors immutably instead of mutating `conn.last_*` | **Pre-Phase 3 / Phase 3** |
+| **P1** | `AUD-ING-01` | Add per-provider/target synchronization coordination in `ConnectorManager` and return fetch status/errors immutably instead of relying on `conn.last_*` | **Resolved (Phase 2.1F; single-process)** |
 | **P2** | `AUD-TMP-01` | Push temporal predicates & degree ordering before `LIMIT` in `Neo4jGraphStore.get_graph_view`, and push entity/event filters before `LIMIT` in `get_timeline`; add Neo4j full-text indexes | **Phase 3** |
-| **P2** | `AUD-ING-02` | Omit `startAt=0` on initial `/rest/api/3/search/jql` calls and run live Jira/Slack/GitHub smoke tests with staging tokens | **Pre-Phase 3 / Phase 3** |
+| **P2** | `AUD-ING-02` | Omit `startAt=0` on initial `/rest/api/3/search/jql` calls *(live SaaS smoke tests with staging tokens still pending credentials)* | **Resolved (Phase 2.1F code); live test pending** |
 | **P2** | `AUD-OPS-02` | Prune devDependencies (`npm prune --omit=dev` or Next standalone) in `frontend/Dockerfile` runner image | **Next Release Hardening** |
 | **P3** | `AUD-SEC-02`, `AUD-OPS-03`, `AUD-UX-01` | Add tiered rate limits on analytics/read probes + proxy IP handling, tie SSE active stream cleanup to `ServiceContainer` drain & lock `get_llama_index_llm`, decouple frontend `fetchHealth` vs `fetchAnalytics` auth prompt, and expose UI `as_of`/`hops` filters | **Phase 3 Polish** |
 

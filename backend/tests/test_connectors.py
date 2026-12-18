@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
 
-from app.connectors.base import ConnectorAuthError
+from app.connectors.base import ConnectorAuthError, ConnectorError
 from app.connectors.github import GitHubConnector
 from app.connectors.jira import JiraConnector
 from app.connectors.manager import ConnectorManager
@@ -1194,3 +1196,706 @@ def test_github_independent_issue_commit_cursors_legacy_migration_and_backfill(t
     assert s4["target_cursors_after"]["acme/svc#issues"] == "2024-02-15T10:00:00Z"
     assert "github-acme-svc-commit-cccc555" in store.get_seen_id_hashes()
     assert "github-acme-svc-pr-11" not in store.get_seen_id_hashes()
+
+
+# ---------------------------------------------------------------------------
+# Phase 2.1F Regression Tests: Concurrency Isolation (AUD-ING-01) & Jira Pagination (AUD-ING-02)
+# ---------------------------------------------------------------------------
+
+
+def test_connector_fetch_sync_result_concurrency_isolation():
+    """Simultaneous fetch_sync_result calls on the same connector keep failure/truncation/cursor metadata isolated."""
+    barrier = threading.Barrier(2, timeout=3.0)
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/alpha/issues":
+            barrier.wait()
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 1,
+                        "title": "Alpha issue",
+                        "body": "Alice proposed GCP migration.",
+                        "state": "open",
+                        "updated_at": "2024-03-01T10:00:00Z",
+                        "user": {"login": "Alice"},
+                        "comments": 0,
+                        "html_url": "https://github.com/acme/alpha/issues/1",
+                    }
+                ],
+            )
+        if path == "/repos/acme/alpha/commits":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "sha": "aaaa1111",
+                        "html_url": "https://github.com/acme/alpha/commit/aaaa1111",
+                        "author": {"login": "Alice"},
+                        "commit": {"message": "feat: alpha 1", "author": {"name": "Alice", "date": "2024-03-02T10:00:00Z"}},
+                    },
+                    {
+                        "sha": "aaaa2222",
+                        "html_url": "https://github.com/acme/alpha/commit/aaaa2222",
+                        "author": {"login": "Alice"},
+                        "commit": {"message": "feat: alpha 2", "author": {"name": "Alice", "date": "2024-03-03T10:00:00Z"}},
+                    },
+                ],
+            )
+        if path == "/repos/acme/broken/issues":
+            return httpx.Response(500, json={"message": "server boom"})
+        if path == "/repos/acme/broken/commits":
+            return httpx.Response(200, json=[])
+        if path == "/repos/acme/beta/issues":
+            barrier.wait()
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 2,
+                        "title": "Beta issue",
+                        "body": "Bob fixed latency.",
+                        "state": "closed",
+                        "updated_at": "2024-04-01T10:00:00Z",
+                        "user": {"login": "Bob"},
+                        "comments": 0,
+                        "html_url": "https://github.com/acme/beta/issues/2",
+                    }
+                ],
+            )
+        if path == "/repos/acme/beta/commits":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    gh = GitHubConnector(token="ghp_conc", max_retries=0, transport=httpx.MockTransport(gh_handler))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(gh.fetch_sync_result, targets=["acme/alpha", "acme/broken"], limit=3)
+        f2 = pool.submit(gh.fetch_sync_result, targets=["acme/beta"], limit=10)
+        res1 = f1.result(timeout=5.0)
+        res2 = f2.result(timeout=5.0)
+
+    # Invocation 1 saw failure on broken and commits truncation on alpha; invocation 2 saw clean beta
+    assert "acme/broken#issues" in res1.failed_targets
+    assert "acme/alpha#issues" in res1.target_cursors
+    assert "acme/beta#issues" not in res1.target_cursors
+
+    assert res2.failed_targets == {}
+    assert res2.truncated_targets == frozenset()
+    assert res2.target_cursors["acme/beta#issues"] == "2024-04-01T10:00:00Z"
+    assert res2.summary_cursor == "2024-04-01T10:00:00Z"
+    assert "acme/broken#issues" not in res2.failed_targets
+    assert "acme/alpha#issues" not in res2.target_cursors
+
+
+def test_slack_and_jira_concurrent_fetch_sync_result_isolation():
+    """Concurrent fetch_sync_result calls on SlackConnector and JiraConnector stay isolated."""
+    slack_barrier = threading.Barrier(2, timeout=3.0)
+
+    def slack_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.split("/")[-1]
+        if path == "auth.test":
+            return httpx.Response(200, json={"ok": True, "team": "Acme", "url": "https://acme.slack.com"})
+        if path == "users.info":
+            return httpx.Response(200, json={"ok": True, "user": {"profile": {"real_name": "Engineer"}}})
+        if path == "conversations.history":
+            ch = request.url.params.get("channel")
+            if ch in {"C1", "C3"}:
+                slack_barrier.wait()
+            if ch == "C1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "has_more": True,
+                        "response_metadata": {"next_cursor": "more"},
+                        "messages": [{"ts": "1700000100.000100", "user": "U1", "text": "C1 msg"}],
+                    },
+                )
+            if ch == "C2":
+                return httpx.Response(500, json={"ok": False, "error": "boom"})
+            if ch == "C3":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "has_more": False,
+                        "messages": [{"ts": "1700000200.000100", "user": "U1", "text": "C3 msg"}],
+                    },
+                )
+        return httpx.Response(404)
+
+    slack = SlackConnector(bot_token="xoxb-conc", max_retries=0, transport=httpx.MockTransport(slack_handler))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sf1 = pool.submit(slack.fetch_sync_result, targets=["C2", "C1"], limit=1)
+        sf2 = pool.submit(slack.fetch_sync_result, targets=["C3"], limit=10)
+        sres1 = sf1.result(timeout=5.0)
+        sres2 = sf2.result(timeout=5.0)
+
+    assert "C2" in sres1.failed_targets
+    assert "C1" in sres1.truncated_targets
+    assert sres2.failed_targets == {}
+    assert sres2.truncated_targets == frozenset()
+    assert sres2.target_cursors == {"C3": "1700000200.000100"}
+    assert sres2.summary_cursor == "1700000200.000100"
+
+    jira_barrier = threading.Barrier(2, timeout=3.0)
+
+    def jira_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            jql = request.url.params.get("jql", "")
+            if 'project IN ("A")' in jql:
+                jira_barrier.wait()
+                return httpx.Response(
+                    200,
+                    json={
+                        "isLast": True,
+                        "issues": [
+                            {
+                                "key": "A-1",
+                                "fields": {
+                                    "summary": "Project A",
+                                    "updated": "2024-05-01T10:00:00.000+0000",
+                                    "created": "2024-05-01T09:00:00.000+0000",
+                                },
+                            }
+                        ],
+                    },
+                )
+            if 'project IN ("BROKEN")' in jql:
+                return httpx.Response(500, json={"errorMessages": ["jira error"]})
+            if 'project IN ("B")' in jql:
+                jira_barrier.wait()
+                return httpx.Response(
+                    200,
+                    json={
+                        "isLast": True,
+                        "issues": [
+                            {
+                                "key": "B-1",
+                                "fields": {
+                                    "summary": "Project B",
+                                    "updated": "2024-06-01T10:00:00.000+0000",
+                                    "created": "2024-06-01T09:00:00.000+0000",
+                                },
+                            }
+                        ],
+                    },
+                )
+        return httpx.Response(404)
+
+    jira = JiraConnector(
+        base_url="https://acme.atlassian.net",
+        email="eng@acme.com",
+        api_token="jira-conc",
+        max_retries=0,
+        transport=httpx.MockTransport(jira_handler),
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jf1 = pool.submit(jira.fetch_sync_result, targets=["A", "BROKEN"], limit=10)
+        jf2 = pool.submit(jira.fetch_sync_result, targets=["B"], limit=10)
+        jres1 = jf1.result(timeout=5.0)
+        jres2 = jf2.result(timeout=5.0)
+
+    assert "BROKEN" in jres1.failed_targets
+    assert "A" in jres1.target_cursors
+    assert jres2.failed_targets == {}
+    assert jres2.target_cursors == {"B": "2024-06-01T10:00:00Z"}
+    assert jres2.summary_cursor == "2024-06-01T10:00:00Z"
+
+
+def test_connector_manager_concurrent_disjoint_syncs_and_failure_isolation(tmp_path):
+    """Same-provider syncs with disjoint targets run concurrently, advance independent cursors, and do not cross-contaminate errors."""
+    fetch_barrier = threading.Barrier(2, timeout=3.0)
+    beta_committed = threading.Event()
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/alpha/issues":
+            fetch_barrier.wait()
+            # Ensure beta commits first so alpha's finalization tests latest-state merge preservation
+            assert beta_committed.wait(timeout=3.0)
+            return httpx.Response(500, json={"message": "alpha issues unavailable"})
+        if path == "/repos/acme/alpha/commits":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "sha": "aa110000",
+                        "html_url": "https://github.com/acme/alpha/commit/aa110000",
+                        "author": {"login": "Alice"},
+                        "commit": {"message": "feat: alpha commit", "author": {"name": "Alice", "date": "2024-05-01T10:00:00Z"}},
+                    }
+                ],
+            )
+        if path == "/repos/acme/beta/issues":
+            fetch_barrier.wait()
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 7,
+                        "title": "Beta adoption",
+                        "body": "Bob approved GCP rollout.",
+                        "state": "closed",
+                        "updated_at": "2024-06-01T10:00:00Z",
+                        "user": {"login": "Bob"},
+                        "comments": 0,
+                        "html_url": "https://github.com/acme/beta/issues/7",
+                    }
+                ],
+            )
+        if path == "/repos/acme/beta/commits":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "sha": "bb220000",
+                        "html_url": "https://github.com/acme/beta/commit/bb220000",
+                        "author": {"login": "Bob"},
+                        "commit": {"message": "feat: beta commit", "author": {"name": "Bob", "date": "2024-06-02T10:00:00Z"}},
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    gh = GitHubConnector(
+        token="ghp_mgr_conc",
+        repos=["acme/alpha", "acme/beta"],
+        max_retries=0,
+        transport=httpx.MockTransport(gh_handler),
+    )
+    mgr = ConnectorManager(storage_dir=str(tmp_path), connectors={"github": gh})
+    mgr.state_store.update(
+        "github",
+        {
+            "cursor": "2024-01-01T00:00:00Z",
+            "target_cursors": {
+                "acme/alpha#issues": "2024-01-01T00:00:00Z",
+                "acme/beta#issues": "2024-01-01T00:00:00Z",
+            },
+        },
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_beta = pool.submit(
+            mgr.sync_connector,
+            "github",
+            graph_store=store,
+            targets=["acme/beta"],
+            extraction_mode="heuristic",
+        )
+        f_alpha = pool.submit(
+            mgr.sync_connector,
+            "github",
+            graph_store=store,
+            targets=["acme/alpha"],
+            extraction_mode="heuristic",
+        )
+        out_beta = f_beta.result(timeout=5.0)
+        beta_committed.set()
+        out_alpha = f_alpha.result(timeout=5.0)
+
+    # Beta succeeded cleanly with zero error contamination from alpha
+    assert out_beta["target_errors"] == {}
+    assert out_beta["target_cursors_after"]["acme/beta#issues"] == "2024-06-01T10:00:00Z"
+    assert out_beta["target_cursors_after"]["acme/beta#commits"] == "2024-06-02T10:00:00Z"
+
+    # Alpha held its failed #issues cursor without clobbering beta's persisted cursors
+    assert list(out_alpha["target_errors"].keys()) == ["acme/alpha#issues"]
+    persisted = mgr.state_store.get("github")
+    assert persisted["target_cursors"]["acme/alpha#issues"] == "2024-01-01T00:00:00Z"
+    assert persisted["target_cursors"]["acme/alpha#commits"] == "2024-05-01T10:00:00Z"
+    assert persisted["target_cursors"]["acme/beta#issues"] == "2024-06-01T10:00:00Z"
+    assert persisted["target_cursors"]["acme/beta#commits"] == "2024-06-02T10:00:00Z"
+    assert persisted["cursor"] == "2024-06-02T10:00:00Z"
+
+
+def test_connector_manager_serializes_overlapping_targets_allows_providers_and_releases_on_error(tmp_path):
+    """Overlapping targets serialize cleanly, distinct providers run in parallel, and exceptions always release locks."""
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+
+    # 1. Overlapping target serialization & exception lock-release using deterministic Conditions/Events
+    timeline: list[str] = []
+    t1_in_fetch = threading.Event()
+    t1_release = threading.Event()
+    coordinator_cond = threading.Condition()
+    raise_on_first = {"flag": False}
+
+    class _ControlledSlackStub:
+        provider = "slack"
+
+        def fetch_sync_result(self, *, since=None, targets=None, limit=100, target_cursors=None):
+            from app.connectors.base import ConnectorFetchResult
+
+            timeline.append(f"enter:{targets}")
+            if not t1_in_fetch.is_set():
+                t1_in_fetch.set()
+                assert t1_release.wait(timeout=3.0)
+                timeline.append(f"exit:{targets}")
+                if raise_on_first["flag"]:
+                    raise RuntimeError("boom inside sync")
+            else:
+                timeline.append(f"exit:{targets}")
+            ch = (targets or ["C1"])[0]
+            return ConnectorFetchResult(
+                records=[],
+                summary_cursor="1700000900.000100",
+                target_cursors={ch: "1700000900.000100"},
+                warnings=[],
+            )
+
+    mgr = ConnectorManager(storage_dir=str(tmp_path), connectors={"slack": _ControlledSlackStub()})  # type: ignore[dict-item]
+
+    # Wait until the coordinator sees 1 active waiter before releasing Thread 1 (zero time.sleep)
+    orig_acquire = mgr._sync_coordinator.acquire
+    waiter_state = {"waiting": False}
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _instrumented_acquire(provider: str, targets: list[str] | None):
+        with mgr._sync_coordinator._cond:
+            norm = frozenset(str(t).strip() for t in (targets or []) if str(t).strip())
+            is_wild = not norm
+            if mgr._sync_coordinator._has_conflict(provider, norm, is_wild):
+                with coordinator_cond:
+                    waiter_state["waiting"] = True
+                    coordinator_cond.notify_all()
+        with orig_acquire(provider, targets) as scoped:
+            yield scoped
+
+    mgr._sync_coordinator.acquire = _instrumented_acquire  # type: ignore[method-assign]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(mgr.sync_connector, "slack", graph_store=store, targets=["C1"])
+        assert t1_in_fetch.wait(timeout=3.0)
+        f2 = pool.submit(mgr.sync_connector, "slack", graph_store=store, targets=["C1"])
+        with coordinator_cond:
+            assert coordinator_cond.wait_for(lambda: waiter_state["waiting"], timeout=3.0)
+        # Thread 2 is confirmed blocked waiting inside coordinator -> now let Thread 1 exit
+        t1_release.set()
+        f1.result(timeout=3.0)
+        f2.result(timeout=3.0)
+
+    assert timeline == ["enter:['C1']", "exit:['C1']", "enter:['C1']", "exit:['C1']"]
+
+    # Reset and prove an unexpected RuntimeError still releases the target lock
+    timeline.clear()
+    t1_in_fetch.clear()
+    t1_release.clear()
+    waiter_state["waiting"] = False
+    raise_on_first["flag"] = True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_err = pool.submit(mgr.sync_connector, "slack", graph_store=store, targets=["C1"])
+        assert t1_in_fetch.wait(timeout=3.0)
+        f_next = pool.submit(mgr.sync_connector, "slack", graph_store=store, targets=None)
+        with coordinator_cond:
+            assert coordinator_cond.wait_for(lambda: waiter_state["waiting"], timeout=3.0)
+        t1_release.set()
+        with pytest.raises(RuntimeError, match="boom inside sync"):
+            f_err.result(timeout=3.0)
+        res_after = f_next.result(timeout=3.0)
+
+    assert res_after["target_cursors_after"]["C1"] == "1700000900.000100"
+
+    # 2. Unrelated providers run concurrently even when both use wildcard targets=None
+    provider_barrier = threading.Barrier(2, timeout=3.0)
+
+    class _BarrierProviderStub:
+        def __init__(self, provider: str):
+            self.provider = provider
+
+        def fetch_sync_result(self, *, since=None, targets=None, limit=100, target_cursors=None):
+            from app.connectors.base import ConnectorFetchResult
+
+            provider_barrier.wait()
+            return ConnectorFetchResult(records=[], summary_cursor="2024-07-01T00:00:00Z", target_cursors={})
+
+    mgr2 = ConnectorManager(
+        storage_dir=str(tmp_path / "m2"),
+        connectors={
+            "slack": _BarrierProviderStub("slack"),  # type: ignore[dict-item]
+            "github": _BarrierProviderStub("github"),  # type: ignore[dict-item]
+        },
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        p1 = pool.submit(mgr2.sync_connector, "slack", graph_store=store, targets=None)
+        p2 = pool.submit(mgr2.sync_connector, "github", graph_store=store, targets=None)
+        assert p1.result(timeout=3.0)["provider"] == "slack"
+        assert p2.result(timeout=3.0)["provider"] == "github"
+
+
+def test_jira_cloud_search_jql_initial_request_omits_start_at_and_paginates_by_token():
+    """Jira Cloud /rest/api/3/search/jql must omit startAt=0 initially and paginate via nextPageToken."""
+    seen_calls: list[dict[str, str]] = []
+
+    def cloud_jql_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            # Simulate Atlassian Cloud rejecting unsupported startAt on /search/jql
+            if "startAt" in request.url.params:
+                return httpx.Response(400, json={"errorMessages": ["Unsupported parameter: startAt"]})
+            seen_calls.append(dict(request.url.params))
+            tok = request.url.params.get("nextPageToken")
+            if tok is None:
+                return httpx.Response(
+                    200,
+                    json={
+                        "isLast": False,
+                        "nextPageToken": "tok-page-2",
+                        "issues": [
+                            {
+                                "key": "CLD-1",
+                                "fields": {
+                                    "summary": "Cloud issue 1",
+                                    "updated": "2024-03-01T10:00:00.000+0000",
+                                    "created": "2024-03-01T09:00:00.000+0000",
+                                },
+                            },
+                            {
+                                "key": "CLD-2",
+                                "fields": {
+                                    "summary": "Cloud issue 2",
+                                    "updated": "2024-03-02T10:00:00.000+0000",
+                                    "created": "2024-03-02T09:00:00.000+0000",
+                                },
+                            },
+                        ],
+                    },
+                )
+            if tok == "tok-page-2":
+                return httpx.Response(
+                    200,
+                    json={
+                        "isLast": False,
+                        "nextPageToken": "tok-page-3",
+                        "issues": [
+                            # Overlapping issue CLD-2 must deduplicate cleanly
+                            {
+                                "key": "CLD-2",
+                                "fields": {
+                                    "summary": "Cloud issue 2 dup",
+                                    "updated": "2024-03-02T10:00:00.000+0000",
+                                    "created": "2024-03-02T09:00:00.000+0000",
+                                },
+                            },
+                            {
+                                "key": "CLD-3",
+                                "fields": {
+                                    "summary": "Cloud issue 3",
+                                    "updated": "2024-03-03T10:00:00.000+0000",
+                                    "created": "2024-03-03T09:00:00.000+0000",
+                                    "reporter": None,
+                                    "assignee": None,
+                                    "description": None,
+                                    "labels": None,
+                                },
+                            },
+                        ],
+                    },
+                )
+            if tok == "tok-page-3":
+                return httpx.Response(
+                    200,
+                    json={
+                        "isLast": True,
+                        "issues": [
+                            {
+                                "key": "CLD-4",
+                                "fields": {
+                                    "summary": "Cloud issue 4 final",
+                                    "updated": "2024-03-04T10:00:00.000+0000",
+                                    "created": "2024-03-04T09:00:00.000+0000",
+                                },
+                            }
+                        ],
+                    },
+                )
+        return httpx.Response(404)
+
+    jira = JiraConnector(
+        base_url="https://acme.atlassian.net",
+        email="eng@acme.com",
+        api_token="jira-cloud-tok",
+        project_keys=["CLD"],
+        max_retries=0,
+        transport=httpx.MockTransport(cloud_jql_handler),
+    )
+    res = jira.fetch_sync_result(limit=20)
+    assert len(seen_calls) == 3
+    assert "startAt" not in seen_calls[0]
+    assert "nextPageToken" not in seen_calls[0]
+    assert seen_calls[1].get("nextPageToken") == "tok-page-2"
+    assert seen_calls[2].get("nextPageToken") == "tok-page-3"
+    assert [r["issue_key"] for r in res.records] == ["CLD-1", "CLD-2", "CLD-3", "CLD-4"]
+    assert res.target_cursors == {"CLD": "2024-03-04T10:00:00Z"}
+    assert res.summary_cursor == "2024-03-04T10:00:00Z"
+
+
+def test_jira_search_jql_edge_cases_and_v2_fallback(tmp_path):
+    """Covers empty pages, single Cloud page without isLast, HTTP 404 v2 offset fallback, and page-2 failure cursor hold."""
+    # 1. Single Cloud page with omitted isLast/nextPageToken/total/startAt stops after 1 call without sending startAt
+    single_calls = {"count": 0}
+
+    def single_page_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            single_calls["count"] += 1
+            assert "startAt" not in request.url.params
+            return httpx.Response(
+                200,
+                json={
+                    "issues": [
+                        {
+                            "key": "ONE-1",
+                            "fields": {
+                                "summary": "Only issue",
+                                "updated": "2024-04-01T12:00:00.000+0000",
+                                "created": "2024-04-01T11:00:00.000+0000",
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    jira_single = JiraConnector(
+        base_url="https://acme.atlassian.net",
+        email="eng@acme.com",
+        api_token="tok",
+        project_keys=["ONE"],
+        max_retries=0,
+        transport=httpx.MockTransport(single_page_handler),
+    )
+    one_res = jira_single.fetch_sync_result(limit=1)
+    assert single_calls["count"] == 1
+    assert len(one_res.records) == 1
+
+    # 2. Empty first page returns cleanly after 1 call
+    empty_calls = {"count": 0}
+
+    def empty_handler(request: httpx.Request) -> httpx.Response:
+        empty_calls["count"] += 1
+        assert "startAt" not in request.url.params
+        return httpx.Response(200, json={"isLast": True, "issues": []})
+
+    jira_empty = JiraConnector(
+        base_url="https://acme.atlassian.net",
+        email="eng@acme.com",
+        api_token="tok",
+        project_keys=["EMP"],
+        max_retries=0,
+        transport=httpx.MockTransport(empty_handler),
+    )
+    emp_res = jira_empty.fetch_sync_result(since="2024-01-01T00:00:00Z")
+    assert empty_calls["count"] == 1
+    assert emp_res.records == []
+    assert emp_res.summary_cursor == "2024-01-01T00:00:00Z"
+
+    # 3. HTTP 404 on /rest/api/3/search/jql falls back to /rest/api/2/search with offset pagination
+    fallback_paths: list[tuple[str, str | None]] = []
+
+    def v2_fallback_handler(request: httpx.Request) -> httpx.Response:
+        fallback_paths.append((request.url.path, request.url.params.get("startAt")))
+        if request.url.path == "/rest/api/3/search/jql":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if request.url.path == "/rest/api/2/search":
+            start = int(request.url.params.get("startAt", "0"))
+            if start == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "startAt": 0,
+                        "maxResults": 1,
+                        "total": 2,
+                        "issues": [
+                            {
+                                "key": "LEG-1",
+                                "fields": {
+                                    "summary": "Legacy v2 1",
+                                    "updated": "2024-05-01T10:00:00.000+0000",
+                                    "created": "2024-05-01T09:00:00.000+0000",
+                                },
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "startAt": 1,
+                    "maxResults": 1,
+                    "total": 2,
+                    "issues": [
+                        {
+                            "key": "LEG-2",
+                            "fields": {
+                                "summary": "Legacy v2 2",
+                                "updated": "2024-05-02T10:00:00.000+0000",
+                                "created": "2024-05-02T09:00:00.000+0000",
+                            },
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    jira_v2 = JiraConnector(
+        base_url="https://jira.internal",
+        email="eng@acme.com",
+        api_token="tok",
+        project_keys=["LEG"],
+        max_retries=0,
+        transport=httpx.MockTransport(v2_fallback_handler),
+    )
+    v2_res = jira_v2.fetch_sync_result(limit=10)
+    assert fallback_paths == [
+        ("/rest/api/3/search/jql", None),
+        ("/rest/api/2/search", "0"),
+        ("/rest/api/2/search", "1"),
+    ]
+    assert [r["issue_key"] for r in v2_res.records] == ["LEG-1", "LEG-2"]
+
+    # 4. Mid-pagination failure on page 2 holds cursor via ConnectorManager
+    def fail_page2_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            if request.url.params.get("nextPageToken") == "page2":
+                return httpx.Response(500, json={"errorMessages": ["page 2 failure"]})
+            return httpx.Response(
+                200,
+                json={
+                    "isLast": False,
+                    "nextPageToken": "page2",
+                    "issues": [
+                        {
+                            "key": "ERR-1",
+                            "fields": {
+                                "summary": "Partial page 1",
+                                "updated": "2024-07-01T10:00:00.000+0000",
+                                "created": "2024-07-01T09:00:00.000+0000",
+                            },
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    jira_err = JiraConnector(
+        base_url="https://acme.atlassian.net",
+        email="eng@acme.com",
+        api_token="tok",
+        project_keys=["ERR"],
+        max_retries=0,
+        transport=httpx.MockTransport(fail_page2_handler),
+    )
+    mgr = ConnectorManager(storage_dir=str(tmp_path), connectors={"jira": jira_err})
+    mgr.state_store.update("jira", {"cursor": "2024-01-01T00:00:00Z", "target_cursors": {"ERR": "2024-01-01T00:00:00Z"}})
+    with pytest.raises(ConnectorError, match="HTTP 500"):
+        mgr.sync_connector("jira", graph_store=store)
+    held = mgr.state_store.get("jira")
+    assert held["target_cursors"]["ERR"] == "2024-01-01T00:00:00Z"
+    assert held["cursor"] == "2024-01-01T00:00:00Z"

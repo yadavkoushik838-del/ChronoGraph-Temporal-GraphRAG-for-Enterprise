@@ -9,6 +9,7 @@ from app.connectors.base import (
     BaseConnector,
     ConnectorAuthError,
     ConnectorError,
+    ConnectorFetchResult,
     format_utc_cursor,
     parse_utc_datetime,
 )
@@ -150,14 +151,14 @@ class GitHubConnector(BaseConnector):
         except ValueError:
             return None
 
-    def fetch_records(
+    def _fetch_sync_result_impl(
         self,
         *,
         since: str | None = None,
         targets: list[str] | None = None,
         limit: int = 100,
         target_cursors: dict[str, str] | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
+    ) -> ConnectorFetchResult:
         if not self.token:
             raise ConnectorAuthError("GITHUB_TOKEN is not configured.")
         repo_list = [r.strip() for r in (targets or self.repos) if r.strip()]
@@ -494,15 +495,55 @@ class GitHubConnector(BaseConnector):
                     repo_max = self._max_dt(final_issues_dt, final_commits_dt)
                     max_dt = self._max_dt(max_dt, repo_max)
 
-        self.last_target_cursors = per_repo_cursors
-        self.last_failed_targets = failed_targets
-        self.last_truncated_targets = truncated_targets
-
         if failed_targets and not records:
             raise ConnectorError("; ".join(failed_targets.values()))
 
         summary_cursor = format_utc_cursor(max_dt) if (max_dt is not None and not failed_targets and not truncated_targets) else since
-        return records[:limit], summary_cursor, warnings
+        return ConnectorFetchResult(
+            records=records[:limit],
+            summary_cursor=summary_cursor,
+            target_cursors=per_repo_cursors,
+            warnings=warnings,
+            failed_targets=failed_targets,
+            truncated_targets=frozenset(truncated_targets),
+        )
+
+    def fetch_sync_result(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> ConnectorFetchResult:
+        """Fetch records and return immutable invocation-scoped cursor/error metadata."""
+        return self._fetch_sync_result_impl(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+
+    def fetch_records(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
+        result = self._fetch_sync_result_impl(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+        self._update_legacy_metadata(
+            target_cursors=result.target_cursors,
+            failed_targets=result.failed_targets,
+            truncated_targets=result.truncated_targets,
+        )
+        return result.records, result.summary_cursor, result.warnings
 
     def fetch_with_target_cursors(
         self,
@@ -512,10 +553,15 @@ class GitHubConnector(BaseConnector):
         limit: int = 100,
         target_cursors: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, dict[str, str], list[str]]:
-        records, next_cursor, warnings = self.fetch_records(
+        result = self._fetch_sync_result_impl(
             since=since,
             targets=targets,
             limit=limit,
             target_cursors=target_cursors,
         )
-        return records, next_cursor, dict(self.last_target_cursors), warnings
+        self._update_legacy_metadata(
+            target_cursors=result.target_cursors,
+            failed_targets=result.failed_targets,
+            truncated_targets=result.truncated_targets,
+        )
+        return result.records, result.summary_cursor, dict(result.target_cursors), result.warnings

@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +24,18 @@ def max_utc_cursor(current: str | None, candidate: str | None) -> str | None:
         return format_utc_cursor(cand_dt)
     cur_dt = parse_utc_datetime(current)
     return format_utc_cursor(cand_dt) if cand_dt > cur_dt else format_utc_cursor(cur_dt)
+
+
+@dataclass(frozen=True)
+class ConnectorFetchResult:
+    """Immutable invocation-scoped result returned by connector incremental fetches."""
+
+    records: list[dict[str, Any]]
+    summary_cursor: str | None
+    target_cursors: dict[str, str]
+    warnings: list[str] = field(default_factory=list)
+    failed_targets: dict[str, str] = field(default_factory=dict)
+    truncated_targets: frozenset[str] = field(default_factory=frozenset)
 
 
 class ConnectorError(RuntimeError):
@@ -81,7 +94,36 @@ class ConnectorStateStore:
             cur.update(patch)
             self.state[provider] = cur
             self._save()
-            return dict(cur)
+            result = dict(cur)
+            if "target_cursors" in result and isinstance(result["target_cursors"], dict):
+                result["target_cursors"] = dict(result["target_cursors"])
+            return result
+
+    def apply_update(
+        self,
+        provider: str,
+        updater: Callable[[dict[str, Any]], tuple[dict[str, Any], bool]],
+    ) -> dict[str, Any]:
+        """Atomically read, compute a patch via `updater`, and persist under the store lock."""
+        with self._lock:
+            cur = dict(self.state.get(provider, {}))
+            if "target_cursors" in cur and isinstance(cur["target_cursors"], dict):
+                cur["target_cursors"] = dict(cur["target_cursors"])
+            patch, replace_target_cursors = updater(cur)
+            if "target_cursors" in patch and isinstance(patch["target_cursors"], dict):
+                if replace_target_cursors:
+                    merged = dict(patch["target_cursors"])
+                else:
+                    merged = dict(cur.get("target_cursors") or {})
+                    merged.update(patch["target_cursors"])
+                patch = {**patch, "target_cursors": merged}
+            cur.update(patch)
+            self.state[provider] = cur
+            self._save()
+            result = dict(cur)
+            if "target_cursors" in result and isinstance(result["target_cursors"], dict):
+                result["target_cursors"] = dict(result["target_cursors"])
+            return result
 
 
 class BaseConnector(ABC):
@@ -98,9 +140,29 @@ class BaseConnector(ABC):
         self.max_retries = max_retries
         self.sleep_fn = sleep_fn
         self.transport = transport
+        self._legacy_meta_lock = threading.Lock()
         self.last_target_cursors: dict[str, str] = {}
         self.last_failed_targets: dict[str, str] = {}
         self.last_truncated_targets: set[str] = set()
+
+    def _update_legacy_metadata(
+        self,
+        *,
+        target_cursors: dict[str, str],
+        failed_targets: dict[str, str],
+        truncated_targets: set[str] | frozenset[str],
+    ) -> None:
+        """Update legacy instance attributes strictly for direct fetch_records/fetch_with_target_cursors callers."""
+        lock = getattr(self, "_legacy_meta_lock", None)
+        if lock is not None:
+            with lock:
+                self.last_target_cursors = dict(target_cursors)
+                self.last_failed_targets = dict(failed_targets)
+                self.last_truncated_targets = set(truncated_targets)
+        else:
+            self.last_target_cursors = dict(target_cursors)
+            self.last_failed_targets = dict(failed_targets)
+            self.last_truncated_targets = set(truncated_targets)
 
     def _build_client(self, headers: dict[str, str] | None = None, auth: Any = None) -> httpx.Client:
         return httpx.Client(
@@ -203,5 +265,42 @@ class BaseConnector(ABC):
             targets=targets,
             limit=limit,
         )
-        per_target = dict(getattr(self, "last_target_cursors", {}) or {})
+        lock = getattr(self, "_legacy_meta_lock", None)
+        if lock is not None:
+            with lock:
+                per_target = dict(getattr(self, "last_target_cursors", {}) or {})
+        else:
+            per_target = dict(getattr(self, "last_target_cursors", {}) or {})
         return records, next_cursor, per_target, warnings
+
+    def fetch_sync_result(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> ConnectorFetchResult:
+        """Fetch records returning an immutable, invocation-scoped ConnectorFetchResult."""
+        records, next_cursor, per_target, warnings = self.fetch_with_target_cursors(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+        lock = getattr(self, "_legacy_meta_lock", None)
+        if lock is not None:
+            with lock:
+                failed = dict(getattr(self, "last_failed_targets", None) or {})
+                truncated = frozenset(getattr(self, "last_truncated_targets", None) or ())
+        else:
+            failed = dict(getattr(self, "last_failed_targets", None) or {})
+            truncated = frozenset(getattr(self, "last_truncated_targets", None) or ())
+        return ConnectorFetchResult(
+            records=records,
+            summary_cursor=next_cursor,
+            target_cursors=dict(per_target),
+            warnings=list(warnings),
+            failed_targets=failed,
+            truncated_targets=truncated,
+        )

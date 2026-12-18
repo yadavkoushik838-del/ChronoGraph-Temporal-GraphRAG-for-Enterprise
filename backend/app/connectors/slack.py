@@ -4,7 +4,12 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from app.config import settings
-from app.connectors.base import BaseConnector, ConnectorAuthError, ConnectorError
+from app.connectors.base import (
+    BaseConnector,
+    ConnectorAuthError,
+    ConnectorError,
+    ConnectorFetchResult,
+)
 
 
 def _slack_ts_decimal(raw_ts: str | None) -> Decimal | None:
@@ -114,14 +119,14 @@ class SlackConnector(BaseConnector):
         except ConnectorError as exc:
             return {"ok": False, "provider": self.provider, "error": str(exc)}
 
-    def fetch_records(
+    def _fetch_sync_result_impl(
         self,
         *,
         since: str | None = None,
         targets: list[str] | None = None,
         limit: int = 100,
         target_cursors: dict[str, str] | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
+    ) -> ConnectorFetchResult:
         if not self.is_configured():
             raise ConnectorAuthError("SLACK_BOT_TOKEN is not configured.")
 
@@ -161,10 +166,12 @@ class SlackConnector(BaseConnector):
 
             if not target_channels:
                 warnings.append("No Slack channels found or configured in SLACK_CHANNEL_IDS.")
-                self.last_target_cursors = per_channel_cursors
-                self.last_failed_targets = {}
-                self.last_truncated_targets = set()
-                return [], since, warnings
+                return ConnectorFetchResult(
+                    records=[],
+                    summary_cursor=since,
+                    target_cursors=per_channel_cursors,
+                    warnings=warnings,
+                )
 
             def resolve_user(uid: str | None) -> str | None:
                 if not uid:
@@ -348,9 +355,6 @@ class SlackConnector(BaseConnector):
                     raise
                 except ConnectorError as exc:
                     if len(target_channels) == 1:
-                        self.last_target_cursors = dict(target_cursors or {})
-                        self.last_failed_targets = {ch_id: str(exc)}
-                        self.last_truncated_targets = set()
                         raise
                     warnings.append(f"Slack sync failed for {ch_id}: {exc}")
                     ch_had_error = True
@@ -380,15 +384,55 @@ class SlackConnector(BaseConnector):
                         if not failed_targets and not truncated_targets:
                             max_ts = _max_slack_ts(max_ts, completed_high)
 
-        self.last_target_cursors = per_channel_cursors
-        self.last_failed_targets = failed_targets
-        self.last_truncated_targets = truncated_targets
-
         if failed_targets and not records and len(failed_targets) >= len(target_channels):
             raise ConnectorError("; ".join(failed_targets.values()))
 
         summary_cursor = max_ts if (not failed_targets and not truncated_targets) else since
-        return records, summary_cursor, warnings
+        return ConnectorFetchResult(
+            records=records,
+            summary_cursor=summary_cursor,
+            target_cursors=per_channel_cursors,
+            warnings=warnings,
+            failed_targets=failed_targets,
+            truncated_targets=frozenset(truncated_targets),
+        )
+
+    def fetch_sync_result(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> ConnectorFetchResult:
+        """Fetch records and return immutable invocation-scoped cursor/error metadata."""
+        return self._fetch_sync_result_impl(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+
+    def fetch_records(
+        self,
+        *,
+        since: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 100,
+        target_cursors: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
+        result = self._fetch_sync_result_impl(
+            since=since,
+            targets=targets,
+            limit=limit,
+            target_cursors=target_cursors,
+        )
+        self._update_legacy_metadata(
+            target_cursors=result.target_cursors,
+            failed_targets=result.failed_targets,
+            truncated_targets=result.truncated_targets,
+        )
+        return result.records, result.summary_cursor, result.warnings
 
     def fetch_with_target_cursors(
         self,
@@ -398,10 +442,15 @@ class SlackConnector(BaseConnector):
         limit: int = 100,
         target_cursors: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, dict[str, str], list[str]]:
-        records, next_cursor, warnings = self.fetch_records(
+        result = self._fetch_sync_result_impl(
             since=since,
             targets=targets,
             limit=limit,
             target_cursors=target_cursors,
         )
-        return records, next_cursor, dict(self.last_target_cursors), warnings
+        self._update_legacy_metadata(
+            target_cursors=result.target_cursors,
+            failed_targets=result.failed_targets,
+            truncated_targets=result.truncated_targets,
+        )
+        return result.records, result.summary_cursor, dict(result.target_cursors), result.warnings
