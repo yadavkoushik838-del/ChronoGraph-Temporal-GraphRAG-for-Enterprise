@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.auth import TenantContext, get_current_tenant_context, tenant_context_scope
 from app.extraction.ollama_client import OllamaClientManager
 from app.ingestion.normalizer import normalize_bound_timestamp
 from app.models import SummarizeRequest, SummarizeResponse
@@ -15,8 +16,19 @@ def summarize_graph_scope(
     req: SummarizeRequest,
     graph_store: Any,
     ollama_manager: OllamaClientManager | None = None,
+    tenant_context: TenantContext | None = None,
 ) -> SummarizeResponse:
     """Summarize a person, technology, project, period, or connected community with citations."""
+    ctx = tenant_context or get_current_tenant_context()
+    with tenant_context_scope(ctx):
+        return _summarize_graph_scope_impl(req, graph_store, ollama_manager=ollama_manager)
+
+
+def _summarize_graph_scope_impl(
+    req: SummarizeRequest,
+    graph_store: Any,
+    ollama_manager: OllamaClientManager | None = None,
+) -> SummarizeResponse:
     norm_start = normalize_bound_timestamp(req.start_date, end_of_day=False)
     norm_end = normalize_bound_timestamp(req.end_date, end_of_day=True)
     norm_as_of = normalize_bound_timestamp(getattr(req, "as_of", None), end_of_day=True)

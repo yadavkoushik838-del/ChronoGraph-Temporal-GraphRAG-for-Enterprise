@@ -8,6 +8,13 @@ from typing import Any
 
 from fastapi.responses import StreamingResponse
 
+from app.auth import (
+    PERM_WS_INVESTIGATION_CREATE,
+    TenantContext,
+    get_current_tenant_context,
+    set_current_tenant_context,
+    tenant_context_scope,
+)
 from app.config import settings, settings_lock
 from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
@@ -340,116 +347,128 @@ def run_query(
     conversations: ConversationStore,
     ollama_manager: OllamaClientManager,
     metrics: MetricsRegistry | None = None,
+    tenant_context: TenantContext | None = None,
 ) -> QueryResponse:
     started_perf = time.monotonic()
     failed = False
     mode_label = "unknown"
     evidence_count = 0
-    try:
-        effective_request, history = _resolve_effective_request(request, conversations)
-        retrieval = retrieve_temporal_context(effective_request, graph_store)
-        evidence_rows = retrieval["evidence"]
-        subgraph = retrieval["subgraph"]
-        query_plan = retrieval["query_plan"]
+    ctx = tenant_context or get_current_tenant_context()
+    can_persist = ctx is None or ctx.has_permission(PERM_WS_INVESTIGATION_CREATE)
+    if request.session_id is not None and not can_persist:
+        raise PermissionError("Current role cannot modify or persist conversation sessions.")
 
-        synthesis = synthesize_answer(
-            question=request.question,
-            evidence=evidence_rows,
-            subgraph=subgraph,
-            conversation_history=history,
-            query_plan=query_plan,
-            ollama_manager=ollama_manager,
-        )
+    with tenant_context_scope(ctx):
+        try:
+            effective_request, history = _resolve_effective_request(request, conversations)
+            retrieval = retrieve_temporal_context(effective_request, graph_store)
+            evidence_rows = retrieval["evidence"]
+            subgraph = retrieval["subgraph"]
+            query_plan = retrieval["query_plan"]
 
-        evidence_models = [
-            Evidence(
-                source_id=row["source_id"],
-                source_type=row["source_type"],
-                source_name=row.get("source_name") or row["source_type"].upper(),
-                original_ref=row.get("original_ref") or row["source_id"],
-                timestamp=row["timestamp"],
-                text=row["text"],
-                author=row.get("author"),
-                team=row.get("team"),
-                entities=row.get("entities", []),
-                relationships=row.get("relationships", []),
-                relevance_reason=row.get("relevance_reason", ""),
-                metadata=row.get("metadata", {}),
+            synthesis = synthesize_answer(
+                question=request.question,
+                evidence=evidence_rows,
+                subgraph=subgraph,
+                conversation_history=history,
+                query_plan=query_plan,
+                ollama_manager=ollama_manager,
             )
-            for row in evidence_rows
-        ]
-        evidence_count = len(evidence_models)
-        citations = build_citations(evidence_rows)
-        followups = suggest_follow_up_questions(request.question, evidence_rows)
 
-        mode_label = synthesis["synthesis_mode"]
-        graph_label = (
-            "Neo4j knowledge graph"
-            if graph_store.available
-            else "Demo in-memory temporal graph (Neo4j offline)"
-        )
-        note = (
-            f"Grounded in {len(evidence_models)} chronological records via {graph_label}; "
-            f"synthesis: {mode_label}."
-        )
+            evidence_models = [
+                Evidence(
+                    source_id=row["source_id"],
+                    source_type=row["source_type"],
+                    source_name=row.get("source_name") or row["source_type"].upper(),
+                    original_ref=row.get("original_ref") or row["source_id"],
+                    timestamp=row["timestamp"],
+                    text=row["text"],
+                    author=row.get("author"),
+                    team=row.get("team"),
+                    entities=row.get("entities", []),
+                    relationships=row.get("relationships", []),
+                    relevance_reason=row.get("relevance_reason", ""),
+                    metadata=row.get("metadata", {}),
+                )
+                for row in evidence_rows
+            ]
+            evidence_count = len(evidence_models)
+            citations = build_citations(evidence_rows)
+            followups = suggest_follow_up_questions(request.question, evidence_rows)
 
-        cid = get_correlation_id()
-        response = QueryResponse(
-            answer=synthesis["answer"],
-            sections=synthesis["sections"],
-            evidence=evidence_models,
-            citations=citations,
-            subgraph=subgraph,
-            query_plan=query_plan,
-            follow_up_questions=followups,
-            session_id=request.session_id,
-            graph_available=graph_store.available,
-            llm_available=synthesis["llm_available"],
-            synthesis_mode=mode_label,
-            note=note,
-            correlation_id=cid,
-        )
-
-        session = _record_investigation_turn(
-            graph_store=graph_store,
-            conversations=conversations,
-            session_id=request.session_id,
-            question=request.question,
-            payload=response.model_dump(),
-            evidence_count=len(evidence_models),
-            synthesis_mode=mode_label,
-        )
-        response.session_id = session["session_id"]
-        return response
-    except Exception:
-        failed = True
-        raise
-    finally:
-        duration_sec = time.monotonic() - started_perf
-        if metrics is not None:
-            metrics.record_query(
-                mode="sync",
-                synthesis_category=_categorize_synthesis_mode(mode_label),
-                duration_seconds=duration_sec,
-                failed=failed,
+            mode_label = synthesis["synthesis_mode"]
+            graph_label = (
+                "Neo4j knowledge graph"
+                if graph_store.available
+                else "Demo in-memory temporal graph (Neo4j offline)"
             )
-        logger.info(
-            "Query executed mode=sync synthesis=%s evidence_count=%d duration_ms=%.1f failed=%s",
-            mode_label,
-            evidence_count,
-            duration_sec * 1000.0,
-            failed,
-            extra={
-                "event": "query.completed",
-                "context": {
-                    "mode": "sync",
-                    "synthesis_mode": _categorize_synthesis_mode(mode_label),
-                    "evidence_count": evidence_count,
-                    "duration_ms": round(duration_sec * 1000.0, 2),
-                    "failed": failed,
+            note = (
+                f"Grounded in {len(evidence_models)} chronological records via {graph_label}; "
+                f"synthesis: {mode_label}."
+            )
+
+            cid = ctx.correlation_id if ctx else get_correlation_id()
+            response = QueryResponse(
+                answer=synthesis["answer"],
+                sections=synthesis["sections"],
+                evidence=evidence_models,
+                citations=citations,
+                subgraph=subgraph,
+                query_plan=query_plan,
+                follow_up_questions=followups,
+                session_id=request.session_id,
+                graph_available=graph_store.available,
+                llm_available=synthesis["llm_available"],
+                synthesis_mode=mode_label,
+                note=note,
+                correlation_id=cid,
+            )
+
+            if can_persist:
+                session = _record_investigation_turn(
+                    graph_store=graph_store,
+                    conversations=conversations,
+                    session_id=request.session_id,
+                    question=request.question,
+                    payload=response.model_dump(),
+                    evidence_count=len(evidence_models),
+                    synthesis_mode=mode_label,
+                )
+                response.session_id = session["session_id"]
+            else:
+                response.session_id = None
+            return response
+        except Exception:
+            failed = True
+            raise
+        finally:
+            duration_sec = time.monotonic() - started_perf
+            if metrics is not None:
+                metrics.record_query(
+                    mode="sync",
+                    synthesis_category=_categorize_synthesis_mode(mode_label),
+                    duration_seconds=duration_sec,
+                    failed=failed,
+                )
+            logger.info(
+                "Query executed mode=sync synthesis=%s evidence_count=%d duration_ms=%.1f failed=%s",
+                mode_label,
+                evidence_count,
+                duration_sec * 1000.0,
+                failed,
+                extra={
+                    "event": "query.completed",
+                    "context": {
+                        "mode": "sync",
+                        "synthesis_mode": _categorize_synthesis_mode(mode_label),
+                        "evidence_count": evidence_count,
+                        "duration_ms": round(duration_sec * 1000.0, 2),
+                        "failed": failed,
+                        "org_id": ctx.org_id if ctx else None,
+                        "workspace_id": ctx.workspace_id if ctx else None,
+                    },
                 },
-            },
-        )
+            )
 
 
 def stream_query(
@@ -459,19 +478,26 @@ def stream_query(
     conversations: ConversationStore,
     ollama_manager: OllamaClientManager,
     metrics: MetricsRegistry | None = None,
+    tenant_context: TenantContext | None = None,
 ) -> StreamingResponse:
     started_perf = time.monotonic()
+    ctx = tenant_context or get_current_tenant_context()
+    can_persist = ctx is None or ctx.has_permission(PERM_WS_INVESTIGATION_CREATE)
+    if request.session_id is not None and not can_persist:
+        raise PermissionError("Current role cannot modify or persist conversation sessions.")
+
     effective_request, history = _resolve_effective_request(request, conversations)
     retrieval = retrieve_temporal_context(effective_request, graph_store)
     evidence_rows = retrieval["evidence"]
     subgraph = retrieval["subgraph"]
     query_plan = retrieval["query_plan"]
     followups = suggest_follow_up_questions(request.question, evidence_rows)
-    cid = get_correlation_id()
+    cid = ctx.correlation_id if ctx else get_correlation_id()
 
     def event_generator():
         mode_label = "unknown"
         failed = False
+        set_current_tenant_context(ctx)
         try:
             meta_event = {
                 "type": "metadata",
@@ -501,22 +527,25 @@ def stream_query(
 
             if final_payload:
                 mode_label = str(final_payload.get("synthesis_mode") or "unknown")
-                session = _record_investigation_turn(
-                    graph_store=graph_store,
-                    conversations=conversations,
-                    session_id=request.session_id,
-                    question=request.question,
-                    payload={
-                        **final_payload,
-                        "evidence": evidence_rows,
-                        "subgraph": subgraph,
-                        "follow_up_questions": followups,
-                        "query_plan": query_plan.model_dump(),
-                    },
-                    evidence_count=len(evidence_rows),
-                    synthesis_mode=final_payload["synthesis_mode"],
-                )
-                final_payload["session_id"] = session["session_id"]
+                if can_persist:
+                    session = _record_investigation_turn(
+                        graph_store=graph_store,
+                        conversations=conversations,
+                        session_id=request.session_id,
+                        question=request.question,
+                        payload={
+                            **final_payload,
+                            "evidence": evidence_rows,
+                            "subgraph": subgraph,
+                            "follow_up_questions": followups,
+                            "query_plan": query_plan.model_dump(),
+                        },
+                        evidence_count=len(evidence_rows),
+                        synthesis_mode=final_payload["synthesis_mode"],
+                    )
+                    final_payload["session_id"] = session["session_id"]
+                else:
+                    final_payload["session_id"] = None
                 final_payload["graph_available"] = graph_store.available
                 final_payload["follow_up_questions"] = followups
                 final_payload["correlation_id"] = cid
@@ -525,6 +554,7 @@ def stream_query(
             failed = True
             raise
         finally:
+            set_current_tenant_context(None)
             duration_sec = time.monotonic() - started_perf
             if metrics is not None:
                 metrics.record_query(
@@ -547,6 +577,8 @@ def stream_query(
                         "evidence_count": len(evidence_rows),
                         "duration_ms": round(duration_sec * 1000.0, 2),
                         "failed": failed,
+                        "org_id": ctx.org_id if ctx else None,
+                        "workspace_id": ctx.workspace_id if ctx else None,
                     },
                 },
             )

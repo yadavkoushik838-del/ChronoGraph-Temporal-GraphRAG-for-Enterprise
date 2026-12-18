@@ -8,7 +8,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import routes_graph, routes_health, routes_ingestion, routes_query
+from app.api import routes_auth, routes_graph, routes_health, routes_ingestion, routes_query
+from app.auth import IdentityConflictError, tenant_context_scope
 from app.config import settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
 from app.observability import (
@@ -118,7 +119,7 @@ def create_app() -> FastAPI:
             request.headers.get("X-Correlation-ID") or request.headers.get("X-Request-ID")
         )
         started_perf = time.monotonic()
-        with correlation_context(incoming_cid) as cid:
+        with correlation_context(incoming_cid) as cid, tenant_context_scope(None):
             services = getattr(application.state, "services", None)
             acquired = False
             path = request.url.path
@@ -219,6 +220,26 @@ def create_app() -> FastAPI:
             },
         )
 
+    @application.exception_handler(PermissionError)
+    async def handle_permission_error(_request: Request, exc: PermissionError):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": redact_secrets(str(exc)),
+                "correlation_id": get_correlation_id(),
+            },
+        )
+
+    @application.exception_handler(IdentityConflictError)
+    async def handle_identity_conflict(_request: Request, exc: IdentityConflictError):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": redact_secrets(str(exc)),
+                "correlation_id": get_correlation_id(),
+            },
+        )
+
     @application.exception_handler(Exception)
     async def handle_unexpected_error(_request: Request, exc: Exception):
         logger.exception(
@@ -234,10 +255,16 @@ def create_app() -> FastAPI:
             },
         )
 
+    application.include_router(routes_auth.router)
     application.include_router(routes_health.router)
+    application.include_router(routes_health.default_admin_router)
+    application.include_router(routes_health.workspace_router)
     application.include_router(routes_ingestion.router)
+    application.include_router(routes_ingestion.workspace_router)
     application.include_router(routes_query.router)
+    application.include_router(routes_query.workspace_router)
     application.include_router(routes_graph.router)
+    application.include_router(routes_graph.workspace_router)
     return application
 
 

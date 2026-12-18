@@ -216,9 +216,29 @@ services:
       neo4j:
         condition: service_healthy
 
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: chronograph-keycloak
+    restart: unless-stopped
+    profiles: ["with-keycloak"]
+    mem_limit: 1024m
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-dev_only_change_me}
+      KC_HTTP_ENABLED: "true"
+      KC_HOSTNAME_STRICT: "false"
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${KEYCLOAK_PORT:-8180}:8080"
+    volumes:
+      - ./docker/keycloak:/opt/keycloak/data/import:ro
+      - keycloak_data:/opt/keycloak/data/h2
+
 volumes:
   neo4j_data:
   backend_state:
   ollama_data:
   airflow_db_data:
   airflow_logs:
+  keycloak_data:

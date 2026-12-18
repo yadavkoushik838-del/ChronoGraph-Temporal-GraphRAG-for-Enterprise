@@ -6,6 +6,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.auth import (
+    IdentityStore,
+    JWKSCache,
+    OIDCAuthenticator,
+    OIDCProviderConfig,
+    TokenRevocationStore,
+)
 from app.config import settings
 from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
@@ -32,12 +39,26 @@ class ServiceContainer:
     conversations: ConversationStore
     ollama_manager: OllamaClientManager
     connector_manager: ConnectorManager
+    identity_store: IdentityStore | None = None
+    oidc_authenticator: OIDCAuthenticator | None = None
+    revocation_store: TokenRevocationStore | None = None
     metrics: MetricsRegistry = field(default_factory=MetricsRegistry)
     task_manager: BackgroundTaskManager | None = None
 
     def __post_init__(self) -> None:
         if self.task_manager is None:
             self.task_manager = BackgroundTaskManager(metrics=self.metrics)
+        if self.identity_store is None:
+            self.identity_store = IdentityStore(
+                storage_dir=settings.storage_dir,
+                database_url=settings.identity_database_url,
+                default_org_id=settings.default_org_id,
+                default_workspace_id=settings.default_workspace_id,
+            )
+        if self.revocation_store is None:
+            self.revocation_store = TokenRevocationStore(storage_dir=settings.storage_dir)
+        if self.oidc_authenticator is None:
+            self.oidc_authenticator = _build_oidc_authenticator(self.revocation_store)
         self._lifecycle_lock = threading.Lock()
         self._inflight_cond = threading.Condition()
         self._inflight_count = 0
@@ -147,6 +168,18 @@ class ServiceContainer:
                     extra={"event": "shutdown.resource.error", "context": {"resource": "graph_store"}},
                 )
 
+            if self.identity_store is not None:
+                try:
+                    self.identity_store.close()
+                except Exception as exc:
+                    err = f"identity_store.close:{type(exc).__name__}"
+                    errors.append(err)
+                    logger.warning(
+                        "Error during identity store shutdown: %s",
+                        type(exc).__name__,
+                        extra={"event": "shutdown.resource.error", "context": {"resource": "identity_store"}},
+                    )
+
             self._closed = True
             self._close_errors = list(errors)
             summary = {
@@ -162,18 +195,47 @@ class ServiceContainer:
             return summary
 
 
+def _build_oidc_authenticator(revocation_store: TokenRevocationStore) -> OIDCAuthenticator:
+    jwks_cache = JWKSCache(
+        ttl_seconds=settings.oidc_jwks_cache_ttl_seconds,
+        refresh_cooldown_seconds=settings.oidc_jwks_refresh_cooldown_seconds,
+    )
+    providers: list[OIDCProviderConfig] = []
+    if settings.oidc_issuer_url.strip():
+        providers.append(
+            OIDCProviderConfig(
+                issuer=settings.oidc_issuer_url.strip(),
+                audience=settings.oidc_audience.strip() or "chronograph-api",
+                jwks_uri=settings.oidc_jwks_url.strip() or None,
+                allowed_algorithms=settings.oidc_allowed_algs,
+                entra_tenant_id=settings.oidc_entra_tenant_id.strip() or None,
+            )
+        )
+    return OIDCAuthenticator(
+        providers=providers,
+        jwks_cache=jwks_cache,
+        revocation_store=revocation_store,
+    )
+
+
 def validate_runtime_security() -> None:
     """Fail closed when CORS or production credentials/auth configuration is insecure."""
     validate_cors_origins(settings.cors_origins, allow_credentials=True)
     if not is_production_env():
         return
 
-    api_key = (settings.chronograph_api_key or "").strip()
-    if not api_key:
+    if (settings.auth_mode or "auto").strip().lower() == "dev_bypass":
         raise RuntimeError(
-            "CHRONOGRAPH_API_KEY must be configured when APP_ENV=production."
+            "AUTH_MODE=dev_bypass is strictly prohibited when APP_ENV=production."
         )
-    if len(api_key) < 12 or api_key.lower() in _WEAK_API_KEY_PLACEHOLDERS:
+
+    api_key = (settings.chronograph_api_key or "").strip()
+    oidc_issuer = (settings.oidc_issuer_url or "").strip()
+    if not api_key and not oidc_issuer:
+        raise RuntimeError(
+            "CHRONOGRAPH_API_KEY or OIDC_ISSUER_URL authentication must be configured when APP_ENV=production."
+        )
+    if api_key and (len(api_key) < 12 or api_key.lower() in _WEAK_API_KEY_PLACEHOLDERS):
         raise RuntimeError(
             "CHRONOGRAPH_API_KEY must be a non-placeholder secret of at least 12 characters in production."
         )
@@ -187,9 +249,19 @@ def validate_runtime_security() -> None:
 def build_services(storage_dir: str | None = None) -> ServiceContainer:
     """Instantiate runtime stores and managers without module-level import side effects."""
     resolved_storage = storage_dir or settings.storage_dir
+    revocation_store = TokenRevocationStore(storage_dir=resolved_storage)
+    identity_store = IdentityStore(
+        storage_dir=resolved_storage,
+        database_url=settings.identity_database_url,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+    )
     return ServiceContainer(
         graph_store=GraphStore(storage_dir=resolved_storage),
         conversations=ConversationStore(resolved_storage),
         ollama_manager=OllamaClientManager(),
         connector_manager=ConnectorManager(storage_dir=resolved_storage),
+        identity_store=identity_store,
+        oidc_authenticator=_build_oidc_authenticator(revocation_store),
+        revocation_store=revocation_store,
     )

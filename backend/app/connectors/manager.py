@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from functools import reduce
 from typing import Any, Iterator
 
+from app.auth import TenantContext, get_current_tenant_context, tenant_context_scope
 from app.config import settings
 from app.connectors.base import (
     BaseConnector,
@@ -219,13 +220,15 @@ class ConnectorManager:
         limit: int = 100,
         extraction_mode: str | None = None,
         metrics: MetricsRegistry | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> dict[str, Any]:
         started_perf = time.monotonic()
         provider_key = provider.lower().strip()
         conn = self.get_connector(provider_key)
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ctx = tenant_context or get_current_tenant_context()
 
-        with self._sync_coordinator.acquire(provider_key, targets) as scoped_targets:
+        with tenant_context_scope(ctx), self._sync_coordinator.acquire(provider_key, targets) as scoped_targets:
             saved_state = self.state_store.get(provider_key)
             saved_target_cursors: dict[str, str] = dict(saved_state.get("target_cursors") or {})
             scoped_input_cursors = {
@@ -315,6 +318,7 @@ class ConnectorManager:
                 extraction_mode=extraction_mode,
                 allow_content_updates=True,
                 metrics=metrics,
+                tenant_context=ctx,
             )
 
             failed_entries = list(res.get("failed_records") or [])

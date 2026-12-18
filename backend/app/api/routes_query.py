@@ -9,98 +9,132 @@ from app.api.deps import (
     get_graph_store,
     get_metrics,
     get_ollama_manager,
+    require_permission,
+)
+from app.auth import (
+    PERM_WS_INVESTIGATION_CREATE,
+    PERM_WS_INVESTIGATION_MANAGE_ALL,
+    PERM_WS_INVESTIGATION_READ_SHARED,
+    PERM_WS_QUERY_EXECUTE,
+    PERM_WS_SUMMARIZE_EXECUTE,
+    TenantContext,
 )
 from app.conversations.store import ConversationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.models import QueryRequest, QueryResponse, SummarizeRequest, SummarizeResponse
 from app.observability import MetricsRegistry
-from app.security import rate_limiter, require_api_key
+from app.security import rate_limiter
 from app.services.investigation_service import run_query, stream_query
 from app.summarization.summarizer import summarize_graph_scope
 
-router = APIRouter(
-    prefix="/api",
-    tags=["graphrag-and-conversations"],
-    dependencies=[Depends(require_api_key)],
-)
 
-
-@router.post("/query", response_model=QueryResponse, dependencies=[Depends(rate_limiter.check)])
-def query(
-    request: QueryRequest,
-    graph_store: GraphStore = Depends(get_graph_store),
-    conversations: ConversationStore = Depends(get_conversation_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
-    metrics: MetricsRegistry = Depends(get_metrics),
-) -> QueryResponse:
-    return run_query(
-        request,
-        graph_store=graph_store,
-        conversations=conversations,
-        ollama_manager=ollama_manager,
-        metrics=metrics,
+def create_query_router(prefix: str = "/api") -> APIRouter:
+    r = APIRouter(
+        prefix=prefix,
+        tags=["graphrag-and-conversations"],
     )
 
-
-@router.post("/query/stream", dependencies=[Depends(rate_limiter.check)])
-def query_stream(
-    request: QueryRequest,
-    graph_store: GraphStore = Depends(get_graph_store),
-    conversations: ConversationStore = Depends(get_conversation_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
-    metrics: MetricsRegistry = Depends(get_metrics),
-):
-    return stream_query(
-        request,
-        graph_store=graph_store,
-        conversations=conversations,
-        ollama_manager=ollama_manager,
-        metrics=metrics,
+    @r.post(
+        "/query",
+        response_model=QueryResponse,
+        dependencies=[Depends(rate_limiter.check)],
     )
+    def query(
+        request: QueryRequest,
+        ctx: TenantContext = Depends(require_permission(PERM_WS_QUERY_EXECUTE)),
+        graph_store: GraphStore = Depends(get_graph_store),
+        conversations: ConversationStore = Depends(get_conversation_store),
+        ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+        metrics: MetricsRegistry = Depends(get_metrics),
+    ) -> QueryResponse:
+        return run_query(
+            request,
+            graph_store=graph_store,
+            conversations=conversations,
+            ollama_manager=ollama_manager,
+            metrics=metrics,
+            tenant_context=ctx,
+        )
+
+    @r.post(
+        "/query/stream",
+        dependencies=[Depends(rate_limiter.check)],
+    )
+    def query_stream(
+        request: QueryRequest,
+        ctx: TenantContext = Depends(require_permission(PERM_WS_QUERY_EXECUTE)),
+        graph_store: GraphStore = Depends(get_graph_store),
+        conversations: ConversationStore = Depends(get_conversation_store),
+        ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+        metrics: MetricsRegistry = Depends(get_metrics),
+    ):
+        return stream_query(
+            request,
+            graph_store=graph_store,
+            conversations=conversations,
+            ollama_manager=ollama_manager,
+            metrics=metrics,
+            tenant_context=ctx,
+        )
+
+    @r.get("/conversations")
+    def list_conversations(
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_READ_SHARED)),
+        conversations: ConversationStore = Depends(get_conversation_store),
+    ) -> dict[str, Any]:
+        return {"conversations": conversations.list_sessions()}
+
+    @r.post("/conversations")
+    def create_conversation(
+        title: str = "New Investigation",
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_CREATE)),
+        conversations: ConversationStore = Depends(get_conversation_store),
+    ) -> dict[str, Any]:
+        return conversations.create_session(title=title)
+
+    @r.get("/conversations/{session_id}")
+    def get_conversation(
+        session_id: str,
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_READ_SHARED)),
+        conversations: ConversationStore = Depends(get_conversation_store),
+    ) -> dict[str, Any]:
+        session = conversations.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        return session
+
+    @r.delete("/conversations/{session_id}")
+    def delete_conversation(
+        session_id: str,
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_MANAGE_ALL)),
+        conversations: ConversationStore = Depends(get_conversation_store),
+    ) -> dict[str, Any]:
+        deleted = conversations.delete_session(session_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+        return {"deleted": True, "session_id": session_id}
+
+    @r.post(
+        "/summarize",
+        response_model=SummarizeResponse,
+        dependencies=[Depends(rate_limiter.check)],
+    )
+    def summarize_scope(
+        request: SummarizeRequest,
+        ctx: TenantContext = Depends(require_permission(PERM_WS_SUMMARIZE_EXECUTE)),
+        graph_store: GraphStore = Depends(get_graph_store),
+        ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    ) -> SummarizeResponse:
+        return summarize_graph_scope(
+            request,
+            graph_store,
+            ollama_manager=ollama_manager,
+            tenant_context=ctx,
+        )
+
+    return r
 
 
-@router.get("/conversations")
-def list_conversations(
-    conversations: ConversationStore = Depends(get_conversation_store),
-) -> dict[str, Any]:
-    return {"conversations": conversations.list_sessions()}
-
-
-@router.post("/conversations")
-def create_conversation(
-    title: str = "New Investigation",
-    conversations: ConversationStore = Depends(get_conversation_store),
-) -> dict[str, Any]:
-    return conversations.create_session(title=title)
-
-
-@router.get("/conversations/{session_id}")
-def get_conversation(
-    session_id: str,
-    conversations: ConversationStore = Depends(get_conversation_store),
-) -> dict[str, Any]:
-    session = conversations.get_session(session_id)
-    if not session:
-        raise HTTPException(status_code=404, detail="Conversation not found.")
-    return session
-
-
-@router.delete("/conversations/{session_id}")
-def delete_conversation(
-    session_id: str,
-    conversations: ConversationStore = Depends(get_conversation_store),
-) -> dict[str, Any]:
-    deleted = conversations.delete_session(session_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Conversation not found.")
-    return {"deleted": True, "session_id": session_id}
-
-
-@router.post("/summarize", response_model=SummarizeResponse, dependencies=[Depends(rate_limiter.check)])
-def summarize_scope(
-    request: SummarizeRequest,
-    graph_store: GraphStore = Depends(get_graph_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
-) -> SummarizeResponse:
-    return summarize_graph_scope(request, graph_store, ollama_manager=ollama_manager)
+router = create_query_router("/api")
+workspace_router = create_query_router("/api/workspaces/{workspace_id}")

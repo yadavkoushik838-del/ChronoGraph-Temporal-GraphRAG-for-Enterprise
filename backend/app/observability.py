@@ -597,7 +597,12 @@ class BackgroundTaskManager:
         *,
         task_type: str = "background",
         correlation_id: str | None = None,
+        tenant_context: Any | None = None,
+        require_tenant_context: bool = False,
     ) -> threading.Thread | None:
+        if require_tenant_context and tenant_context is None:
+            raise RuntimeError("Tenant-scoped background task requires explicit TenantContext.")
+
         if self._stop_event.is_set():
             if self._metrics:
                 self._metrics.record_background_task(task_type=task_type, outcome="cancelled")
@@ -609,7 +614,9 @@ class BackgroundTaskManager:
         def _runner() -> None:
             if self._metrics:
                 self._metrics.record_background_task(task_type=task_type, outcome="started")
-            with correlation_context(cid):
+            from app.auth.context import tenant_context_scope
+
+            with correlation_context(cid), tenant_context_scope(tenant_context):
                 try:
                     target(self._stop_event)
                     outcome = "cancelled" if self._stop_event.is_set() else "succeeded"
@@ -623,6 +630,8 @@ class BackgroundTaskManager:
                         "task_id": task_id,
                         "task_type": task_type,
                         "correlation_id": cid,
+                        "org_id": getattr(tenant_context, "org_id", None),
+                        "workspace_id": getattr(tenant_context, "workspace_id", None),
                         "error_type": type(exc).__name__,
                         "error": safe_err,
                         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

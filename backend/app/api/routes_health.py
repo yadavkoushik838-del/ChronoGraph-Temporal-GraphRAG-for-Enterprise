@@ -11,6 +11,17 @@ from app.api.deps import (
     get_metrics,
     get_ollama_manager,
     get_services,
+    require_permission,
+    require_platform_permission,
+)
+from app.auth import (
+    PERM_PLATFORM_METRICS_READ,
+    PERM_WS_CONNECTOR_READ_MASKED,
+    PERM_WS_CONNECTOR_SYNC,
+    PERM_WS_CONNECTOR_WRITE,
+    PERM_WS_SETTINGS_READ,
+    PERM_WS_SETTINGS_WRITE,
+    TenantContext,
 )
 from app.config import settings, settings_lock, update_runtime_settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
@@ -19,11 +30,21 @@ from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.models import ConnectorSyncRequest, SettingsUpdateRequest
 from app.observability import MetricsRegistry, redact_secrets
-from app.security import rate_limiter, require_api_key
+from app.security import authenticate_request, rate_limiter
 from app.services.container import ServiceContainer
 from app.services.investigation_service import build_health_report
 
 router = APIRouter(prefix="/api", tags=["health-and-admin"])
+
+
+def _require_metrics_access(
+    request: Request,
+    services: ServiceContainer = Depends(get_services),
+) -> None:
+    principal = authenticate_request(request, services)
+    if principal.principal_type in {"api_key", "dev_bypass"}:
+        return
+    require_platform_permission(PERM_PLATFORM_METRICS_READ)(request)
 
 
 @router.get("/live")
@@ -85,7 +106,7 @@ def readiness(
     return JSONResponse(status_code=503, content=report)
 
 
-@router.get("/metrics", dependencies=[Depends(require_api_key)])
+@router.get("/metrics", dependencies=[Depends(_require_metrics_access)])
 def get_metrics_endpoint(
     request: Request,
     format: Literal["json", "prometheus"] | None = Query(
@@ -118,10 +139,9 @@ def get_metrics_endpoint(
     }
 
 
-@router.get("/settings", dependencies=[Depends(require_api_key)])
-def get_settings(
-    graph_store: GraphStore = Depends(get_graph_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+def _build_settings_response(
+    graph_store: GraphStore,
+    ollama_manager: OllamaClientManager,
 ) -> dict[str, Any]:
     neo4j_status = graph_store.check_health(attempt_reconnect=False)
     ollama_status = ollama_manager.check_health()
@@ -140,86 +160,105 @@ def get_settings(
     }
 
 
-@router.patch("/settings", dependencies=[Depends(require_api_key)])
-def update_settings(
-    update: SettingsUpdateRequest,
-    graph_store: GraphStore = Depends(get_graph_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
-) -> dict[str, Any]:
-    update_runtime_settings(
-        ollama_model=update.ollama_model,
-        extraction_mode=update.extraction_mode,
-        synthesis_mode=update.synthesis_mode,
-    )
-    if update.ollama_model:
-        ollama_manager.set_preferred_model(update.ollama_model)
-    return get_settings(graph_store=graph_store, ollama_manager=ollama_manager)
+def create_workspace_admin_router(prefix: str = "/api") -> APIRouter:
+    r = APIRouter(prefix=prefix, tags=["workspace-admin"])
 
+    @r.get("/settings")
+    def get_settings(
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_SETTINGS_READ)),
+        graph_store: GraphStore = Depends(get_graph_store),
+        ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    ) -> dict[str, Any]:
+        return _build_settings_response(graph_store, ollama_manager)
 
-@router.post("/settings/test-connection", dependencies=[Depends(require_api_key)])
-def test_connections(
-    graph_store: GraphStore = Depends(get_graph_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
-) -> dict[str, Any]:
-    neo4j_ok = graph_store.reconnect()
-    ollama_ok, active_model, models, ollama_error = ollama_manager.resolve_active_model()
-    raw_neo4j_err = None if neo4j_ok else graph_store.connection_error
-    return {
-        "neo4j_available": neo4j_ok,
-        "neo4j_error": redact_secrets(raw_neo4j_err) if raw_neo4j_err else None,
-        "ollama_available": ollama_ok,
-        "active_ollama_model": active_model,
-        "available_ollama_models": models,
-        "ollama_error": redact_secrets(ollama_error) if ollama_error else None,
-    }
-
-
-@router.get("/connectors", dependencies=[Depends(require_api_key)])
-def list_connectors(
-    connector_manager: ConnectorManager = Depends(get_connector_manager),
-) -> dict[str, Any]:
-    return {"connectors": connector_manager.list_statuses()}
-
-
-@router.post("/connectors/{provider}/test", dependencies=[Depends(require_api_key)])
-def test_connector(
-    provider: str,
-    connector_manager: ConnectorManager = Depends(get_connector_manager),
-) -> dict[str, Any]:
-    try:
-        return connector_manager.test_connector(provider)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-
-@router.post(
-    "/connectors/{provider}/sync",
-    dependencies=[Depends(require_api_key), Depends(rate_limiter.check)],
-)
-def sync_connector(
-    provider: str,
-    request: ConnectorSyncRequest | None = None,
-    graph_store: GraphStore = Depends(get_graph_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
-    connector_manager: ConnectorManager = Depends(get_connector_manager),
-    metrics: MetricsRegistry = Depends(get_metrics),
-) -> dict[str, Any]:
-    req = request or ConnectorSyncRequest()
-    try:
-        mode = None if req.use_llm_extraction else "heuristic"
-        return connector_manager.sync_connector(
-            provider,
-            graph_store=graph_store,
-            ollama_manager=ollama_manager,
-            since=req.since,
-            targets=req.targets or None,
-            limit=req.limit,
-            extraction_mode=mode,
-            metrics=metrics,
+    @r.patch("/settings")
+    def update_settings(
+        update: SettingsUpdateRequest,
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_SETTINGS_WRITE)),
+        graph_store: GraphStore = Depends(get_graph_store),
+        ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    ) -> dict[str, Any]:
+        update_runtime_settings(
+            ollama_model=update.ollama_model,
+            extraction_mode=update.extraction_mode,
+            synthesis_mode=update.synthesis_mode,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ConnectorAuthError as exc:
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
-    except ConnectorError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if update.ollama_model:
+            ollama_manager.set_preferred_model(update.ollama_model)
+        return _build_settings_response(graph_store, ollama_manager)
+
+    @r.post("/settings/test-connection")
+    def test_connections(
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_SETTINGS_WRITE)),
+        graph_store: GraphStore = Depends(get_graph_store),
+        ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    ) -> dict[str, Any]:
+        neo4j_ok = graph_store.reconnect()
+        ollama_ok, active_model, models, ollama_error = ollama_manager.resolve_active_model()
+        raw_neo4j_err = None if neo4j_ok else graph_store.connection_error
+        return {
+            "neo4j_available": neo4j_ok,
+            "neo4j_error": redact_secrets(raw_neo4j_err) if raw_neo4j_err else None,
+            "ollama_available": ollama_ok,
+            "active_ollama_model": active_model,
+            "available_ollama_models": models,
+            "ollama_error": redact_secrets(ollama_error) if ollama_error else None,
+        }
+
+    @r.get("/connectors")
+    def list_connectors(
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_CONNECTOR_READ_MASKED)),
+        connector_manager: ConnectorManager = Depends(get_connector_manager),
+    ) -> dict[str, Any]:
+        return {"connectors": connector_manager.list_statuses()}
+
+    @r.post("/connectors/{provider}/test")
+    def test_connector(
+        provider: str,
+        _ctx: TenantContext = Depends(require_permission(PERM_WS_CONNECTOR_WRITE)),
+        connector_manager: ConnectorManager = Depends(get_connector_manager),
+    ) -> dict[str, Any]:
+        try:
+            return connector_manager.test_connector(provider)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @r.post(
+        "/connectors/{provider}/sync",
+        dependencies=[Depends(rate_limiter.check)],
+    )
+    def sync_connector(
+        provider: str,
+        request: ConnectorSyncRequest | None = None,
+        ctx: TenantContext = Depends(require_permission(PERM_WS_CONNECTOR_SYNC)),
+        graph_store: GraphStore = Depends(get_graph_store),
+        ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+        connector_manager: ConnectorManager = Depends(get_connector_manager),
+        metrics: MetricsRegistry = Depends(get_metrics),
+    ) -> dict[str, Any]:
+        req = request or ConnectorSyncRequest()
+        try:
+            mode = None if req.use_llm_extraction else "heuristic"
+            return connector_manager.sync_connector(
+                provider,
+                graph_store=graph_store,
+                ollama_manager=ollama_manager,
+                since=req.since,
+                targets=req.targets or None,
+                limit=req.limit,
+                extraction_mode=mode,
+                metrics=metrics,
+                tenant_context=ctx,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ConnectorAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except ConnectorError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return r
+
+
+default_admin_router = create_workspace_admin_router("/api")
+workspace_router = create_workspace_admin_router("/api/workspaces/{workspace_id}")

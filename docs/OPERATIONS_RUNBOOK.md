@@ -55,15 +55,20 @@ docker compose ps
 ChronoGraph validates runtime security via `validate_runtime_security()` at `create_app()`, FastAPI `lifespan()` startup, and dependency resolution:
 
 1. **Required Variables in Production (`APP_ENV=production`)**:
-   - `CHRONOGRAPH_API_KEY`: Non-placeholder secret `>= 12` characters (fails closed with `RuntimeError` / HTTP `503` if unset or weak).
+   - Either `CHRONOGRAPH_API_KEY` (non-placeholder secret `>= 12` characters) OR configured OIDC identity provider settings (`OIDC_ISSUER_URL` + `OIDC_AUDIENCE`) must be configured (fails closed with `RuntimeError` / HTTP `503` if neither is configured or if `AUTH_MODE=dev_bypass` is set in production).
    - `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`: Non-default Neo4j credentials (rejects `chronograph_dev_password`, `neo4j`, `password`, `changeme`, `admin`).
    - `CORS_ORIGINS`: Explicit origin list (`http://...` / `https://...`); wildcards (`*`) are rejected when `allow_credentials=true`.
-2. **Operational Observability Variables**:
+2. **Identity, OIDC & RBAC Variables (Phase 3.2)**:
+   - `AUTH_MODE`: `auto` (default), `oidc`, `hybrid`, `legacy_api_key`, or `dev_bypass` (blocked in `APP_ENV=production`).
+   - `OIDC_ISSUER_URL`, `OIDC_AUDIENCE` (default `chronograph-api`), `OIDC_JWKS_URL`, `OIDC_ALLOWED_ALGS` (default `RS256,ES256,EdDSA`), `OIDC_ENTRA_TENANT_ID`, `OIDC_JWKS_CACHE_TTL_SECONDS`, `OIDC_JWKS_REFRESH_COOLDOWN_SECONDS`, `OIDC_AUTO_PROVISION_USERS`.
+   - `DEFAULT_ORG_ID` (default `default-org`), `DEFAULT_WORKSPACE_ID` (default `default-workspace`), `LEGACY_API_KEY_MIGRATION`, `IDENTITY_DATABASE_URL` (defaults to SQLite inside `CHRONOGRAPH_STORAGE_DIR`).
+   - Optional local dev Keycloak profile: `docker compose --profile with-keycloak up -d keycloak` (`127.0.0.1:8180`, realm `chronograph`, no pre-seeded static passwords).
+3. **Operational Observability Variables**:
    - `LOG_LEVEL`: `INFO` (default), `DEBUG`, `WARNING`, or `ERROR`.
    - `LOG_FORMAT`: `json` (default single-line structured JSON with `correlation_id` and secret redaction) or `text`.
    - `READINESS_PROBE_TIMEOUT_SECONDS`: Bounded `/api/ready` wait budget in seconds (`0.2`–`30.0`, default `2.5`).
    - `SHUTDOWN_TIMEOUT_SECONDS`: Graceful request-drain & resource cleanup budget (`0.5`–`60.0`, default `5.0`).
-3. **Optional Connector & AI Variables**:
+4. **Optional Connector & AI Variables**:
    - `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS`, `EXTRACTION_MODE`, `SYNTHESIS_MODE`.
    - `SLACK_BOT_TOKEN`, `SLACK_CHANNEL_IDS`, `GITHUB_TOKEN`, `GITHUB_REPOS`, `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PROJECT_KEYS`.
 

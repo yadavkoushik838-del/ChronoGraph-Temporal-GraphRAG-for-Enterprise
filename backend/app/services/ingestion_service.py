@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from app.config import settings
+from app.auth import TenantContext, get_current_tenant_context, tenant_context_scope
 from app.extraction.extractor import extract_structured_record
 from app.extraction.ollama_client import OllamaClientManager
 from app.ingestion.pipeline import IngestionPipeline
@@ -354,124 +355,129 @@ def ingest_records_batch(
     allow_overwrite: bool = False,
     allow_content_updates: bool = False,
     metrics: MetricsRegistry | None = None,
+    tenant_context: TenantContext | None = None,
 ) -> dict[str, Any]:
     """Validate, deduplicate/reconcile, extract structured knowledge, and persist with failure-safe state."""
-    started_perf = time.monotonic()
-    if hasattr(graph_store, "get_seen_id_hashes"):
-        seen_id_hashes = graph_store.get_seen_id_hashes()
-        seen_ids = set(seen_id_hashes.keys())
-        seen_hashes = {h for h in seen_id_hashes.values() if h}
-    else:
-        seen_ids, seen_hashes = graph_store.get_seen_keys()
-        seen_id_hashes = {}
+    ctx = tenant_context or get_current_tenant_context()
+    with tenant_context_scope(ctx):
+        started_perf = time.monotonic()
+        if hasattr(graph_store, "get_seen_id_hashes"):
+            seen_id_hashes = graph_store.get_seen_id_hashes()
+            seen_ids = set(seen_id_hashes.keys())
+            seen_hashes = {h for h in seen_id_hashes.values() if h}
+        else:
+            seen_ids, seen_hashes = graph_store.get_seen_keys()
+            seen_id_hashes = {}
 
-    pipeline = IngestionPipeline(
-        existing_ids=seen_ids,
-        existing_hashes=seen_hashes,
-        existing_id_hashes=seen_id_hashes,
-    )
-    batch = pipeline.process_batch(
-        raw_records,
-        dataset_name=dataset_name,
-        allow_overwrite_ids=allow_overwrite,
-        allow_content_updates=allow_content_updates,
-    )
-
-    normalized_dicts = [record.model_dump() for record in batch.normalized_records]
-    record_indices: dict[str, int] = {}
-    for idx, raw in enumerate(raw_records):
-        if isinstance(raw, dict) and raw.get("id"):
-            record_indices.setdefault(str(raw["id"]), idx)
-
-    persisted = persist_normalized_records(
-        normalized_dicts,
-        graph_store=graph_store,
-        ollama_manager=ollama_manager,
-        run_id=batch.run_id,
-        dataset_name=dataset_name,
-        records_received=batch.records_received,
-        records_valid=batch.records_valid,
-        records_updated=getattr(batch, "records_updated", 0),
-        records_duplicates=batch.records_duplicates,
-        records_failed=batch.records_failed,
-        started_at=batch.started_at,
-        completed_at=batch.completed_at,
-        extraction_mode=extraction_mode,
-        updated_record_ids=set(getattr(batch, "updated_record_ids", [])),
-        allow_overwrite=allow_overwrite,
-        allow_content_updates=allow_content_updates,
-        record_indices=record_indices,
-    )
-
-    combined_errors = [e.model_dump() for e in batch.errors] + persisted["processing_errors"]
-    failed_records = [
-        {
-            "index": err.index,
-            "record_id": err.record_id or "",
-            "record": raw_records[err.index] if 0 <= err.index < len(raw_records) else {},
-            "stage": "validation",
-            "reason": err.reason,
-        }
-        for err in batch.errors
-    ] + persisted["failed_records"]
-
-    duration_sec = time.monotonic() - started_perf
-    dataset_cat = dataset_name.split("_", 1)[0] if dataset_name.startswith("connector_") else (
-        "sample" if dataset_name.startswith("sample_") else "batch"
-    )
-    if metrics is not None:
-        metrics.record_ingestion(
-            dataset_category=dataset_cat,
-            valid=persisted["records_valid"],
-            updated=persisted["records_updated"],
-            duplicates=persisted["records_duplicates"],
-            failed=persisted["records_failed"],
-            duration_seconds=duration_sec,
+        pipeline = IngestionPipeline(
+            existing_ids=seen_ids,
+            existing_hashes=seen_hashes,
+            existing_id_hashes=seen_id_hashes,
         )
-    logger.info(
-        "Ingestion batch completed run_id=%s dataset=%s valid=%d updated=%d dup=%d failed=%d duration_ms=%.1f",
-        batch.run_id,
-        dataset_name,
-        persisted["records_valid"],
-        persisted["records_updated"],
-        persisted["records_duplicates"],
-        persisted["records_failed"],
-        duration_sec * 1000.0,
-        extra={
-            "event": "ingestion.batch.completed",
-            "context": {
-                "run_id": batch.run_id,
-                "dataset": dataset_cat,
-                "records_received": batch.records_received,
-                "records_valid": persisted["records_valid"],
-                "records_updated": persisted["records_updated"],
-                "records_duplicates": persisted["records_duplicates"],
-                "records_failed": persisted["records_failed"],
-                "duration_ms": round(duration_sec * 1000.0, 2),
-                "neo4j_persisted": graph_store.available,
-            },
-        },
-    )
+        batch = pipeline.process_batch(
+            raw_records,
+            dataset_name=dataset_name,
+            allow_overwrite_ids=allow_overwrite,
+            allow_content_updates=allow_content_updates,
+        )
 
-    return {
-        "batch": batch,
-        "run_id": batch.run_id,
-        "correlation_id": get_correlation_id(),
-        "records_received": batch.records_received,
-        "records_valid": persisted["records_valid"],
-        "records_updated": persisted["records_updated"],
-        "records_duplicates": persisted["records_duplicates"],
-        "records_failed": persisted["records_failed"],
-        "records_loaded": persisted["records_valid"],
-        "records_stored_in_neo4j": persisted["stored_in_neo4j"],
-        "entities_extracted": persisted["entities_extracted"],
-        "relationships_extracted": persisted["relationships_extracted"],
-        "extraction_mode": persisted["extraction_mode"],
-        "demo_mode": not graph_store.available,
-        "errors": combined_errors,
-        "succeeded_records": persisted["succeeded_records"],
-        "failed_records": failed_records,
-    }
+        normalized_dicts = [record.model_dump() for record in batch.normalized_records]
+        record_indices: dict[str, int] = {}
+        for idx, raw in enumerate(raw_records):
+            if isinstance(raw, dict) and raw.get("id"):
+                record_indices.setdefault(str(raw["id"]), idx)
+
+        persisted = persist_normalized_records(
+            normalized_dicts,
+            graph_store=graph_store,
+            ollama_manager=ollama_manager,
+            run_id=batch.run_id,
+            dataset_name=dataset_name,
+            records_received=batch.records_received,
+            records_valid=batch.records_valid,
+            records_updated=getattr(batch, "records_updated", 0),
+            records_duplicates=batch.records_duplicates,
+            records_failed=batch.records_failed,
+            started_at=batch.started_at,
+            completed_at=batch.completed_at,
+            extraction_mode=extraction_mode,
+            updated_record_ids=set(getattr(batch, "updated_record_ids", [])),
+            allow_overwrite=allow_overwrite,
+            allow_content_updates=allow_content_updates,
+            record_indices=record_indices,
+        )
+
+        combined_errors = [e.model_dump() for e in batch.errors] + persisted["processing_errors"]
+        failed_records = [
+            {
+                "index": err.index,
+                "record_id": err.record_id or "",
+                "record": raw_records[err.index] if 0 <= err.index < len(raw_records) else {},
+                "stage": "validation",
+                "reason": err.reason,
+            }
+            for err in batch.errors
+        ] + persisted["failed_records"]
+
+        duration_sec = time.monotonic() - started_perf
+        dataset_cat = dataset_name.split("_", 1)[0] if dataset_name.startswith("connector_") else (
+            "sample" if dataset_name.startswith("sample_") else "batch"
+        )
+        if metrics is not None:
+            metrics.record_ingestion(
+                dataset_category=dataset_cat,
+                valid=persisted["records_valid"],
+                updated=persisted["records_updated"],
+                duplicates=persisted["records_duplicates"],
+                failed=persisted["records_failed"],
+                duration_seconds=duration_sec,
+            )
+        logger.info(
+            "Ingestion batch completed run_id=%s dataset=%s valid=%d updated=%d dup=%d failed=%d duration_ms=%.1f",
+            batch.run_id,
+            dataset_name,
+            persisted["records_valid"],
+            persisted["records_updated"],
+            persisted["records_duplicates"],
+            persisted["records_failed"],
+            duration_sec * 1000.0,
+            extra={
+                "event": "ingestion.batch.completed",
+                "context": {
+                    "run_id": batch.run_id,
+                    "dataset": dataset_cat,
+                    "records_received": batch.records_received,
+                    "records_valid": persisted["records_valid"],
+                    "records_updated": persisted["records_updated"],
+                    "records_duplicates": persisted["records_duplicates"],
+                    "records_failed": persisted["records_failed"],
+                    "duration_ms": round(duration_sec * 1000.0, 2),
+                    "neo4j_persisted": graph_store.available,
+                    "org_id": ctx.org_id if ctx else None,
+                    "workspace_id": ctx.workspace_id if ctx else None,
+                },
+            },
+        )
+
+        return {
+            "batch": batch,
+            "run_id": batch.run_id,
+            "correlation_id": ctx.correlation_id if ctx else get_correlation_id(),
+            "records_received": batch.records_received,
+            "records_valid": persisted["records_valid"],
+            "records_updated": persisted["records_updated"],
+            "records_duplicates": persisted["records_duplicates"],
+            "records_failed": persisted["records_failed"],
+            "records_loaded": persisted["records_valid"],
+            "records_stored_in_neo4j": persisted["stored_in_neo4j"],
+            "entities_extracted": persisted["entities_extracted"],
+            "relationships_extracted": persisted["relationships_extracted"],
+            "extraction_mode": persisted["extraction_mode"],
+            "demo_mode": not graph_store.available,
+            "errors": combined_errors,
+            "succeeded_records": persisted["succeeded_records"],
+            "failed_records": failed_records,
+        }
 
 
 def recover_incomplete_ingestions(

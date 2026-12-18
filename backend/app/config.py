@@ -67,6 +67,22 @@ class Settings(BaseSettings):
     )
 
     chronograph_api_key: str = Field(default="")
+    auth_mode: Literal["auto", "dev_bypass", "legacy_api_key", "oidc", "hybrid"] = Field(default="auto")
+    oidc_issuer_url: str = Field(default="")
+    oidc_audience: str = Field(default="chronograph-api")
+    oidc_jwks_url: str = Field(default="")
+    oidc_allowed_algs_raw: str = Field(
+        default="RS256,ES256,EdDSA",
+        validation_alias="OIDC_ALLOWED_ALGS",
+    )
+    oidc_entra_tenant_id: str = Field(default="")
+    oidc_jwks_cache_ttl_seconds: int = Field(default=3600, ge=10, le=86400)
+    oidc_jwks_refresh_cooldown_seconds: float = Field(default=30.0, ge=0.0, le=600.0)
+    oidc_auto_provision_users: bool = Field(default=False)
+    default_org_id: str = Field(default="default-org")
+    default_workspace_id: str = Field(default="default-workspace")
+    legacy_api_key_migration: bool = Field(default=True)
+    identity_database_url: str = Field(default="")
     rate_limit_requests_per_minute: int = Field(default=120, ge=10, le=5000)
 
     # Optional live SaaS connector configuration (never exposed raw in public_summary)
@@ -91,6 +107,11 @@ class Settings(BaseSettings):
         origins = [item.strip() for item in self.cors_origins_raw.split(",") if item.strip()]
         return origins or ["http://localhost:3000"]
 
+    @property
+    def oidc_allowed_algs(self) -> tuple[str, ...]:
+        algs = [item.strip() for item in self.oidc_allowed_algs_raw.split(",") if item.strip()]
+        return tuple(algs) or ("RS256", "ES256", "EdDSA")
+
     def public_summary(self) -> dict:
         with settings_lock:
             return {
@@ -110,7 +131,10 @@ class Settings(BaseSettings):
                 "readiness_probe_timeout_seconds": self.readiness_probe_timeout_seconds,
                 "shutdown_timeout_seconds": self.shutdown_timeout_seconds,
                 "cors_origins": self.cors_origins,
-                "api_auth_enabled": bool(self.chronograph_api_key.strip()),
+                "api_auth_enabled": bool(self.chronograph_api_key.strip() or self.oidc_issuer_url.strip()),
+                "auth_mode": self.auth_mode,
+                "oidc_configured": bool(self.oidc_issuer_url.strip()),
+                "legacy_api_key_enabled": bool(self.chronograph_api_key.strip()),
                 "rate_limit_requests_per_minute": self.rate_limit_requests_per_minute,
                 "connectors": {
                     "slack_configured": bool(self.slack_bot_token.strip()),
