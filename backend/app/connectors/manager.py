@@ -11,6 +11,46 @@ from app.connectors.slack import SlackConnector
 from app.extraction.ollama_client import OllamaClientManager
 
 
+def _resolve_record_target(
+    provider: str,
+    failed_entry: dict[str, Any],
+    raw_records: list[dict[str, Any]],
+) -> str | None:
+    """Resolve the incremental target cursor key associated with a failed record."""
+    idx = failed_entry.get("index")
+    raw = (
+        raw_records[idx]
+        if isinstance(idx, int) and 0 <= idx < len(raw_records) and isinstance(raw_records[idx], dict)
+        else {}
+    )
+    rec = failed_entry.get("record") if isinstance(failed_entry.get("record"), dict) else {}
+    meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
+
+    if rec.get("target"):
+        return str(rec["target"])
+    if raw.get("target"):
+        return str(raw["target"])
+
+    rid = str(failed_entry.get("record_id") or rec.get("id") or raw.get("id") or "")
+
+    if provider == "github":
+        repo = raw.get("repository") or rec.get("repository") or meta.get("repository")
+        if repo:
+            return str(repo)
+    elif provider == "jira":
+        issue_key = raw.get("issue_key") or rec.get("issue_key") or meta.get("issue_key")
+        if isinstance(issue_key, str) and "-" in issue_key:
+            return issue_key.split("-", 1)[0]
+    elif provider == "slack":
+        ch_id = raw.get("channel_id") or rec.get("channel_id") or meta.get("channel_id")
+        if ch_id:
+            return str(ch_id)
+        if rid.startswith("slack-") and "-" in rid[6:]:
+            return rid[6:].rsplit("-", 1)[0]
+
+    return None
+
+
 class ConnectorManager:
     """Registry and sync orchestrator for live Slack, GitHub, and Jira enterprise connectors."""
 
@@ -85,19 +125,50 @@ class ConnectorManager:
             allow_content_updates=True,
         )
 
-        merged_cursors = {**saved_target_cursors, **next_target_cursors}
-        summary_cursor = (
-            next_cursor
-            or (max(merged_cursors.values()) if merged_cursors else None)
-            or saved_state.get("cursor")
-        )
+        failed_entries = list(res.get("failed_records") or [])
+        failed_targets: set[str] = set()
+        unresolved_failure = False
+        for entry in failed_entries:
+            target_key = _resolve_record_target(provider, entry, raw_records)
+            if target_key:
+                failed_targets.add(target_key)
+            else:
+                unresolved_failure = True
+
+        has_failures = bool(res.get("records_failed", 0) > 0 or failed_entries)
+        if unresolved_failure or (has_failures and not failed_targets and len(next_target_cursors) > 1):
+            # Cannot safely narrow which target failed, so keep all target cursors unchanged.
+            merged_cursors = dict(saved_target_cursors)
+        elif has_failures and not failed_targets and len(next_target_cursors) == 1:
+            merged_cursors = dict(saved_target_cursors)
+        else:
+            merged_cursors = dict(saved_target_cursors)
+            for target_key, cursor_val in next_target_cursors.items():
+                if target_key in failed_targets:
+                    continue
+                merged_cursors[target_key] = cursor_val
+
+        if has_failures:
+            summary_cursor = saved_state.get("cursor")
+            last_error: str | None = (
+                f"{len(failed_entries) or res['records_failed']} record(s) failed ingestion; "
+                "cursor held for failed target(s)."
+            )
+        else:
+            summary_cursor = (
+                next_cursor
+                or (max(merged_cursors.values()) if merged_cursors else None)
+                or saved_state.get("cursor")
+            )
+            last_error = None
+
         self.state_store.update(
             provider,
             {
                 "last_sync_at": now_utc,
                 "cursor": summary_cursor,
                 "target_cursors": merged_cursors,
-                "last_error": None,
+                "last_error": last_error,
                 "last_records_valid": res["records_valid"],
                 "last_records_updated": res["records_updated"],
             },

@@ -756,3 +756,105 @@ def test_production_security_fail_closed_cors_and_non_lifespan_mount_guard(tmp_p
         settings.neo4j_password = orig_pw
         settings.cors_origins_raw = orig_cors
         settings.storage_dir = orig_storage
+
+
+def test_ingest_api_failure_safety_and_startup_recovery(tmp_path, monkeypatch):
+    from app.services import ingestion_service
+
+    client = _isolated_client(tmp_path)
+    real_extract = ingestion_service.extract_structured_record
+    services = client.app.state.services
+
+    batch_payload = {
+        "records": [
+            {
+                "id": "api-ok-1",
+                "source": "slack",
+                "channel": "#platform",
+                "user": "Alice",
+                "ts": "2023-05-01T10:00:00Z",
+                "text": "Alice proposed adopting GCP Kubernetes.",
+            },
+            {
+                "id": "api-fail-2",
+                "source": "slack",
+                "channel": "#platform",
+                "user": "Bob",
+                "ts": "2023-05-02T10:00:00Z",
+                "text": "Bob raised concerns about IAM permissions.",
+            },
+        ],
+        "source_dataset": "api_failure_test",
+        "use_llm_extraction": False,
+    }
+
+    def _fail_second(record_dict, **kwargs):
+        if record_dict.get("id") == "api-fail-2":
+            raise RuntimeError("transient API extraction fault")
+        return real_extract(record_dict, **kwargs)
+
+    monkeypatch.setattr(ingestion_service, "extract_structured_record", _fail_second)
+    r1 = client.post("/api/ingest/records", json=batch_payload)
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["records_received"] == 2
+    assert d1["records_valid"] == 1
+    assert d1["records_loaded"] == 1
+    assert d1["records_failed"] == 1
+    assert len(d1["errors"]) == 1
+    assert "api-ok-1" in services.graph_store.get_seen_id_hashes()
+    assert "api-fail-2" not in services.graph_store.get_seen_id_hashes()
+
+    # Retry via the same endpoint completes only the previously failed record
+    monkeypatch.setattr(ingestion_service, "extract_structured_record", real_extract)
+    r2 = client.post("/api/ingest/records", json=batch_payload)
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["records_valid"] == 1
+    assert d2["records_duplicates"] == 1
+    assert d2["records_failed"] == 0
+    assert "api-fail-2" in services.graph_store.get_seen_id_hashes()
+
+    history = client.get("/api/ingest/history")
+    assert history.status_code == 200
+    assert len(history.json()["runs"]) == 2
+
+    # Verify FastAPI lifespan startup recovers interrupted processing from a previous runtime
+    interrupted_rec = {
+        "id": "api-startup-recover-3",
+        "source": "jira",
+        "source_name": "Jira",
+        "original_ref": "OPS-300",
+        "synthetic": True,
+        "timestamp": "2023-05-03T10:00:00Z",
+        "text": "Maya approved SOC2 migration readiness.",
+        "author": "Maya",
+        "content_hash": "hash-recover-api-3",
+        "metadata": {},
+    }
+    services.graph_store.stage_pending_records(
+        [interrupted_rec],
+        run_id="run-crash",
+        dataset_name="crash",
+        runtime_id="rt-crashed-startup",
+    )
+    services.graph_store.begin_record_ingestion(
+        interrupted_rec,
+        run_id="run-crash",
+        dataset_name="crash",
+        runtime_id="rt-crashed-startup",
+    )
+    app_restart = create_app()
+    restarted_services = ServiceContainer(
+        graph_store=GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path)),
+        conversations=ConversationStore(tmp_path),
+        ollama_manager=OllamaClientManager(),
+        connector_manager=ConnectorManager(storage_dir=str(tmp_path)),
+    )
+    app_restart.state.services = restarted_services
+    app_restart.dependency_overrides[get_services] = lambda: restarted_services
+    with TestClient(app_restart):
+        assert "api-startup-recover-3" in restarted_services.graph_store.get_seen_id_hashes()
+        st3 = restarted_services.graph_store.get_ingestion_state("api-startup-recover-3")
+        assert st3 is not None
+        assert st3["status"] == "completed"

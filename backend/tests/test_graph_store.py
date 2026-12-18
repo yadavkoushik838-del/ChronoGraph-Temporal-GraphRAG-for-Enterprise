@@ -303,3 +303,172 @@ def test_neo4j_get_node_neighborhood_returns_neighbors(tmp_path):
     assert len(detail["neighbors"]) == 2
     assert {n["id"] for n in detail["neighbors"]} == {"Person:bob", "Technology:gcp"}
     store.close()
+
+
+def test_neo4j_staged_lifecycle_single_tx_and_completed_filter(tmp_path):
+    class _LifecycleSession(_FakeSession):
+        def __init__(self, calls_log, exec_calls, state_store, fail_write=False):
+            super().__init__(calls_log)
+            self.exec_calls = exec_calls
+            self.state_store = state_store
+            self.fail_write = fail_write
+
+        def execute_write(self, fn, *args, **kwargs):
+            self.exec_calls.append(fn.__name__)
+            if self.fail_write:
+                raise RuntimeError("simulated Neo4j tx failure")
+            return fn(self, *args, **kwargs)
+
+        def run(self, query, **params):
+            self.calls_log.append((query, params))
+            if "WHERE coalesce(s.ingestion_status, 'completed') = 'completed'" in query and "RETURN s.id AS id" in query:
+                return _FakeResult(
+                    [
+                        {"id": sid, "content_hash": s.get("content_hash", "")}
+                        for sid, s in self.state_store["sources"].items()
+                        if s.get("ingestion_status", "completed") == "completed"
+                    ]
+                )
+            if "OPTIONAL MATCH (s:Source {id: $source_id})" in query and "st.status AS st_status" in query:
+                sid = params["source_id"]
+                src = self.state_store["sources"].get(sid)
+                st = self.state_store["states"].get(sid)
+                return _FakeResult(
+                    [
+                        {
+                            "src_completed": src is not None and src.get("ingestion_status", "completed") == "completed",
+                            "prev_hash": (src or {}).get("content_hash", ""),
+                            "st_status": (st or {}).get("status"),
+                            "st_hash": (st or {}).get("content_hash", ""),
+                            "attempt_count": (st or {}).get("attempt_count", 0),
+                            "st_run_id": (st or {}).get("run_id", ""),
+                            "st_dataset_name": (st or {}).get("dataset_name", ""),
+                            "st_runtime_id": (st or {}).get("runtime_id", ""),
+                            "started_at": (st or {}).get("started_at"),
+                            "completed_at": (st or {}).get("completed_at"),
+                        }
+                    ]
+                )
+            if "MERGE (st:IngestionState {source_id: row.source_id})" in query:
+                for row in params["rows"]:
+                    sid = row["source_id"]
+                    prev = self.state_store["states"].get(sid, {})
+                    self.state_store["states"][sid] = {
+                        "source_id": sid,
+                        "content_hash": row["content_hash"],
+                        "status": "pending",
+                        "attempt_count": prev.get("attempt_count", 0),
+                        "payload_json": row["payload_json"],
+                    }
+                return _FakeResult([])
+            if "MERGE (st:IngestionState {source_id: $source_id})" in query and "SET st.content_hash = $content_hash" in query:
+                sid = params["source_id"]
+                self.state_store["states"][sid] = {
+                    "source_id": sid,
+                    "content_hash": params["content_hash"],
+                    "status": "processing",
+                    "attempt_count": params["attempt_count"],
+                    "payload_json": params["payload_json"],
+                    "runtime_id": params["runtime_id"],
+                }
+                return _FakeResult([])
+            if "SET st.content_hash =" in query and "st.status = 'failed'" in query:
+                sid = params["source_id"]
+                prev = self.state_store["states"].get(sid, {})
+                failed_state = {
+                    "source_id": sid,
+                    "content_hash": params["content_hash"],
+                    "status": "failed",
+                    "run_id": params["run_id"],
+                    "dataset_name": params["dataset_name"],
+                    "runtime_id": params["runtime_id"],
+                    "attempt_count": max(1, prev.get("attempt_count", 0)),
+                    "last_error": params["error"],
+                    "payload_json": params["payload_json"] or prev.get("payload_json"),
+                    "updated_at": params["now"],
+                    "started_at": prev.get("started_at") or params["now"],
+                    "completed_at": None,
+                }
+                self.state_store["states"][sid] = failed_state
+                return _FakeResult([failed_state])
+            if "MERGE (s:Source {id: $source_id})" in query:
+                sid = params["source_id"]
+                self.state_store["sources"][sid] = {
+                    "id": sid,
+                    "content_hash": params["content_hash"],
+                    "ingestion_status": "completed" if params["mark_completed"] else "pending",
+                }
+                return _FakeResult([])
+            if "OPTIONAL MATCH (st:IngestionState {source_id: $source_id})" in query and "SET st.status = 'completed'" in query:
+                sid = params["source_id"]
+                if sid in self.state_store["states"]:
+                    self.state_store["states"][sid]["status"] = "completed"
+                    self.state_store["states"][sid]["payload_json"] = None
+                return _FakeResult([])
+            return _FakeResult([])
+
+    class _LifecycleDriver(_FakeDriver):
+        def __init__(self):
+            super().__init__()
+            self.exec_calls = []
+            self.fail_next = False
+            self.state_store = {"sources": {}, "states": {}}
+
+        def session(self):
+            return _LifecycleSession(
+                self.calls,
+                self.exec_calls,
+                self.state_store,
+                fail_write=self.fail_next,
+            )
+
+    driver = _LifecycleDriver()
+    store = GraphStore(storage_dir=str(tmp_path), driver=driver)
+    rec = {
+        "id": "neo4j-stage-1",
+        "source": "slack",
+        "source_name": "Slack",
+        "original_ref": "neo4j-stage-1",
+        "synthetic": False,
+        "timestamp": "2023-05-01T10:00:00Z",
+        "text": "Alice proposed adopting GCP Kubernetes.",
+        "author": "Alice",
+        "team": "Platform",
+        "content_hash": "hash-neo4j-1",
+        "metadata": {},
+    }
+
+    store.stage_pending_records([rec], run_id="run-n1", dataset_name="neo4j_test", runtime_id="rt-1")
+    should, is_upd, st = store.begin_record_ingestion(
+        rec, run_id="run-n1", dataset_name="neo4j_test", runtime_id="rt-1"
+    )
+    assert should is True
+    assert is_upd is False
+    assert st["status"] == "processing"
+    # Before commit, get_seen_id_hashes() does not include neo4j-stage-1
+    assert "neo4j-stage-1" not in store.get_seen_id_hashes()
+
+    # Simulate failure before write_extraction -> mark_record_failed does NOT create :Source
+    failed = store.mark_record_failed(
+        "neo4j-stage-1",
+        content_hash="hash-neo4j-1",
+        run_id="run-n1",
+        dataset_name="neo4j_test",
+        error="extract failure",
+        payload=rec,
+        runtime_id="rt-1",
+    )
+    assert failed["status"] == "failed"
+    assert "neo4j-stage-1" not in driver.state_store["sources"]
+
+    # Retry succeeds and commits :Source + completion state atomically inside _tx_write_extraction
+    should2, _, _ = store.begin_record_ingestion(
+        rec, run_id="run-n2", dataset_name="neo4j_test", runtime_id="rt-1"
+    )
+    assert should2 is True
+    extraction = extract_structured_record(rec, mode="heuristic")
+    assert store.write_extraction(extraction, source_record=rec, mark_completed=True) is True
+    assert store.get_seen_id_hashes() == {"neo4j-stage-1": "hash-neo4j-1"}
+    assert driver.state_store["states"]["neo4j-stage-1"]["status"] == "completed"
+    assert driver.state_store["states"]["neo4j-stage-1"]["payload_json"] is None
+    store.close()

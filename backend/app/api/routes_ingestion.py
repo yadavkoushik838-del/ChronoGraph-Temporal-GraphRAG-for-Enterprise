@@ -43,7 +43,7 @@ def ingest_sample(
         extraction_mode=effective_mode,
         allow_overwrite=force_reingest,
     )
-    return IngestResponse(**{k: v for k, v in res.items() if k != "batch"})
+    return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
 
 @router.post(
@@ -65,7 +65,7 @@ def ingest_records(
         extraction_mode=mode,
         allow_content_updates=True,
     )
-    return IngestResponse(**{k: v for k, v in res.items() if k != "batch"})
+    return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
 
 @router.post(
@@ -104,7 +104,7 @@ async def ingest_upload(
         extraction_mode=extraction_mode,
         allow_content_updates=True,
     )
-    return IngestResponse(**{k: v for k, v in res.items() if k != "batch"})
+    return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
 
 @router.get("/ingest/history")

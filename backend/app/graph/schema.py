@@ -40,8 +40,10 @@ ALLOWED_RELATION_TYPES: frozenset[str] = frozenset(
 
 SCHEMA_STATEMENTS: list[str] = [
     "CREATE CONSTRAINT source_id_unique IF NOT EXISTS FOR (s:Source) REQUIRE s.id IS UNIQUE",
+    "CREATE CONSTRAINT ingestion_state_id_unique IF NOT EXISTS FOR (st:IngestionState) REQUIRE st.source_id IS UNIQUE",
     "CREATE CONSTRAINT entity_key_unique IF NOT EXISTS FOR (e:Entity) REQUIRE e.canonical_key IS UNIQUE",
     "CREATE CONSTRAINT timestamp_iso_unique IF NOT EXISTS FOR (t:Timestamp) REQUIRE t.iso_date IS UNIQUE",
+    "CREATE INDEX ingestion_state_status_idx IF NOT EXISTS FOR (st:IngestionState) ON (st.status)",
     "CREATE INDEX entity_name_idx IF NOT EXISTS FOR (e:Entity) ON (e.name)",
     "CREATE INDEX entity_type_idx IF NOT EXISTS FOR (e:Entity) ON (e.entity_type)",
     "CREATE INDEX source_timestamp_idx IF NOT EXISTS FOR (s:Source) ON (s.timestamp)",

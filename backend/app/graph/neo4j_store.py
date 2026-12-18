@@ -140,12 +140,12 @@ class GraphStore:
 
     def get_seen_id_hashes(self) -> dict[str, str]:
         if not self.available:
-            return {
-                sid: str(s.get("content_hash") or "")
-                for sid, s in self.local_store.sources.items()
-                if sid
-            }
-        query = "MATCH (s:Source) RETURN s.id AS id, coalesce(s.content_hash, '') AS content_hash"
+            return self.local_store.get_seen_id_hashes()
+        query = (
+            "MATCH (s:Source) "
+            "WHERE coalesce(s.ingestion_status, 'completed') = 'completed' "
+            "RETURN s.id AS id, coalesce(s.content_hash, '') AS content_hash"
+        )
         with self.driver.session() as session:
             rows = list(session.run(query))
         return {
@@ -157,6 +157,417 @@ class GraphStore:
     def get_seen_keys(self) -> tuple[set[str], set[str]]:
         id_hashes = self.get_seen_id_hashes()
         return set(id_hashes.keys()), {h for h in id_hashes.values() if h}
+
+    @staticmethod
+    def _parse_payload_json(payload_json: Any) -> dict[str, Any] | None:
+        if isinstance(payload_json, dict):
+            return payload_json
+        if not isinstance(payload_json, str) or not payload_json.strip():
+            return None
+        try:
+            parsed = json.loads(payload_json)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    def _row_to_ingestion_state(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "source_id": str(row.get("source_id") or ""),
+            "content_hash": str(row.get("content_hash") or ""),
+            "status": str(row.get("status") or "pending"),
+            "run_id": str(row.get("run_id") or ""),
+            "dataset_name": str(row.get("dataset_name") or ""),
+            "runtime_id": str(row.get("runtime_id") or ""),
+            "attempt_count": int(row.get("attempt_count") or 0),
+            "last_error": row.get("last_error"),
+            "payload": self._parse_payload_json(row.get("payload_json")),
+            "updated_at": row.get("updated_at"),
+            "started_at": row.get("started_at"),
+            "completed_at": row.get("completed_at"),
+        }
+
+    def get_ingestion_state(self, source_id: str) -> dict[str, Any] | None:
+        if not self.available:
+            return self.local_store.get_ingestion_state(source_id)
+        query = """
+        MATCH (st:IngestionState {source_id: $source_id})
+        RETURN st.source_id AS source_id,
+               coalesce(st.content_hash, '') AS content_hash,
+               coalesce(st.status, 'pending') AS status,
+               coalesce(st.run_id, '') AS run_id,
+               coalesce(st.dataset_name, '') AS dataset_name,
+               coalesce(st.runtime_id, '') AS runtime_id,
+               coalesce(st.attempt_count, 0) AS attempt_count,
+               st.last_error AS last_error,
+               st.payload_json AS payload_json,
+               st.updated_at AS updated_at,
+               st.started_at AS started_at,
+               st.completed_at AS completed_at
+        """
+        with self.driver.session() as session:
+            result = session.run(query, source_id=source_id)
+            row = result.single() if hasattr(result, "single") else None
+        if not row:
+            return None
+        return self._row_to_ingestion_state(dict(row))
+
+    def stage_pending_records(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        run_id: str,
+        dataset_name: str,
+        runtime_id: str = "",
+        allow_overwrite: bool = False,
+    ) -> None:
+        if not records:
+            return
+        if not self.available:
+            self.local_store.stage_pending_records(
+                records,
+                run_id=run_id,
+                dataset_name=dataset_name,
+                runtime_id=runtime_id,
+                allow_overwrite=allow_overwrite,
+            )
+            return
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = [
+            {
+                "source_id": str(rec["id"]),
+                "content_hash": str(rec.get("content_hash") or ""),
+                "payload_json": json.dumps(rec, ensure_ascii=False),
+            }
+            for rec in records
+        ]
+        query = """
+        UNWIND $rows AS row
+        OPTIONAL MATCH (s:Source {id: row.source_id})
+        WITH row, (
+            s IS NOT NULL
+            AND coalesce(s.ingestion_status, 'completed') = 'completed'
+            AND coalesce(s.content_hash, '') = row.content_hash
+        ) AS already_completed
+        WHERE NOT already_completed OR $allow_overwrite
+        MERGE (st:IngestionState {source_id: row.source_id})
+        ON CREATE SET st.attempt_count = 0, st.status = 'pending'
+        SET st.status = CASE
+                WHEN st.status = 'processing'
+                     AND coalesce(st.content_hash, '') = row.content_hash
+                     AND coalesce(st.runtime_id, '') = $runtime_id
+                THEN st.status
+                ELSE 'pending'
+            END,
+            st.content_hash = row.content_hash,
+            st.run_id = $run_id,
+            st.dataset_name = $dataset_name,
+            st.runtime_id = CASE
+                WHEN st.status = 'processing'
+                     AND coalesce(st.content_hash, '') = row.content_hash
+                     AND coalesce(st.runtime_id, '') = $runtime_id
+                THEN st.runtime_id
+                ELSE $runtime_id
+            END,
+            st.payload_json = row.payload_json,
+            st.updated_at = $now
+        """
+        with self.driver.session() as session:
+            self._execute_write(
+                session,
+                lambda tx: tx.run(
+                    query,
+                    rows=rows,
+                    run_id=run_id,
+                    dataset_name=dataset_name,
+                    runtime_id=runtime_id,
+                    allow_overwrite=allow_overwrite,
+                    now=now,
+                ),
+            )
+
+    @staticmethod
+    def _tx_begin_record_ingestion(
+        tx: Any,
+        record: dict[str, Any],
+        *,
+        run_id: str,
+        dataset_name: str,
+        runtime_id: str,
+        allow_overwrite: bool,
+        allow_content_updates: bool,
+        now: str,
+    ) -> tuple[bool, bool, dict[str, Any] | None]:
+        sid = str(record["id"])
+        rec_hash = str(record.get("content_hash") or "")
+        check_res = tx.run(
+            """
+            OPTIONAL MATCH (s:Source {id: $source_id})
+            OPTIONAL MATCH (st:IngestionState {source_id: $source_id})
+            RETURN s IS NOT NULL AND coalesce(s.ingestion_status, 'completed') = 'completed' AS src_completed,
+                   coalesce(s.content_hash, '') AS prev_hash,
+                   st.status AS st_status,
+                   coalesce(st.content_hash, '') AS st_hash,
+                   coalesce(st.attempt_count, 0) AS attempt_count,
+                   st.run_id AS st_run_id,
+                   st.dataset_name AS st_dataset_name,
+                   st.runtime_id AS st_runtime_id,
+                   st.started_at AS started_at,
+                   st.completed_at AS completed_at
+            """,
+            source_id=sid,
+        )
+        row_obj = check_res.single() if hasattr(check_res, "single") else None
+        row = dict(row_obj) if row_obj else {}
+        src_completed = bool(row.get("src_completed"))
+        prev_hash = str(row.get("prev_hash") or "")
+
+        if src_completed and not allow_overwrite:
+            if prev_hash == rec_hash or not allow_content_updates:
+                st_status = row.get("st_status")
+                if st_status is not None and st_status != "completed" and prev_hash == rec_hash:
+                    tx.run(
+                        """
+                        MATCH (st:IngestionState {source_id: $source_id})
+                        SET st.status = 'completed',
+                            st.payload_json = null,
+                            st.last_error = null,
+                            st.updated_at = $now,
+                            st.completed_at = coalesce(st.completed_at, $now)
+                        """,
+                        source_id=sid,
+                        now=now,
+                    )
+                    st_status = "completed"
+                existing_state = (
+                    {
+                        "source_id": sid,
+                        "content_hash": str(row.get("st_hash") or prev_hash),
+                        "status": str(st_status),
+                        "run_id": str(row.get("st_run_id") or ""),
+                        "dataset_name": str(row.get("st_dataset_name") or ""),
+                        "runtime_id": str(row.get("st_runtime_id") or ""),
+                        "attempt_count": int(row.get("attempt_count") or 0),
+                        "last_error": None,
+                        "payload": None,
+                        "updated_at": now,
+                        "started_at": row.get("started_at"),
+                        "completed_at": row.get("completed_at"),
+                    }
+                    if st_status is not None
+                    else None
+                )
+                return False, False, existing_state
+
+        attempt_count = int(row.get("attempt_count") or 0) + 1
+        payload_json = json.dumps(record, ensure_ascii=False)
+        tx.run(
+            """
+            MERGE (st:IngestionState {source_id: $source_id})
+            SET st.content_hash = $content_hash,
+                st.status = 'processing',
+                st.run_id = $run_id,
+                st.dataset_name = $dataset_name,
+                st.runtime_id = $runtime_id,
+                st.attempt_count = $attempt_count,
+                st.last_error = null,
+                st.payload_json = $payload_json,
+                st.updated_at = $now,
+                st.started_at = $now,
+                st.completed_at = $completed_at
+            """,
+            source_id=sid,
+            content_hash=rec_hash,
+            run_id=run_id,
+            dataset_name=dataset_name,
+            runtime_id=runtime_id,
+            attempt_count=attempt_count,
+            payload_json=payload_json,
+            now=now,
+            completed_at=row.get("completed_at"),
+        )
+        new_state = {
+            "source_id": sid,
+            "content_hash": rec_hash,
+            "status": "processing",
+            "run_id": run_id,
+            "dataset_name": dataset_name,
+            "runtime_id": runtime_id,
+            "attempt_count": attempt_count,
+            "last_error": None,
+            "payload": dict(record),
+            "updated_at": now,
+            "started_at": now,
+            "completed_at": row.get("completed_at"),
+        }
+        return True, src_completed, new_state
+
+    def begin_record_ingestion(
+        self,
+        record: dict[str, Any],
+        *,
+        run_id: str,
+        dataset_name: str,
+        runtime_id: str = "",
+        allow_overwrite: bool = False,
+        allow_content_updates: bool = False,
+    ) -> tuple[bool, bool, dict[str, Any] | None]:
+        if not self.available:
+            return self.local_store.begin_record_ingestion(
+                record,
+                run_id=run_id,
+                dataset_name=dataset_name,
+                runtime_id=runtime_id,
+                allow_overwrite=allow_overwrite,
+                allow_content_updates=allow_content_updates,
+            )
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.driver.session() as session:
+            return self._execute_write(
+                session,
+                self._tx_begin_record_ingestion,
+                record,
+                run_id=run_id,
+                dataset_name=dataset_name,
+                runtime_id=runtime_id,
+                allow_overwrite=allow_overwrite,
+                allow_content_updates=allow_content_updates,
+                now=now,
+            )
+
+    def mark_record_failed(
+        self,
+        source_id: str,
+        *,
+        content_hash: str,
+        run_id: str,
+        dataset_name: str,
+        error: str,
+        payload: dict[str, Any] | None = None,
+        runtime_id: str = "",
+    ) -> dict[str, Any]:
+        if not self.available:
+            return self.local_store.mark_record_failed(
+                source_id,
+                content_hash=content_hash,
+                run_id=run_id,
+                dataset_name=dataset_name,
+                error=error,
+                payload=payload,
+                runtime_id=runtime_id,
+            )
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload_json = json.dumps(payload, ensure_ascii=False) if payload is not None else None
+        query = """
+        MERGE (st:IngestionState {source_id: $source_id})
+        SET st.content_hash = CASE WHEN $content_hash <> '' THEN $content_hash ELSE coalesce(st.content_hash, '') END,
+            st.status = 'failed',
+            st.run_id = $run_id,
+            st.dataset_name = CASE WHEN $dataset_name <> '' THEN $dataset_name ELSE coalesce(st.dataset_name, '') END,
+            st.runtime_id = $runtime_id,
+            st.attempt_count = CASE
+                WHEN coalesce(st.attempt_count, 0) < 1 THEN 1
+                ELSE st.attempt_count
+            END,
+            st.last_error = $error,
+            st.payload_json = coalesce($payload_json, st.payload_json),
+            st.updated_at = $now,
+            st.started_at = coalesce(st.started_at, $now)
+        RETURN st.source_id AS source_id,
+               coalesce(st.content_hash, '') AS content_hash,
+               coalesce(st.status, 'failed') AS status,
+               coalesce(st.run_id, '') AS run_id,
+               coalesce(st.dataset_name, '') AS dataset_name,
+               coalesce(st.runtime_id, '') AS runtime_id,
+               coalesce(st.attempt_count, 1) AS attempt_count,
+               st.last_error AS last_error,
+               st.payload_json AS payload_json,
+               st.updated_at AS updated_at,
+               st.started_at AS started_at,
+               st.completed_at AS completed_at
+        """
+
+        def _tx_fail(tx: Any) -> dict[str, Any]:
+            res = tx.run(
+                query,
+                source_id=source_id,
+                content_hash=content_hash,
+                run_id=run_id,
+                dataset_name=dataset_name,
+                runtime_id=runtime_id,
+                error=error[:1000],
+                payload_json=payload_json,
+                now=now,
+            )
+            row = res.single() if hasattr(res, "single") else None
+            if row:
+                return self._row_to_ingestion_state(dict(row))
+            return {
+                "source_id": source_id,
+                "content_hash": content_hash,
+                "status": "failed",
+                "run_id": run_id,
+                "dataset_name": dataset_name,
+                "runtime_id": runtime_id,
+                "attempt_count": 1,
+                "last_error": error[:1000],
+                "payload": payload,
+                "updated_at": now,
+                "started_at": now,
+                "completed_at": None,
+            }
+
+        with self.driver.session() as session:
+            return self._execute_write(session, _tx_fail)
+
+    def list_incomplete_ingestion_states(
+        self,
+        *,
+        exclude_runtime_id: str | None = None,
+        include_failed: bool = True,
+        max_attempts: int = 3,
+    ) -> list[dict[str, Any]]:
+        if not self.available:
+            return self.local_store.list_incomplete_ingestion_states(
+                exclude_runtime_id=exclude_runtime_id,
+                include_failed=include_failed,
+                max_attempts=max_attempts,
+            )
+        query = """
+        MATCH (st:IngestionState)
+        WHERE coalesce(st.status, 'pending') <> 'completed'
+          AND st.payload_json IS NOT NULL
+          AND ($include_failed OR st.status <> 'failed')
+          AND ($exclude_runtime_id IS NULL OR coalesce(st.status, '') <> 'processing' OR coalesce(st.runtime_id, '') <> $exclude_runtime_id)
+          AND coalesce(st.attempt_count, 0) < $max_attempts
+        RETURN st.source_id AS source_id,
+               coalesce(st.content_hash, '') AS content_hash,
+               coalesce(st.status, 'pending') AS status,
+               coalesce(st.run_id, '') AS run_id,
+               coalesce(st.dataset_name, '') AS dataset_name,
+               coalesce(st.runtime_id, '') AS runtime_id,
+               coalesce(st.attempt_count, 0) AS attempt_count,
+               st.last_error AS last_error,
+               st.payload_json AS payload_json,
+               st.updated_at AS updated_at,
+               st.started_at AS started_at,
+               st.completed_at AS completed_at
+        ORDER BY st.updated_at ASC
+        """
+        with self.driver.session() as session:
+            rows = list(
+                session.run(
+                    query,
+                    include_failed=include_failed,
+                    exclude_runtime_id=exclude_runtime_id,
+                    max_attempts=max_attempts,
+                )
+            )
+        states: list[dict[str, Any]] = []
+        for row in rows:
+            parsed = self._row_to_ingestion_state(dict(row))
+            if parsed.get("payload"):
+                states.append(parsed)
+        return states
 
     def record_ingestion_run(self, run_summary: dict[str, Any]) -> None:
         if not self.available:
@@ -236,6 +647,7 @@ class GraphStore:
             s.team = $team,
             s.title = $title,
             s.content_hash = $content_hash,
+            s.ingestion_status = coalesce($ingestion_status, 'completed'),
             s.ingested_at = $ingested_at,
             s.metadata_json = $metadata_json
         MERGE (t:Timestamp {iso_date: substring($timestamp, 0, 10)})
@@ -253,6 +665,7 @@ class GraphStore:
             "team": record.get("team"),
             "title": record.get("title"),
             "content_hash": record.get("content_hash", ""),
+            "ingestion_status": record.get("ingestion_status", "completed"),
             "ingested_at": ingested_at,
             "metadata_json": json.dumps(record.get("metadata", {})),
         }
@@ -265,31 +678,58 @@ class GraphStore:
         extraction: ExtractionResult,
         ingested_at: str,
         replace_source_edges: bool,
+        source_record: dict[str, Any] | None = None,
+        mark_completed: bool = True,
     ) -> None:
         tx.run(
             """
             MERGE (s:Source {id: $source_id})
             SET s.type = $source_type,
-                s.source_name = coalesce(s.source_name, $source_type),
-                s.original_ref = coalesce(s.original_ref, $source_id),
+                s.source_name = CASE WHEN $has_source_record THEN $source_name ELSE coalesce(s.source_name, $source_type) END,
+                s.original_ref = CASE WHEN $has_source_record THEN $original_ref ELSE coalesce(s.original_ref, $source_id) END,
+                s.synthetic = CASE WHEN $has_source_record THEN $synthetic ELSE coalesce(s.synthetic, false) END,
                 s.timestamp = datetime($timestamp),
                 s.timestamp_str = $timestamp,
                 s.text = $text,
+                s.author = CASE WHEN $has_source_record THEN $author ELSE s.author END,
+                s.team = CASE WHEN $has_source_record THEN $team ELSE s.team END,
+                s.title = CASE WHEN $has_source_record THEN $title ELSE s.title END,
+                s.content_hash = CASE WHEN $has_source_record THEN $content_hash ELSE coalesce(s.content_hash, '') END,
+                s.metadata_json = CASE WHEN $has_source_record THEN $metadata_json ELSE coalesce(s.metadata_json, '{}') END,
                 s.summary = $summary,
                 s.extraction_mode = $extraction_mode,
                 s.model_used = $model_used,
-                s.ingested_at = coalesce(s.ingested_at, $ingested_at)
+                s.ingestion_status = CASE WHEN $mark_completed THEN 'completed' ELSE coalesce(s.ingestion_status, 'pending') END,
+                s.ingested_at = CASE WHEN $has_source_record THEN $ingested_at ELSE coalesce(s.ingested_at, $ingested_at) END
             MERGE (ts:Timestamp {iso_date: $iso_date})
             MERGE (s)-[:OCCURRED_AT]->(ts)
             """,
             source_id=extraction.source_id,
             source_type=extraction.source_type,
+            has_source_record=source_record is not None,
+            source_name=(
+                source_record.get("source_name", str(source_record.get("source", extraction.source_type)).upper())
+                if source_record is not None
+                else extraction.source_type.upper()
+            ),
+            original_ref=(
+                source_record.get("original_ref", extraction.source_id)
+                if source_record is not None
+                else extraction.source_id
+            ),
+            synthetic=bool(source_record.get("synthetic", False)) if source_record is not None else False,
             timestamp=extraction.timestamp,
             iso_date=extraction.timestamp[:10] if extraction.timestamp else "1970-01-01",
             text=extraction.text,
+            author=source_record.get("author") if source_record is not None else None,
+            team=source_record.get("team") if source_record is not None else None,
+            title=source_record.get("title") if source_record is not None else None,
+            content_hash=str(source_record.get("content_hash") or "") if source_record is not None else "",
+            metadata_json=json.dumps(source_record.get("metadata", {})) if source_record is not None else "{}",
             summary=extraction.summary,
             extraction_mode=extraction.extraction_mode,
             model_used=extraction.model_used,
+            mark_completed=mark_completed,
             ingested_at=ingested_at,
         )
 
@@ -397,16 +837,41 @@ class GraphStore:
                 timestamp=extraction.timestamp,
             )
 
+        if mark_completed:
+            tx.run(
+                """
+                OPTIONAL MATCH (st:IngestionState {source_id: $source_id})
+                WITH st WHERE st IS NOT NULL
+                SET st.status = 'completed',
+                    st.content_hash = CASE WHEN $content_hash <> '' THEN $content_hash ELSE coalesce(st.content_hash, '') END,
+                    st.last_error = null,
+                    st.payload_json = null,
+                    st.updated_at = $ingested_at,
+                    st.completed_at = $ingested_at
+                """,
+                source_id=extraction.source_id,
+                content_hash=(
+                    str(source_record.get("content_hash") or "")
+                    if source_record is not None
+                    else ""
+                ),
+                ingested_at=ingested_at,
+            )
+
     def write_extraction(
         self,
         extraction: ExtractionResult,
         *,
+        source_record: dict[str, Any] | None = None,
         replace_source_edges: bool = False,
+        mark_completed: bool = True,
     ) -> bool:
         if not self.available:
             self.local_store.write_extraction(
                 extraction,
+                source_record=source_record,
                 replace_source_edges=replace_source_edges,
+                mark_completed=mark_completed,
             )
             return False
 
@@ -418,6 +883,8 @@ class GraphStore:
                 extraction,
                 ingested_at,
                 replace_source_edges,
+                source_record,
+                mark_completed,
             )
         return True
 

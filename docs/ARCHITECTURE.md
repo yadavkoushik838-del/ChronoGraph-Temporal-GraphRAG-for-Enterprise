@@ -24,9 +24,11 @@ Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datas
         ▼
 [Module 3: Neo4j 5 Temporal Knowledge Graph]
   - Parameterized Cypher with allowlisted Labels & Relationship Types
-  - Transactional batched `UNWIND` writes via `execute_write` and stale-edge replacement on content updates
+  - Failure-safe staged ingestion (:IngestionState pending -> processing -> completed / failed)
+  - Single-transaction execute_write finalization of :Source metadata, entities, relationships, and completion state
+  - Transactional batched `UNWIND` writes with stale-edge replacement on content updates & bounded crash recovery
   - Valid-time (`valid_from`), `first_seen`/`last_seen`, provenance & `:Timestamp` links
-  - In-Memory / JSON Demo Graph fallback when Neo4j is offline (`demo_mode: true`; disk mirror skipped when Neo4j is active)
+  - Thread-safe In-Memory / JSON Demo Graph fallback when Neo4j is offline (`demo_mode: true`; disk mirror skipped when Neo4j is active)
         │
         ▼
 [Module 4 & 9: Temporal GraphRAG & Summarization Engine]
@@ -39,7 +41,8 @@ Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datas
         ▼
 [FastAPI Application Services & Modular Routers]
   - `create_app()` + `lifespan()` DI via `app.state.services` (`ServiceContainer`)
-  - Shared `ingestion_service` & `investigation_service` powering REST routes & Airflow DAG tasks
+  - Shared `ingestion_service` (per-source concurrency locking, failure-safe persistence, bounded crash recovery) & `investigation_service` powering REST routes & Airflow DAG tasks
+  - `ConnectorManager` cursor safety (never advances target or summary cursors past failed records)
         │
         ▼
 [Next.js + Tailwind + React Flow Enterprise UI]

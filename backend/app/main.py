@@ -11,6 +11,7 @@ from app.api import routes_graph, routes_health, routes_ingestion, routes_query
 from app.config import settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
 from app.services.container import build_services, validate_runtime_security
+from app.services.ingestion_service import recover_incomplete_ingestions
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("chronograph.api")
@@ -23,6 +24,21 @@ async def lifespan(application: FastAPI):
     if services is None:
         services = build_services()
         application.state.services = services
+    try:
+        recovery = recover_incomplete_ingestions(
+            graph_store=services.graph_store,
+            ollama_manager=services.ollama_manager,
+            include_failed=False,
+        )
+        if recovery.get("recovered_attempted"):
+            logger.info(
+                "Startup ingestion recovery: attempted=%s succeeded=%s failed=%s",
+                recovery.get("recovered_attempted"),
+                recovery.get("recovered_succeeded"),
+                recovery.get("recovered_failed"),
+            )
+    except Exception as exc:
+        logger.warning("Startup ingestion recovery skipped due to error: %s", type(exc).__name__)
     services.ollama_manager.warm_up_async()
     try:
         yield

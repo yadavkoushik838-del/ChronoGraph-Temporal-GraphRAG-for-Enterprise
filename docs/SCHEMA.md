@@ -2,7 +2,8 @@
 
 ## Node Labels
 
-- `:Source` — Original ingested record (`id`, `type`, `source_name`, `original_ref`, `synthetic`, `timestamp`, `timestamp_str`, `text`, `author`, `team`, `title`, `content_hash`, `ingested_at`, `metadata_json`)
+- `:Source` — Original ingested record (`id`, `type`, `source_name`, `original_ref`, `synthetic`, `timestamp`, `timestamp_str`, `text`, `author`, `team`, `title`, `content_hash`, `ingestion_status`, `ingested_at`, `metadata_json`)
+- `:IngestionState` — Durable per-record ingestion lifecycle checkpoint (`source_id`, `content_hash`, `status`, `run_id`, `dataset_name`, `runtime_id`, `attempt_count`, `last_error`, `payload_json`, `updated_at`, `started_at`, `completed_at`)
 - `:Timestamp` — Calendar date bucket (`iso_date` e.g. `2023-01-12`)
 - `:IngestionRun` — Ingestion audit trail (`run_id`, `dataset_name`, `records_valid`, `records_duplicates`, `records_failed`, `entities_extracted`, `relationships_extracted`, `extraction_mode`, `completed_at`)
 - `:Entity` — Base label on all extracted entities (`canonical_key`, `name`, `entity_type`, `first_seen`, `last_seen`, `confidence`) combined with one allowlisted semantic label:
@@ -22,10 +23,12 @@
 CREATE CONSTRAINT source_id_unique IF NOT EXISTS FOR (s:Source) REQUIRE s.id IS UNIQUE;
 CREATE CONSTRAINT entity_key_unique IF NOT EXISTS FOR (e:Entity) REQUIRE e.canonical_key IS UNIQUE;
 CREATE CONSTRAINT timestamp_iso_unique IF NOT EXISTS FOR (t:Timestamp) REQUIRE t.iso_date IS UNIQUE;
+CREATE CONSTRAINT ingestion_state_id_unique IF NOT EXISTS FOR (st:IngestionState) REQUIRE st.source_id IS UNIQUE;
 CREATE INDEX entity_name_idx IF NOT EXISTS FOR (e:Entity) ON (e.name);
 CREATE INDEX entity_type_idx IF NOT EXISTS FOR (e:Entity) ON (e.entity_type);
 CREATE INDEX source_timestamp_idx IF NOT EXISTS FOR (s:Source) ON (s.timestamp);
 CREATE INDEX source_type_idx IF NOT EXISTS FOR (s:Source) ON (s.type);
+CREATE INDEX ingestion_state_status_idx IF NOT EXISTS FOR (st:IngestionState) ON (st.status);
 ```
 
 ## Relationship Types
@@ -55,7 +58,8 @@ Every relationship between `:Entity` nodes stores temporal & provenance properti
 
 ## Transactional Persistence & Storage Semantics
 
-- **Batched `execute_write` Writes**: When Neo4j 5 is connected (`GraphStore.available == True`), ingestion writes `:Source`, `:Timestamp`, `:Entity` (grouped by allowlisted label), and relationships (grouped by `(relation_type, from_label, to_label)`) via parameterized `UNWIND $rows AS row` queries inside managed write transactions (`session.execute_write`).
-- **Content-Hash Upserts & Edge Replacement**: During connector or update-aware re-ingestion (`replace_source_edges=True`), existing relationships tagged with an updated `source_id` are removed transactionally before inserting the newly extracted relationships.
-- **No Eager Disk Mirroring in Neo4j Mode**: `graph_state.json` writes are bypassed while Neo4j is active, avoiding split-brain analytics and unnecessary disk churn while preserving JSON/NetworkX fallback storage when Neo4j is offline.
+- **Batched `execute_write` Writes**: When Neo4j 5 is connected (`GraphStore.available == True`), ingestion writes `:Source`, `:Timestamp`, `:Entity` (grouped by allowlisted label), relationships (grouped by `(relation_type, from_label, to_label)`), and `:IngestionState` completion together inside a single managed write transaction (`session.execute_write`) via parameterized `UNWIND $rows AS row` queries.
+- **Failure-Safe Staged Ingestion Lifecycle**: Before LLM/heuristic extraction runs, candidates are staged on `:IngestionState` (`pending` -> `processing`) without mutating `:Source`. Only after extraction succeeds does the write transaction persist `:Source` (`ingestion_status = 'completed'`, `content_hash`) alongside graph nodes/edges and clear `payload_json`. Failures transition `:IngestionState` to `'failed'` with the normalized payload retained for bounded retry, and deduplication checks (`get_seen_id_hashes`) consider only completed sources (`coalesce(s.ingestion_status, 'completed') = 'completed'`).
+- **Content-Hash Upserts & Edge Replacement**: During connector or update-aware re-ingestion (`replace_source_edges=True`), existing relationships tagged with an updated `source_id` are removed transactionally before inserting the newly extracted relationships. Failed content updates leave previously committed `:Source` hashes and graph edges intact.
+- **No Eager Disk Mirroring in Neo4j Mode**: `graph_state.json` writes are bypassed while Neo4j is active, avoiding split-brain analytics and unnecessary disk churn while preserving thread-safe JSON/NetworkX fallback storage (`threading.RLock`, snapshot rollback on error, atomic temp-file replacement) when Neo4j is offline.
 - **Neighbor Hydration**: `get_node_neighborhood` executes a parameterized neighbor query to return full `neighbors` node summaries alongside incident relationships and supporting source records.

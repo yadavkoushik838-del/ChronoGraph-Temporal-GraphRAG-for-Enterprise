@@ -82,12 +82,22 @@ def task_validate_and_normalize(graph_store: Any = None, **context) -> dict[str,
     owns_store = graph_store is None
     store = graph_store or GraphStore()
     try:
-        seen_ids, seen_hashes = store.get_seen_keys()
+        if hasattr(store, "get_seen_id_hashes"):
+            seen_id_hashes = store.get_seen_id_hashes()
+            seen_ids = set(seen_id_hashes.keys())
+            seen_hashes = {h for h in seen_id_hashes.values() if h}
+        else:
+            seen_ids, seen_hashes = store.get_seen_keys()
+            seen_id_hashes = {}
     finally:
         if owns_store:
             store.close()
 
-    pipeline = IngestionPipeline(existing_ids=seen_ids, existing_hashes=seen_hashes)
+    pipeline = IngestionPipeline(
+        existing_ids=seen_ids,
+        existing_hashes=seen_hashes,
+        existing_id_hashes=seen_id_hashes,
+    )
     batch = pipeline.process_batch(
         raw_records,
         dataset_name="airflow_synthetic_sample_sync",
@@ -104,8 +114,10 @@ def task_validate_and_normalize(graph_store: Any = None, **context) -> dict[str,
         "dataset_name": batch.dataset_name,
         "records_received": batch.records_received,
         "records_valid": batch.records_valid,
+        "records_updated": getattr(batch, "records_updated", 0),
         "records_duplicates": batch.records_duplicates,
         "records_failed": batch.records_failed,
+        "updated_record_ids": list(getattr(batch, "updated_record_ids", [])),
         "started_at": batch.started_at,
         "completed_at": batch.completed_at,
         "records": [record.model_dump() for record in batch.normalized_records],
@@ -144,21 +156,27 @@ def task_extract_and_load_graph(
             started_at=payload.get("started_at", ""),
             completed_at=payload.get("completed_at", ""),
             extraction_mode=extraction_mode,
+            updated_record_ids=set(payload.get("updated_record_ids", [])),
         )
+        if persisted.get("records_failed", 0) > 0:
+            raise RuntimeError(
+                f"ChronoGraph persistence failed for {persisted['records_failed']} record(s): "
+                f"{persisted.get('processing_errors') or []}"
+            )
         stored_count = persisted["stored_in_neo4j"]
         entities_count = persisted["entities_extracted"]
         relationships_count = persisted["relationships_extracted"]
         logger.info(
             "Completed graph persistence: processed=%d neo4j_stored=%d entities=%d relationships=%d",
-            len(normalized),
+            persisted.get("records_valid", len(normalized)),
             stored_count,
             entities_count,
             relationships_count,
         )
 
         return {
-            "processed": len(normalized),
-            "duplicates_skipped": payload.get("records_duplicates", 0),
+            "processed": persisted.get("records_valid", len(normalized)),
+            "duplicates_skipped": persisted.get("records_duplicates", payload.get("records_duplicates", 0)),
             "stored_in_neo4j": stored_count,
             "entities_extracted": entities_count,
             "relationships_extracted": relationships_count,
@@ -178,6 +196,7 @@ def task_sync_configured_connectors(graph_store: Any = None, **context) -> dict[
     store = graph_store or GraphStore()
     manager = ConnectorManager()
     results: dict[str, Any] = {}
+    failures: list[str] = []
     try:
         for provider, connector in manager.connectors.items():
             if not connector.is_configured():
@@ -185,10 +204,16 @@ def task_sync_configured_connectors(graph_store: Any = None, **context) -> dict[
                 results[provider] = {"skipped": True, "reason": "not_configured"}
                 continue
             try:
-                results[provider] = manager.sync_connector(provider, graph_store=store)
+                sync_res = manager.sync_connector(provider, graph_store=store)
+                results[provider] = sync_res
+                if sync_res.get("records_failed", 0) > 0:
+                    failures.append(f"{provider}: {sync_res['records_failed']} failed record(s)")
             except Exception as exc:
-                logger.warning("Connector %s sync encountered error: %s", provider, exc)
+                logger.error("Connector %s sync encountered error: %s", provider, exc)
                 results[provider] = {"error": str(exc)}
+                failures.append(f"{provider}: {exc}")
+        if failures:
+            raise RuntimeError("Connector sync failures: " + "; ".join(failures))
         return results
     finally:
         if owns_store:

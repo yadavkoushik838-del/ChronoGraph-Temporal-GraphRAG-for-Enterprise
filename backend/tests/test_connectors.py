@@ -636,3 +636,97 @@ def test_live_slack_connector_auth():
 def test_live_jira_connector_auth():
     res = JiraConnector().test_connection()
     assert res["ok"] is True
+
+
+def test_connector_cursors_do_not_advance_past_failed_records(tmp_path, monkeypatch):
+    from app.services import ingestion_service
+
+    class _MultiRepoGitHubStub:
+        configured_repos = ["acme/alpha", "acme/beta"]
+
+        def fetch_with_target_cursors(self, *, since=None, targets=None, limit=100, target_cursors=None):
+            records = [
+                {
+                    "id": "github-acme-alpha-pr-1",
+                    "source": "github",
+                    "kind": "pull_request",
+                    "repository": "acme/alpha",
+                    "number": 1,
+                    "title": "Alpha failing PR",
+                    "body": "Alice proposed Kubernetes rollout for alpha.",
+                    "author": "Alice",
+                    "timestamp": "2024-03-01T10:00:00Z",
+                    "synthetic": False,
+                },
+                {
+                    "id": "github-acme-beta-pr-2",
+                    "source": "github",
+                    "kind": "pull_request",
+                    "repository": "acme/beta",
+                    "number": 2,
+                    "title": "Beta succeeding PR",
+                    "body": "Bob implemented GCP PubSub for beta.",
+                    "author": "Bob",
+                    "timestamp": "2024-03-02T10:00:00Z",
+                    "synthetic": False,
+                },
+            ]
+            return (
+                records,
+                "2024-03-02T10:00:00Z",
+                {
+                    "acme/alpha": "2024-03-01T10:00:00Z",
+                    "acme/beta": "2024-03-02T10:00:00Z",
+                },
+                [],
+            )
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    mgr = ConnectorManager(storage_dir=str(tmp_path))
+    mgr.connectors["github"] = _MultiRepoGitHubStub()  # type: ignore[assignment]
+    mgr.state_store.update(
+        "github",
+        {
+            "cursor": "2024-02-01T00:00:00Z",
+            "target_cursors": {
+                "acme/alpha": "2024-02-01T00:00:00Z",
+                "acme/beta": "2024-02-01T00:00:00Z",
+            },
+        },
+    )
+
+    real_extract = ingestion_service.extract_structured_record
+
+    def _fail_alpha_only(record_dict, **kwargs):
+        if record_dict.get("id") == "github-acme-alpha-pr-1":
+            raise RuntimeError("transient LLM parse failure on alpha")
+        return real_extract(record_dict, **kwargs)
+
+    monkeypatch.setattr(ingestion_service, "extract_structured_record", _fail_alpha_only)
+
+    sync1 = mgr.sync_connector("github", graph_store=store, extraction_mode="heuristic")
+    assert sync1["records_valid"] == 1
+    assert sync1["records_failed"] == 1
+    # Beta succeeded cleanly so its target cursor advances; Alpha failed so BOTH Alpha and summary cursors stay put
+    assert sync1["target_cursors_after"]["acme/beta"] == "2024-03-02T10:00:00Z"
+    assert sync1["target_cursors_after"]["acme/alpha"] == "2024-02-01T00:00:00Z"
+    assert sync1["cursor_after"] == "2024-02-01T00:00:00Z"
+    saved_after_fail = mgr.state_store.get("github")
+    assert saved_after_fail["target_cursors"]["acme/alpha"] == "2024-02-01T00:00:00Z"
+    assert saved_after_fail["last_error"] is not None
+    assert "github-acme-alpha-pr-1" not in store.get_seen_id_hashes()
+    assert "github-acme-beta-pr-2" in store.get_seen_id_hashes()
+
+    # Now recover extraction; retrying retries only Alpha, skips Beta as duplicate, and advances all cursors
+    monkeypatch.setattr(ingestion_service, "extract_structured_record", real_extract)
+    sync2 = mgr.sync_connector("github", graph_store=store, extraction_mode="heuristic")
+    assert sync2["records_valid"] == 1
+    assert sync2["records_duplicates"] == 1
+    assert sync2["records_failed"] == 0
+    assert sync2["target_cursors_after"] == {
+        "acme/alpha": "2024-03-01T10:00:00Z",
+        "acme/beta": "2024-03-02T10:00:00Z",
+    }
+    assert sync2["cursor_after"] == "2024-03-02T10:00:00Z"
+    assert mgr.state_store.get("github")["last_error"] is None
+    assert "github-acme-alpha-pr-1" in store.get_seen_id_hashes()

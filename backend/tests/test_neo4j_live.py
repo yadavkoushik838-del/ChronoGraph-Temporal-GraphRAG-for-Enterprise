@@ -89,3 +89,97 @@ def test_live_neo4j_persistence_restart_and_temporal_queries(tmp_path):
         assert acq_retrieval["evidence"] == []
     finally:
         store2.close()
+
+
+@pytest.mark.skipif(
+    not NEO4J_LIVE,
+    reason="Live Neo4j 5 Bolt endpoint is not reachable in this environment.",
+)
+def test_live_neo4j_failure_safe_lifecycle_and_recovery(tmp_path, monkeypatch):
+    import uuid
+    from app.services import ingestion_service
+
+    store = GraphStore(storage_dir=str(tmp_path / "live_lifecycle"))
+    assert store.available is True
+    uid = uuid.uuid4().hex[:8]
+    sid = f"live-safe-{uid}"
+    sid_recover = f"live-recover-{uid}"
+    real_extract = ingestion_service.extract_structured_record
+
+    try:
+        rec = {
+            "id": sid,
+            "source": "slack",
+            "channel": "#platform",
+            "user": "Alice",
+            "ts": "2023-09-01T12:00:00Z",
+            "text": f"Alice proposed testing live Neo4j failure safety {uid}.",
+        }
+
+        monkeypatch.setattr(
+            ingestion_service,
+            "extract_structured_record",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("simulated live extract error")),
+        )
+        res_fail = ingestion_service.ingest_records_batch(
+            [rec],
+            graph_store=store,
+            dataset_name="live_failure_safe",
+            extraction_mode="heuristic",
+        )
+        assert res_fail["records_failed"] == 1
+        assert sid not in store.get_seen_id_hashes()
+        st_fail = store.get_ingestion_state(sid)
+        assert st_fail is not None and st_fail["status"] == "failed"
+
+        monkeypatch.setattr(ingestion_service, "extract_structured_record", real_extract)
+        res_retry = ingestion_service.ingest_records_batch(
+            [rec],
+            graph_store=store,
+            dataset_name="live_failure_safe",
+            extraction_mode="heuristic",
+        )
+        assert res_retry["records_valid"] == 1
+        assert res_retry["records_failed"] == 0
+        assert sid in store.get_seen_id_hashes()
+        st_done = store.get_ingestion_state(sid)
+        assert st_done is not None and st_done["status"] == "completed"
+
+        rec_recover = {
+            "id": sid_recover,
+            "source": "jira",
+            "source_name": "Jira",
+            "original_ref": sid_recover,
+            "synthetic": True,
+            "timestamp": "2023-09-02T12:00:00Z",
+            "text": f"Bob approved live recovery for {uid}.",
+            "author": "Bob",
+            "content_hash": f"hash-{uid}",
+            "metadata": {},
+        }
+        store.begin_record_ingestion(
+            rec_recover,
+            run_id=f"run-{uid}",
+            dataset_name="live_recover",
+            runtime_id="rt-crashed-live",
+        )
+        assert sid_recover not in store.get_seen_id_hashes()
+        recovery = ingestion_service.recover_incomplete_ingestions(
+            graph_store=store,
+            include_failed=False,
+            extraction_mode="heuristic",
+        )
+        assert recovery["recovered_succeeded"] >= 1
+        assert sid_recover in store.get_seen_id_hashes()
+    finally:
+        # Clean up only temporary synthetic test nodes created by this test
+        with store.driver.session() as session:
+            session.run(
+                "MATCH (s:Source) WHERE s.id IN $ids DETACH DELETE s",
+                ids=[sid, sid_recover],
+            )
+            session.run(
+                "MATCH (st:IngestionState) WHERE st.source_id IN $ids DETACH DELETE st",
+                ids=[sid, sid_recover],
+            )
+        store.close()
