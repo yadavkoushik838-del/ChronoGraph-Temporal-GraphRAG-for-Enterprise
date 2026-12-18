@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -9,6 +11,9 @@ from app.connectors.github import GitHubConnector
 from app.connectors.jira import JiraConnector
 from app.connectors.slack import SlackConnector
 from app.extraction.ollama_client import OllamaClientManager
+from app.observability import MetricsRegistry, redact_secrets
+
+logger = logging.getLogger("chronograph.connectors")
 
 
 def _resolve_record_targets(
@@ -104,13 +109,26 @@ class ConnectorManager:
         targets: list[str] | None = None,
         limit: int = 100,
         extraction_mode: str | None = None,
+        metrics: MetricsRegistry | None = None,
     ) -> dict[str, Any]:
+        started_perf = time.monotonic()
         conn = self.get_connector(provider)
         saved_state = self.state_store.get(provider)
         saved_target_cursors: dict[str, str] = dict(saved_state.get("target_cursors") or {})
         legacy_cursor = saved_state.get("cursor") if not saved_target_cursors else None
         effective_since = since if since is not None else legacy_cursor
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        logger.info(
+            "Starting connector sync provider=%s targets_count=%d limit=%d",
+            provider,
+            len(targets or []),
+            limit,
+            extra={
+                "event": "connector.sync.started",
+                "context": {"provider": provider, "targets_count": len(targets or []), "limit": limit},
+            },
+        )
 
         try:
             raw_records, next_cursor, next_target_cursors, warnings = conn.fetch_with_target_cursors(
@@ -120,9 +138,32 @@ class ConnectorManager:
                 target_cursors=None if since is not None else saved_target_cursors,
             )
         except ConnectorError as exc:
+            duration_sec = time.monotonic() - started_perf
+            safe_err = redact_secrets(str(exc))
             self.state_store.update(
                 provider,
-                {"last_error": str(exc), "last_attempt_at": now_utc},
+                {"last_error": safe_err, "last_attempt_at": now_utc},
+            )
+            if metrics:
+                metrics.record_connector_sync(
+                    provider=provider,
+                    outcome="error",
+                    duration_seconds=duration_sec,
+                    failed_targets=1,
+                )
+            logger.warning(
+                "Connector sync failed provider=%s duration_ms=%.1f error=%s",
+                provider,
+                duration_sec * 1000.0,
+                safe_err,
+                extra={
+                    "event": "connector.sync.failed",
+                    "context": {
+                        "provider": provider,
+                        "duration_ms": round(duration_sec * 1000.0, 2),
+                        "error_type": type(exc).__name__,
+                    },
+                },
             )
             raise
 
@@ -135,6 +176,7 @@ class ConnectorManager:
             dataset_name=f"connector_{provider}",
             extraction_mode=extraction_mode,
             allow_content_updates=True,
+            metrics=metrics,
         )
 
         failed_entries = list(res.get("failed_records") or [])
@@ -247,7 +289,38 @@ class ConnectorManager:
         for entry in failed_entries:
             t_keys = _resolve_record_targets(provider, entry, raw_records)
             label = t_keys[0] if t_keys else "__global__"
-            target_errors.setdefault(label, str(entry.get("reason") or "ingestion failure"))
+            target_errors.setdefault(label, redact_secrets(str(entry.get("reason") or "ingestion failure")))
+
+        duration_sec = time.monotonic() - started_perf
+        outcome = "partial_failure" if (has_any_failures or target_errors) else "success"
+        if metrics:
+            metrics.record_connector_sync(
+                provider=provider,
+                outcome=outcome,
+                duration_seconds=duration_sec,
+                failed_targets=len(target_errors),
+            )
+        logger.info(
+            "Connector sync completed provider=%s outcome=%s fetched=%d valid=%d failed=%d duration_ms=%.1f",
+            provider,
+            outcome,
+            len(raw_records),
+            res["records_valid"],
+            res["records_failed"],
+            duration_sec * 1000.0,
+            extra={
+                "event": "connector.sync.completed",
+                "context": {
+                    "provider": provider,
+                    "run_id": res["run_id"],
+                    "outcome": outcome,
+                    "records_fetched": len(raw_records),
+                    "records_valid": res["records_valid"],
+                    "records_failed": res["records_failed"],
+                    "duration_ms": round(duration_sec * 1000.0, 2),
+                },
+            },
+        )
 
         return {
             "provider": provider,

@@ -155,6 +155,7 @@ class QueryResponse(BaseModel):
     llm_available: bool = False
     synthesis_mode: str = "heuristic"
     note: str = ""
+    correlation_id: str | None = None
 
 
 class IngestRecordsRequest(BaseModel):
@@ -177,6 +178,7 @@ class IngestResponse(BaseModel):
     extraction_mode: str
     demo_mode: bool
     errors: list[dict[str, Any]] = Field(default_factory=list)
+    correlation_id: str | None = None
 
 
 class SummarizeRequest(BaseModel):
@@ -197,6 +199,7 @@ class SummarizeResponse(BaseModel):
     citations: list[CitationDetail] = Field(default_factory=list)
     subgraph: SubgraphDTO = Field(default_factory=SubgraphDTO)
     synthesis_mode: str = "heuristic"
+    correlation_id: str | None = None
 
 
 class SettingsUpdateRequest(BaseModel):

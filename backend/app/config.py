@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Literal
 
@@ -55,6 +56,11 @@ class Settings(BaseSettings):
     extraction_mode: Literal["auto", "ollama", "heuristic"] = Field(default="auto")
     synthesis_mode: Literal["auto", "ollama", "heuristic"] = Field(default="auto")
 
+    log_level: str = Field(default="INFO")
+    log_format: Literal["json", "text"] = Field(default="json")
+    readiness_probe_timeout_seconds: float = Field(default=2.5, ge=0.2, le=30.0)
+    shutdown_timeout_seconds: float = Field(default=5.0, ge=0.5, le=60.0)
+
     cors_origins_raw: str = Field(
         default="http://localhost:3000,http://127.0.0.1:3000",
         validation_alias="CORS_ORIGINS",
@@ -86,31 +92,54 @@ class Settings(BaseSettings):
         return origins or ["http://localhost:3000"]
 
     def public_summary(self) -> dict:
-        return {
-            "app_name": self.app_name,
-            "app_version": self.app_version,
-            "app_env": self.app_env,
-            "neo4j_uri": self.neo4j_uri,
-            "neo4j_username": self.neo4j_username,
-            "neo4j_password_configured": bool(self.neo4j_password),
-            "ollama_base_url": self.ollama_base_url,
-            "ollama_model": self.ollama_model,
-            "ollama_timeout_seconds": self.ollama_timeout_seconds,
-            "extraction_mode": self.extraction_mode,
-            "synthesis_mode": self.synthesis_mode,
-            "cors_origins": self.cors_origins,
-            "api_auth_enabled": bool(self.chronograph_api_key.strip()),
-            "rate_limit_requests_per_minute": self.rate_limit_requests_per_minute,
-            "connectors": {
-                "slack_configured": bool(self.slack_bot_token.strip()),
-                "github_configured": bool(self.github_token.strip()),
-                "jira_configured": bool(self.jira_base_url.strip() and self.jira_api_token.strip()),
-            },
-            "data_dir": self.data_dir,
-        }
+        with settings_lock:
+            return {
+                "app_name": self.app_name,
+                "app_version": self.app_version,
+                "app_env": self.app_env,
+                "neo4j_uri": self.neo4j_uri,
+                "neo4j_username": self.neo4j_username,
+                "neo4j_password_configured": bool(self.neo4j_password),
+                "ollama_base_url": self.ollama_base_url,
+                "ollama_model": self.ollama_model,
+                "ollama_timeout_seconds": self.ollama_timeout_seconds,
+                "extraction_mode": self.extraction_mode,
+                "synthesis_mode": self.synthesis_mode,
+                "log_level": self.log_level,
+                "log_format": self.log_format,
+                "readiness_probe_timeout_seconds": self.readiness_probe_timeout_seconds,
+                "shutdown_timeout_seconds": self.shutdown_timeout_seconds,
+                "cors_origins": self.cors_origins,
+                "api_auth_enabled": bool(self.chronograph_api_key.strip()),
+                "rate_limit_requests_per_minute": self.rate_limit_requests_per_minute,
+                "connectors": {
+                    "slack_configured": bool(self.slack_bot_token.strip()),
+                    "github_configured": bool(self.github_token.strip()),
+                    "jira_configured": bool(self.jira_base_url.strip() and self.jira_api_token.strip()),
+                },
+                "data_dir": self.data_dir,
+            }
 
 
+settings_lock = threading.RLock()
 settings = Settings()
+
+
+def update_runtime_settings(
+    *,
+    ollama_model: str | None = None,
+    extraction_mode: Literal["auto", "ollama", "heuristic"] | None = None,
+    synthesis_mode: Literal["auto", "ollama", "heuristic"] | None = None,
+) -> Settings:
+    """Thread-safe atomic update for mutable runtime AI settings."""
+    with settings_lock:
+        if ollama_model:
+            settings.ollama_model = ollama_model
+        if extraction_mode:
+            settings.extraction_mode = extraction_mode
+        if synthesis_mode:
+            settings.synthesis_mode = synthesis_mode
+        return settings
 
 # Backwards-compatible module exports
 NEO4J_URI = settings.neo4j_uri

@@ -18,6 +18,7 @@ from app.ingestion.normalizer import (
     try_parse_utc_datetime,
     utc_sort_key,
 )
+from app.observability import write_json_atomic
 
 
 class LocalGraphStore:
@@ -35,24 +36,24 @@ class LocalGraphStore:
         self._load_state()
 
     def _load_state(self) -> None:
-        if not self.state_file or not self.state_file.exists():
-            return
-        try:
-            data = json.loads(self.state_file.read_text(encoding="utf-8"))
-            self.sources = data.get("sources", {})
-            self.entities = data.get("entities", {})
-            self.relationships = data.get("relationships", {})
-            self.ingestion_runs = data.get("ingestion_runs", [])
-            self.recent_investigations = data.get("recent_investigations", [])
-            self.ingestion_states = data.get("ingestion_states", {})
-        except Exception:
-            pass
+        with self._lock:
+            if not self.state_file or not self.state_file.exists():
+                return
+            try:
+                data = json.loads(self.state_file.read_text(encoding="utf-8"))
+                self.sources = data.get("sources", {})
+                self.entities = data.get("entities", {})
+                self.relationships = data.get("relationships", {})
+                self.ingestion_runs = data.get("ingestion_runs", [])
+                self.recent_investigations = data.get("recent_investigations", [])
+                self.ingestion_states = data.get("ingestion_states", {})
+            except Exception:
+                pass
 
     def save_state(self) -> None:
         if not self.state_file:
             return
         with self._lock:
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "sources": self.sources,
                 "entities": self.entities,
@@ -61,9 +62,7 @@ class LocalGraphStore:
                 "recent_investigations": self.recent_investigations[-50:],
                 "ingestion_states": self.ingestion_states,
             }
-            tmp_path = self.state_file.with_name(f"{self.state_file.name}.tmp")
-            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp_path.replace(self.state_file)
+            write_json_atomic(self.state_file, payload, indent=2)
 
     def clear(self) -> None:
         with self._lock:
@@ -428,33 +427,34 @@ class LocalGraphStore:
         if "structured" in fact:
             extraction = ExtractionResult.model_validate(fact["structured"])
             return self.write_extraction(extraction)
-        sid = fact["source_id"]
-        self.sources[sid] = {
-            "source_id": sid,
-            "source_type": fact["source_type"],
-            "source_name": fact.get("source_name", fact["source_type"].upper()),
-            "original_ref": fact.get("original_ref", sid),
-            "timestamp": fact["timestamp"],
-            "text": fact["text"],
-            "entities": fact.get("entities", []),
-        }
-        for name in fact.get("entities", []):
-            key = make_canonical_key("Technology", name)
-            self.entities.setdefault(
-                key,
-                {
-                    "id": key,
-                    "name": name,
-                    "type": "Technology",
-                    "aliases": [],
-                    "confidence": 0.8,
-                    "source_ids": [sid],
-                    "first_seen": fact["timestamp"],
-                    "last_seen": fact["timestamp"],
-                },
-            )
-        self.save_state()
-        return True
+        with self._lock:
+            sid = fact["source_id"]
+            self.sources[sid] = {
+                "source_id": sid,
+                "source_type": fact["source_type"],
+                "source_name": fact.get("source_name", fact["source_type"].upper()),
+                "original_ref": fact.get("original_ref", sid),
+                "timestamp": fact["timestamp"],
+                "text": fact["text"],
+                "entities": fact.get("entities", []),
+            }
+            for name in fact.get("entities", []):
+                key = make_canonical_key("Technology", name)
+                self.entities.setdefault(
+                    key,
+                    {
+                        "id": key,
+                        "name": name,
+                        "type": "Technology",
+                        "aliases": [],
+                        "confidence": 0.8,
+                        "source_ids": [sid],
+                        "first_seen": fact["timestamp"],
+                        "last_seen": fact["timestamp"],
+                    },
+                )
+            self.save_state()
+            return True
 
     @staticmethod
     def _resolve_window(
@@ -479,6 +479,10 @@ class LocalGraphStore:
         return start_dt, end_dt, eff_start, eff_end
 
     def get_decision_anchors(self, *, as_of: str | None = None) -> list[dict[str, str]]:
+        with self._lock:
+            return self._get_decision_anchors_unlocked(as_of=as_of)
+
+    def _get_decision_anchors_unlocked(self, *, as_of: str | None = None) -> list[dict[str, str]]:
         norm_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
         cutoff_dt = try_parse_utc_datetime(norm_as_of) if norm_as_of else None
         anchors: list[dict[str, str]] = []
@@ -555,6 +559,25 @@ class LocalGraphStore:
         return stats
 
     def build_networkx_graph(
+        self,
+        entity_types: list[str] | None = None,
+        relation_types: list[str] | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        search: str | None = None,
+        as_of: str | None = None,
+    ) -> nx.MultiDiGraph:
+        with self._lock:
+            return self._build_networkx_graph_unlocked(
+                entity_types=entity_types,
+                relation_types=relation_types,
+                start_date=start_date,
+                end_date=end_date,
+                search=search,
+                as_of=as_of,
+            )
+
+    def _build_networkx_graph_unlocked(
         self,
         entity_types: list[str] | None = None,
         relation_types: list[str] | None = None,
@@ -658,6 +681,27 @@ class LocalGraphStore:
         limit: int = 120,
         as_of: str | None = None,
     ) -> dict[str, Any]:
+        with self._lock:
+            return self._get_graph_view_unlocked(
+                entity_types=entity_types,
+                relation_types=relation_types,
+                search=search,
+                start_date=start_date,
+                end_date=end_date,
+                limit=limit,
+                as_of=as_of,
+            )
+
+    def _get_graph_view_unlocked(
+        self,
+        entity_types: list[str] | None = None,
+        relation_types: list[str] | None = None,
+        search: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        limit: int = 120,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
         graph = self.build_networkx_graph(
             entity_types,
             relation_types,
@@ -716,6 +760,26 @@ class LocalGraphStore:
         return {"nodes": nodes, "edges": edges}
 
     def get_node_neighborhood(
+        self,
+        node_id: str,
+        limit: int = 40,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        as_of: str | None = None,
+        hops: int = 1,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            return self._get_node_neighborhood_unlocked(
+                node_id=node_id,
+                limit=limit,
+                start_date=start_date,
+                end_date=end_date,
+                as_of=as_of,
+                hops=hops,
+            )
+
+    def _get_node_neighborhood_unlocked(
         self,
         node_id: str,
         limit: int = 40,
@@ -814,6 +878,29 @@ class LocalGraphStore:
         }
 
     def search_temporal(
+        self,
+        entities: list[str] | None = None,
+        relation_types: list[str] | None = None,
+        terms: list[str] | None = None,
+        topic_terms: list[str] | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        source_types: list[str] | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self._search_temporal_unlocked(
+                entities=entities,
+                relation_types=relation_types,
+                terms=terms,
+                topic_terms=topic_terms,
+                start_date=start_date,
+                end_date=end_date,
+                source_types=source_types,
+                limit=limit,
+            )
+
+    def _search_temporal_unlocked(
         self,
         entities: list[str] | None = None,
         relation_types: list[str] | None = None,
@@ -1073,6 +1160,31 @@ class LocalGraphStore:
         limit: int = 100,
         as_of: str | None = None,
     ) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._get_timeline_unlocked(
+                start_date=start_date,
+                end_date=end_date,
+                person=person,
+                technology=technology,
+                event_type=event_type,
+                source_type=source_type,
+                search=search,
+                limit=limit,
+                as_of=as_of,
+            )
+
+    def _get_timeline_unlocked(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        person: str | None = None,
+        technology: str | None = None,
+        event_type: str | None = None,
+        source_type: str | None = None,
+        search: str | None = None,
+        limit: int = 100,
+        as_of: str | None = None,
+    ) -> list[dict[str, Any]]:
         start_dt, end_dt, _, _ = self._resolve_window(start_date, end_date, as_of)
         has_time_filter = start_dt is not None or end_dt is not None
         items: list[dict[str, Any]] = []
@@ -1161,7 +1273,29 @@ class LocalGraphStore:
         items.sort(key=lambda item: (utc_sort_key(item.get("timestamp")), str(item.get("source_id") or "")))
         return items[:limit]
 
+    def get_health_totals(self) -> dict[str, int]:
+        """Return lightweight store counts without computing community detection or histograms."""
+        with self._lock:
+            event_count = sum(
+                1
+                for ent in self.entities.values()
+                if ent.get("type") in {"Event", "Decision"}
+            )
+            synthetic_count = sum(1 for src in self.sources.values() if src.get("synthetic"))
+            return {
+                "source_records": len(self.sources),
+                "synthetic_records": synthetic_count,
+                "extracted_entities": len(self.entities),
+                "graph_relationships": len(self.relationships),
+                "historical_events": event_count or len(self.sources),
+                "communities": 0,
+            }
+
     def get_analytics(self) -> dict[str, Any]:
+        with self._lock:
+            return self._get_analytics_unlocked()
+
+    def _get_analytics_unlocked(self) -> dict[str, Any]:
         entity_by_type: dict[str, int] = {}
         for ent in self.entities.values():
             t = ent["type"]

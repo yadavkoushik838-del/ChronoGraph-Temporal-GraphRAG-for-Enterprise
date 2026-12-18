@@ -5,12 +5,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
-from app.api.deps import get_graph_store, get_ollama_manager
+from app.api.deps import get_graph_store, get_metrics, get_ollama_manager
 from app.config import settings
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.ingestion.loader import load_all_sample_records, load_sample_records
 from app.models import IngestRecordsRequest, IngestResponse
+from app.observability import MetricsRegistry
 from app.security import rate_limiter, require_api_key
 from app.services.ingestion_service import ingest_records_batch
 
@@ -32,6 +33,7 @@ def ingest_sample(
     force_reingest: bool = Query(default=False, description="Re-process records even if already ingested"),
     graph_store: GraphStore = Depends(get_graph_store),
     ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    metrics: MetricsRegistry = Depends(get_metrics),
 ) -> IngestResponse:
     records = load_all_sample_records() if include_all else load_sample_records()
     effective_mode = extraction_mode or settings.extraction_mode
@@ -42,6 +44,7 @@ def ingest_sample(
         dataset_name="sample_enterprise_corpus" if include_all else "sample_core_records",
         extraction_mode=effective_mode,
         allow_overwrite=force_reingest,
+        metrics=metrics,
     )
     return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
@@ -55,6 +58,7 @@ def ingest_records(
     request: IngestRecordsRequest,
     graph_store: GraphStore = Depends(get_graph_store),
     ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    metrics: MetricsRegistry = Depends(get_metrics),
 ) -> IngestResponse:
     mode = None if request.use_llm_extraction else "heuristic"
     res = ingest_records_batch(
@@ -64,6 +68,7 @@ def ingest_records(
         dataset_name=request.source_dataset,
         extraction_mode=mode,
         allow_content_updates=True,
+        metrics=metrics,
     )
     return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
@@ -78,6 +83,7 @@ async def ingest_upload(
     extraction_mode: str | None = Query(default=None),
     graph_store: GraphStore = Depends(get_graph_store),
     ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    metrics: MetricsRegistry = Depends(get_metrics),
 ) -> IngestResponse:
     if not file.filename or not file.filename.lower().endswith(".json"):
         raise HTTPException(status_code=400, detail="Only .json files are supported.")
@@ -103,6 +109,7 @@ async def ingest_upload(
         dataset_name=file.filename,
         extraction_mode=extraction_mode,
         allow_content_updates=True,
+        metrics=metrics,
     )
     return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 

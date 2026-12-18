@@ -4,11 +4,17 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.api.deps import get_conversation_store, get_graph_store, get_ollama_manager
+from app.api.deps import (
+    get_conversation_store,
+    get_graph_store,
+    get_metrics,
+    get_ollama_manager,
+)
 from app.conversations.store import ConversationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.models import QueryRequest, QueryResponse, SummarizeRequest, SummarizeResponse
+from app.observability import MetricsRegistry
 from app.security import rate_limiter, require_api_key
 from app.services.investigation_service import run_query, stream_query
 from app.summarization.summarizer import summarize_graph_scope
@@ -26,12 +32,14 @@ def query(
     graph_store: GraphStore = Depends(get_graph_store),
     conversations: ConversationStore = Depends(get_conversation_store),
     ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    metrics: MetricsRegistry = Depends(get_metrics),
 ) -> QueryResponse:
     return run_query(
         request,
         graph_store=graph_store,
         conversations=conversations,
         ollama_manager=ollama_manager,
+        metrics=metrics,
     )
 
 
@@ -41,12 +49,14 @@ def query_stream(
     graph_store: GraphStore = Depends(get_graph_store),
     conversations: ConversationStore = Depends(get_conversation_store),
     ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+    metrics: MetricsRegistry = Depends(get_metrics),
 ):
     return stream_query(
         request,
         graph_store=graph_store,
         conversations=conversations,
         ollama_manager=ollama_manager,
+        metrics=metrics,
     )
 
 

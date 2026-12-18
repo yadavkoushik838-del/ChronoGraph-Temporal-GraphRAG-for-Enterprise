@@ -6,6 +6,7 @@ from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
+from app.observability import MetricsRegistry
 from app.services.container import ServiceContainer, build_services, validate_runtime_security
 
 
@@ -39,3 +40,9 @@ def get_connector_manager(
     services: ServiceContainer = Depends(get_services),
 ) -> ConnectorManager:
     return services.connector_manager
+
+
+def get_metrics(
+    services: ServiceContainer = Depends(get_services),
+) -> MetricsRegistry:
+    return services.metrics

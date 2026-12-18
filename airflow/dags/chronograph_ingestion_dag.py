@@ -52,9 +52,12 @@ except ImportError:  # pragma: no cover - lightweight stub for non-Airflow test 
 
 
 def _on_task_failure(context: dict[str, Any]) -> None:
+    from app.observability import redact_secrets
+
     ti = context.get("ti")
     exc = context.get("exception")
-    logger.error("ChronoGraph Airflow task %s failed: %s", getattr(ti, "task_id", "unknown"), exc)
+    safe_exc = redact_secrets(str(exc)) if exc else "unknown"
+    logger.error("ChronoGraph Airflow task %s failed: %s", getattr(ti, "task_id", "unknown"), safe_exc)
 
 
 def task_load_sources(**context) -> list[dict[str, Any]]:
@@ -131,6 +134,7 @@ def task_extract_and_load_graph(
 ) -> dict[str, Any]:
     """Persist full source provenance/metadata and extracted temporal graph triples."""
     from app.graph.neo4j_store import GraphStore
+    from app.observability import correlation_context, redact_secrets
     from app.services.ingestion_service import persist_normalized_records
 
     ti = context.get("ti")
@@ -142,46 +146,48 @@ def task_extract_and_load_graph(
         if payload is None:
             payload = task_validate_and_normalize(graph_store=store)
 
-        normalized = payload.get("records", [])
-        persisted = persist_normalized_records(
-            normalized,
-            graph_store=store,
-            run_id=payload.get("run_id", "airflow-manual"),
-            dataset_name=payload.get("dataset_name", "airflow_synthetic_sample_sync"),
-            records_received=payload.get("records_received", len(normalized)),
-            records_valid=payload.get("records_valid", len(normalized)),
-            records_updated=payload.get("records_updated", 0),
-            records_duplicates=payload.get("records_duplicates", 0),
-            records_failed=payload.get("records_failed", 0),
-            started_at=payload.get("started_at", ""),
-            completed_at=payload.get("completed_at", ""),
-            extraction_mode=extraction_mode,
-            updated_record_ids=set(payload.get("updated_record_ids", [])),
-        )
-        if persisted.get("records_failed", 0) > 0:
-            raise RuntimeError(
-                f"ChronoGraph persistence failed for {persisted['records_failed']} record(s): "
-                f"{persisted.get('processing_errors') or []}"
+        run_id = payload.get("run_id", "airflow-manual")
+        with correlation_context(run_id):
+            normalized = payload.get("records", [])
+            persisted = persist_normalized_records(
+                normalized,
+                graph_store=store,
+                run_id=run_id,
+                dataset_name=payload.get("dataset_name", "airflow_synthetic_sample_sync"),
+                records_received=payload.get("records_received", len(normalized)),
+                records_valid=payload.get("records_valid", len(normalized)),
+                records_updated=payload.get("records_updated", 0),
+                records_duplicates=payload.get("records_duplicates", 0),
+                records_failed=payload.get("records_failed", 0),
+                started_at=payload.get("started_at", ""),
+                completed_at=payload.get("completed_at", ""),
+                extraction_mode=extraction_mode,
+                updated_record_ids=set(payload.get("updated_record_ids", [])),
             )
-        stored_count = persisted["stored_in_neo4j"]
-        entities_count = persisted["entities_extracted"]
-        relationships_count = persisted["relationships_extracted"]
-        logger.info(
-            "Completed graph persistence: processed=%d neo4j_stored=%d entities=%d relationships=%d",
-            persisted.get("records_valid", len(normalized)),
-            stored_count,
-            entities_count,
-            relationships_count,
-        )
+            if persisted.get("records_failed", 0) > 0:
+                raise RuntimeError(
+                    f"ChronoGraph persistence failed for {persisted['records_failed']} record(s): "
+                    f"{redact_secrets(str(persisted.get('processing_errors') or []))}"
+                )
+            stored_count = persisted["stored_in_neo4j"]
+            entities_count = persisted["entities_extracted"]
+            relationships_count = persisted["relationships_extracted"]
+            logger.info(
+                "Completed graph persistence: processed=%d neo4j_stored=%d entities=%d relationships=%d",
+                persisted.get("records_valid", len(normalized)),
+                stored_count,
+                entities_count,
+                relationships_count,
+            )
 
-        return {
-            "processed": persisted.get("records_valid", len(normalized)),
-            "duplicates_skipped": persisted.get("records_duplicates", payload.get("records_duplicates", 0)),
-            "stored_in_neo4j": stored_count,
-            "entities_extracted": entities_count,
-            "relationships_extracted": relationships_count,
-            "neo4j_available": store.available,
-        }
+            return {
+                "processed": persisted.get("records_valid", len(normalized)),
+                "duplicates_skipped": persisted.get("records_duplicates", payload.get("records_duplicates", 0)),
+                "stored_in_neo4j": stored_count,
+                "entities_extracted": entities_count,
+                "relationships_extracted": relationships_count,
+                "neo4j_available": store.available,
+            }
     finally:
         if owns_store:
             store.close()
@@ -191,6 +197,7 @@ def task_sync_configured_connectors(graph_store: Any = None, **context) -> dict[
     """Incrementally sync configured Slack, GitHub, and Jira connectors (no-op if unconfigured)."""
     from app.connectors.manager import ConnectorManager
     from app.graph.neo4j_store import GraphStore
+    from app.observability import correlation_context, redact_secrets
 
     owns_store = graph_store is None
     store = graph_store or GraphStore()
@@ -198,26 +205,28 @@ def task_sync_configured_connectors(graph_store: Any = None, **context) -> dict[
     results: dict[str, Any] = {}
     failures: list[str] = []
     try:
-        for provider, connector in manager.connectors.items():
-            if not connector.is_configured():
-                logger.info("Skipping %s connector sync: credentials not configured.", provider)
-                results[provider] = {"skipped": True, "reason": "not_configured"}
-                continue
-            try:
-                sync_res = manager.sync_connector(provider, graph_store=store)
-                results[provider] = sync_res
-                if sync_res.get("records_failed", 0) > 0 or sync_res.get("target_errors"):
-                    failures.append(
-                        f"{provider}: failed_records={sync_res.get('records_failed', 0)} "
-                        f"target_errors={sync_res.get('target_errors') or {}}"
-                    )
-            except Exception as exc:
-                logger.error("Connector %s sync encountered error: %s", provider, exc)
-                results[provider] = {"error": str(exc)}
-                failures.append(f"{provider}: {exc}")
-        if failures:
-            raise RuntimeError("Connector sync failures: " + "; ".join(failures))
-        return results
+        with correlation_context("airflow-connectors"):
+            for provider, connector in manager.connectors.items():
+                if not connector.is_configured():
+                    logger.info("Skipping %s connector sync: credentials not configured.", provider)
+                    results[provider] = {"skipped": True, "reason": "not_configured"}
+                    continue
+                try:
+                    sync_res = manager.sync_connector(provider, graph_store=store)
+                    results[provider] = sync_res
+                    if sync_res.get("records_failed", 0) > 0 or sync_res.get("target_errors"):
+                        failures.append(
+                            f"{provider}: failed_records={sync_res.get('records_failed', 0)} "
+                            f"target_errors={sync_res.get('target_errors') or {}}"
+                        )
+                except Exception as exc:
+                    safe_err = redact_secrets(str(exc))
+                    logger.error("Connector %s sync encountered error: %s", provider, safe_err)
+                    results[provider] = {"error": safe_err}
+                    failures.append(f"{provider}: {safe_err}")
+            if failures:
+                raise RuntimeError("Connector sync failures: " + "; ".join(failures))
+            return results
     finally:
         if owns_store:
             store.close()

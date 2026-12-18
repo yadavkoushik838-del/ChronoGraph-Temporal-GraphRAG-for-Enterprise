@@ -1,16 +1,25 @@
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import logging
+import time
 from typing import Any
 
 from fastapi.responses import StreamingResponse
 
-from app.config import settings
+from app.config import settings, settings_lock
 from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.models import ChatTurn, Evidence, QueryRequest, QueryResponse
+from app.observability import (
+    MetricsRegistry,
+    get_correlation_id,
+    redact_secrets,
+    sanitize_dependency_error,
+)
 from app.retrieval.temporal import retrieve_temporal_context
 from app.temporal_rag.answer import (
     build_citations,
@@ -19,82 +28,268 @@ from app.temporal_rag.answer import (
     synthesize_answer,
 )
 
+logger = logging.getLogger("chronograph.investigation")
+
+
+def _categorize_synthesis_mode(mode_label: str) -> str:
+    low = (mode_label or "").lower()
+    if low.startswith("ollama"):
+        return "ollama"
+    if "no_evidence" in low:
+        return "no_evidence"
+    return "heuristic_fallback"
+
+
+def _sanitize_public_connectors(
+    connector_statuses: list[dict[str, Any]],
+    *,
+    auth_enabled: bool,
+) -> list[dict[str, Any]]:
+    if auth_enabled:
+        return []
+    return [
+        {
+            "provider": item.get("provider"),
+            "configured": bool(item.get("configured")),
+            "last_sync_at": item.get("last_sync_at"),
+        }
+        for item in connector_statuses
+    ]
+
 
 def build_health_report(
     graph_store: GraphStore,
     ollama_manager: OllamaClientManager,
     connector_manager: ConnectorManager,
     *,
-    force_neo4j_probe: bool = False,
+    probe_dependencies: bool = False,
+    include_totals: bool = True,
+    probe_timeout: float | None = None,
+    shutting_down: bool = False,
+    metrics: MetricsRegistry | None = None,
+    force_neo4j_probe: bool | None = None,
 ) -> dict[str, Any]:
-    neo4j_status = graph_store.check_health(
-        attempt_reconnect=True,
-        min_retry_interval=0.0 if force_neo4j_probe else 10.0,
-    )
-    ollama_status = ollama_manager.check_health()
-    connector_statuses = connector_manager.list_statuses()
-    analytics = graph_store.get_analytics()
+    """Build separated, timeout-bounded, credential-sanitized liveness or readiness telemetry."""
+    probe = probe_dependencies if force_neo4j_probe is None else force_neo4j_probe
+    timeout_budget = max(0.1, float(probe_timeout or settings.readiness_probe_timeout_seconds))
 
-    neo4j_ok = bool(neo4j_status["available"])
-    ollama_ok = bool(ollama_status["available"])
-    ollama_ready = bool(ollama_status["ready"])
-    ready = bool(neo4j_ok and ollama_ready)
+    with settings_lock:
+        auth_enabled = bool(settings.chronograph_api_key.strip())
+        extraction_mode = settings.extraction_mode
+        synthesis_mode = settings.synthesis_mode
+        rate_limit_rpm = settings.rate_limit_requests_per_minute
+        app_version = settings.app_version
+        app_env = settings.app_env
+
+    ollama_required = (extraction_mode != "heuristic") or (synthesis_mode != "heuristic")
+    connector_statuses = connector_manager.list_statuses()
+    connectors_configured = {c["provider"]: bool(c["configured"]) for c in connector_statuses}
+    public_connectors = _sanitize_public_connectors(
+        connector_statuses,
+        auth_enabled=auth_enabled,
+    )
+
+    if shutting_down:
+        return {
+            "status": "shutting_down",
+            "probe_type": "readiness" if probe else "liveness",
+            "readiness_status": "shutting_down",
+            "ready": False,
+            "shutting_down": True,
+            "blockers": ["service_shutting_down"],
+            "warnings": [],
+            "backend": {
+                "available": True,
+                "version": app_version,
+                "env": app_env,
+                "api_auth_enabled": auth_enabled,
+                "rate_limit_requests_per_minute": rate_limit_rpm,
+            },
+            "neo4j_available": False,
+            "neo4j_error": None if auth_enabled else "Service is shutting down.",
+            "neo4j": {"available": False, "configured": bool((getattr(graph_store, "uri", "") or "").strip()), "mode": "demo_in_memory", "timed_out": False},
+            "demo_mode": True,
+            "storage_mode": "demo_in_memory",
+            "ollama_available": False,
+            "ollama_ready": False,
+            "ollama_required": ollama_required,
+            "ollama_model": None,
+            "ollama_models": [],
+            "ollama_error": None if auth_enabled else "Service is shutting down.",
+            "ollama": {
+                "available": False,
+                "ready": False,
+                "required": ollama_required,
+                "active_model": None,
+                "models": [],
+                "timed_out": False,
+            },
+            "connectors": public_connectors,
+            "connectors_configured": connectors_configured,
+            "extraction_mode": extraction_mode,
+            "synthesis_mode": synthesis_mode,
+            "totals": None,
+        }
+
+    neo4j_configured = bool((getattr(graph_store, "uri", "") or "").strip())
+    neo4j_timed_out = False
+    ollama_timed_out = False
+
+    def _probe_neo4j() -> dict[str, Any]:
+        if probe:
+            return graph_store.check_health(attempt_reconnect=True, min_retry_interval=0.0)
+        return graph_store.check_health(attempt_reconnect=False, min_retry_interval=10.0)
+
+    def _probe_ollama() -> dict[str, Any]:
+        if probe:
+            return ollama_manager.check_health(use_cache=False, probe_timeout=timeout_budget)
+        return ollama_manager.check_health(use_cache=True, probe_timeout=min(timeout_budget, 1.0))
+
+    # Run dependency checks concurrently and never use blocking context-manager shutdown on timeout.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="cg-health-probe")
+    neo4j_fut = executor.submit(_probe_neo4j)
+    ollama_fut = executor.submit(_probe_ollama)
+    try:
+        done, _ = concurrent.futures.wait(
+            [neo4j_fut, ollama_fut],
+            timeout=timeout_budget,
+        )
+        if neo4j_fut in done:
+            try:
+                neo4j_status = neo4j_fut.result()
+            except Exception as exc:
+                neo4j_status = {
+                    "available": False,
+                    "configured": neo4j_configured,
+                    "mode": "demo_in_memory",
+                    "error": redact_secrets(str(exc)) or type(exc).__name__,
+                }
+        else:
+            neo4j_timed_out = True
+            neo4j_fut.cancel()
+            if metrics:
+                metrics.record_background_task(task_type="health_probe", outcome="timeout")
+            neo4j_status = {
+                "available": False,
+                "configured": neo4j_configured,
+                "mode": "demo_in_memory",
+                "error": "Connection timed out.",
+            }
+
+        if ollama_fut in done:
+            try:
+                ollama_status = ollama_fut.result()
+            except Exception as exc:
+                ollama_status = {
+                    "available": False,
+                    "ready": False,
+                    "active_model": None,
+                    "models": [],
+                    "error": redact_secrets(str(exc)) or type(exc).__name__,
+                }
+        else:
+            ollama_timed_out = True
+            ollama_fut.cancel()
+            if metrics:
+                metrics.record_background_task(task_type="health_probe", outcome="timeout")
+            ollama_status = {
+                "available": False,
+                "ready": False,
+                "active_model": None,
+                "models": [],
+                "error": "Connection timed out.",
+            }
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    neo4j_ok = bool(neo4j_status.get("available"))
+    ollama_ok = bool(ollama_status.get("available"))
+    ollama_ready = bool(ollama_status.get("ready"))
+    ready = bool(neo4j_ok and (ollama_ready or not ollama_required))
 
     blockers: list[str] = []
-    if not neo4j_ok:
-        blockers.append("neo4j_unavailable")
-    if not ollama_ok:
-        blockers.append("ollama_unavailable")
-    elif not ollama_ready:
-        blockers.append("ollama_model_missing")
+    warnings: list[str] = []
+    if neo4j_timed_out:
+        blockers.append("neo4j_probe_timeout")
+    elif not neo4j_ok:
+        blockers.append("neo4j_unavailable" if neo4j_configured else "neo4j_not_configured")
 
-    auth_enabled = bool(settings.chronograph_api_key.strip())
-    public_neo4j = (
-        {"available": neo4j_ok, "mode": neo4j_status["mode"]}
-        if auth_enabled
-        else neo4j_status
-    )
-    public_ollama = (
-        {
-            "available": ollama_ok,
-            "ready": ollama_ready,
-            "active_model": ollama_status["active_model"],
-            "models": ollama_status["models"],
-        }
-        if auth_enabled
-        else ollama_status
-    )
+    if ollama_timed_out:
+        (blockers if ollama_required else warnings).append("ollama_probe_timeout")
+    elif not ollama_ok:
+        (blockers if ollama_required else warnings).append("ollama_unavailable")
+    elif not ollama_ready:
+        (blockers if ollama_required else warnings).append("ollama_model_missing")
+
+    # Fetch lightweight scalar counts only when requested (liveness/dashboard telemetry), never expensive analytics.
+    totals: dict[str, int] | None = None
+    if include_totals:
+        totals_fn = getattr(graph_store, "get_health_totals", None)
+        if callable(totals_fn):
+            try:
+                totals = totals_fn()
+            except Exception:
+                totals = {
+                    "source_records": 0,
+                    "synthetic_records": 0,
+                    "extracted_entities": 0,
+                    "graph_relationships": 0,
+                    "historical_events": 0,
+                    "communities": 0,
+                }
+        else:
+            totals = graph_store.get_analytics().get("totals")
+
+    safe_neo4j_err = None if (auth_enabled or neo4j_ok) else sanitize_dependency_error(neo4j_status.get("error"))
+    safe_ollama_err = None if (auth_enabled or ollama_ready) else sanitize_dependency_error(ollama_status.get("error"))
+
+    public_neo4j = {
+        "available": neo4j_ok,
+        "configured": neo4j_configured,
+        "mode": neo4j_status.get("mode", "demo_in_memory"),
+        "timed_out": neo4j_timed_out,
+    }
+    public_ollama = {
+        "available": ollama_ok,
+        "ready": ollama_ready,
+        "required": ollama_required,
+        "active_model": ollama_status.get("active_model"),
+        "models": list(ollama_status.get("models") or []),
+        "timed_out": ollama_timed_out,
+    }
 
     return {
         "status": "ok",
+        "probe_type": "readiness" if probe else "liveness",
         "readiness_status": "ready" if ready else "degraded",
         "ready": ready,
+        "shutting_down": False,
         "blockers": blockers,
+        "warnings": warnings,
         "backend": {
             "available": True,
-            "version": settings.app_version,
-            "env": settings.app_env,
+            "version": app_version,
+            "env": app_env,
             "api_auth_enabled": auth_enabled,
-            "rate_limit_requests_per_minute": settings.rate_limit_requests_per_minute,
+            "rate_limit_requests_per_minute": rate_limit_rpm,
         },
         "neo4j_available": neo4j_ok,
-        "neo4j_error": None if auth_enabled else neo4j_status["error"],
+        "neo4j_error": safe_neo4j_err,
         "neo4j": public_neo4j,
         "demo_mode": not neo4j_ok,
-        "storage_mode": neo4j_status["mode"],
+        "storage_mode": neo4j_status.get("mode", "demo_in_memory"),
         "ollama_available": ollama_ok,
         "ollama_ready": ollama_ready,
-        "ollama_model": ollama_status["active_model"],
-        "ollama_models": ollama_status["models"],
-        "ollama_error": None if auth_enabled else ollama_status["error"],
+        "ollama_required": ollama_required,
+        "ollama_model": ollama_status.get("active_model"),
+        "ollama_models": list(ollama_status.get("models") or []),
+        "ollama_error": safe_ollama_err,
         "ollama": public_ollama,
-        "connectors": [] if auth_enabled else connector_statuses,
-        "connectors_configured": {
-            c["provider"]: bool(c["configured"]) for c in connector_statuses
-        },
-        "extraction_mode": settings.extraction_mode,
-        "synthesis_mode": settings.synthesis_mode,
-        "totals": analytics["totals"],
+        "connectors": public_connectors,
+        "connectors_configured": connectors_configured,
+        "extraction_mode": extraction_mode,
+        "synthesis_mode": synthesis_mode,
+        "totals": totals,
     }
 
 
@@ -144,79 +339,117 @@ def run_query(
     graph_store: GraphStore,
     conversations: ConversationStore,
     ollama_manager: OllamaClientManager,
+    metrics: MetricsRegistry | None = None,
 ) -> QueryResponse:
-    effective_request, history = _resolve_effective_request(request, conversations)
-    retrieval = retrieve_temporal_context(effective_request, graph_store)
-    evidence_rows = retrieval["evidence"]
-    subgraph = retrieval["subgraph"]
-    query_plan = retrieval["query_plan"]
+    started_perf = time.monotonic()
+    failed = False
+    mode_label = "unknown"
+    evidence_count = 0
+    try:
+        effective_request, history = _resolve_effective_request(request, conversations)
+        retrieval = retrieve_temporal_context(effective_request, graph_store)
+        evidence_rows = retrieval["evidence"]
+        subgraph = retrieval["subgraph"]
+        query_plan = retrieval["query_plan"]
 
-    synthesis = synthesize_answer(
-        question=request.question,
-        evidence=evidence_rows,
-        subgraph=subgraph,
-        conversation_history=history,
-        query_plan=query_plan,
-        ollama_manager=ollama_manager,
-    )
-
-    evidence_models = [
-        Evidence(
-            source_id=row["source_id"],
-            source_type=row["source_type"],
-            source_name=row.get("source_name") or row["source_type"].upper(),
-            original_ref=row.get("original_ref") or row["source_id"],
-            timestamp=row["timestamp"],
-            text=row["text"],
-            author=row.get("author"),
-            team=row.get("team"),
-            entities=row.get("entities", []),
-            relationships=row.get("relationships", []),
-            relevance_reason=row.get("relevance_reason", ""),
-            metadata=row.get("metadata", {}),
+        synthesis = synthesize_answer(
+            question=request.question,
+            evidence=evidence_rows,
+            subgraph=subgraph,
+            conversation_history=history,
+            query_plan=query_plan,
+            ollama_manager=ollama_manager,
         )
-        for row in evidence_rows
-    ]
-    citations = build_citations(evidence_rows)
-    followups = suggest_follow_up_questions(request.question, evidence_rows)
 
-    mode_label = synthesis["synthesis_mode"]
-    graph_label = (
-        "Neo4j knowledge graph"
-        if graph_store.available
-        else "Demo in-memory temporal graph (Neo4j offline)"
-    )
-    note = (
-        f"Grounded in {len(evidence_models)} chronological records via {graph_label}; "
-        f"synthesis: {mode_label}."
-    )
+        evidence_models = [
+            Evidence(
+                source_id=row["source_id"],
+                source_type=row["source_type"],
+                source_name=row.get("source_name") or row["source_type"].upper(),
+                original_ref=row.get("original_ref") or row["source_id"],
+                timestamp=row["timestamp"],
+                text=row["text"],
+                author=row.get("author"),
+                team=row.get("team"),
+                entities=row.get("entities", []),
+                relationships=row.get("relationships", []),
+                relevance_reason=row.get("relevance_reason", ""),
+                metadata=row.get("metadata", {}),
+            )
+            for row in evidence_rows
+        ]
+        evidence_count = len(evidence_models)
+        citations = build_citations(evidence_rows)
+        followups = suggest_follow_up_questions(request.question, evidence_rows)
 
-    response = QueryResponse(
-        answer=synthesis["answer"],
-        sections=synthesis["sections"],
-        evidence=evidence_models,
-        citations=citations,
-        subgraph=subgraph,
-        query_plan=query_plan,
-        follow_up_questions=followups,
-        session_id=request.session_id,
-        graph_available=graph_store.available,
-        llm_available=synthesis["llm_available"],
-        synthesis_mode=mode_label,
-        note=note,
-    )
+        mode_label = synthesis["synthesis_mode"]
+        graph_label = (
+            "Neo4j knowledge graph"
+            if graph_store.available
+            else "Demo in-memory temporal graph (Neo4j offline)"
+        )
+        note = (
+            f"Grounded in {len(evidence_models)} chronological records via {graph_label}; "
+            f"synthesis: {mode_label}."
+        )
 
-    session = _record_investigation_turn(
-        graph_store=graph_store,
-        conversations=conversations,
-        session_id=request.session_id,
-        question=request.question,
-        payload=response.model_dump(),
-        evidence_count=len(evidence_models),
-        synthesis_mode=mode_label,
-    )
-    response.session_id = session["session_id"]
-    return response
+        cid = get_correlation_id()
+        response = QueryResponse(
+            answer=synthesis["answer"],
+            sections=synthesis["sections"],
+            evidence=evidence_models,
+            citations=citations,
+            subgraph=subgraph,
+            query_plan=query_plan,
+            follow_up_questions=followups,
+            session_id=request.session_id,
+            graph_available=graph_store.available,
+            llm_available=synthesis["llm_available"],
+            synthesis_mode=mode_label,
+            note=note,
+            correlation_id=cid,
+        )
+
+        session = _record_investigation_turn(
+            graph_store=graph_store,
+            conversations=conversations,
+            session_id=request.session_id,
+            question=request.question,
+            payload=response.model_dump(),
+            evidence_count=len(evidence_models),
+            synthesis_mode=mode_label,
+        )
+        response.session_id = session["session_id"]
+        return response
+    except Exception:
+        failed = True
+        raise
+    finally:
+        duration_sec = time.monotonic() - started_perf
+        if metrics is not None:
+            metrics.record_query(
+                mode="sync",
+                synthesis_category=_categorize_synthesis_mode(mode_label),
+                duration_seconds=duration_sec,
+                failed=failed,
+            )
+        logger.info(
+            "Query executed mode=sync synthesis=%s evidence_count=%d duration_ms=%.1f failed=%s",
+            mode_label,
+            evidence_count,
+            duration_sec * 1000.0,
+            failed,
+            extra={
+                "event": "query.completed",
+                "context": {
+                    "mode": "sync",
+                    "synthesis_mode": _categorize_synthesis_mode(mode_label),
+                    "evidence_count": evidence_count,
+                    "duration_ms": round(duration_sec * 1000.0, 2),
+                    "failed": failed,
+                },
+            },
+        )
 
 
 def stream_query(
@@ -225,63 +458,104 @@ def stream_query(
     graph_store: GraphStore,
     conversations: ConversationStore,
     ollama_manager: OllamaClientManager,
+    metrics: MetricsRegistry | None = None,
 ) -> StreamingResponse:
+    started_perf = time.monotonic()
     effective_request, history = _resolve_effective_request(request, conversations)
     retrieval = retrieve_temporal_context(effective_request, graph_store)
     evidence_rows = retrieval["evidence"]
     subgraph = retrieval["subgraph"]
     query_plan = retrieval["query_plan"]
     followups = suggest_follow_up_questions(request.question, evidence_rows)
+    cid = get_correlation_id()
 
     def event_generator():
-        meta_event = {
-            "type": "metadata",
-            "evidence": evidence_rows,
-            "citations": [c.model_dump() for c in build_citations(evidence_rows)],
-            "subgraph": subgraph,
-            "query_plan": query_plan.model_dump(),
-            "follow_up_questions": followups,
-            "graph_available": graph_store.available,
-        }
-        yield f"data: {json.dumps(meta_event)}\n\n"
+        mode_label = "unknown"
+        failed = False
+        try:
+            meta_event = {
+                "type": "metadata",
+                "evidence": evidence_rows,
+                "citations": [c.model_dump() for c in build_citations(evidence_rows)],
+                "subgraph": subgraph,
+                "query_plan": query_plan.model_dump(),
+                "follow_up_questions": followups,
+                "graph_available": graph_store.available,
+                "correlation_id": cid,
+            }
+            yield f"data: {json.dumps(meta_event)}\n\n"
 
-        final_payload: dict[str, Any] | None = None
-        for chunk in stream_synthesize_answer(
-            question=request.question,
-            evidence=evidence_rows,
-            subgraph=subgraph,
-            conversation_history=history,
-            query_plan=query_plan,
-            ollama_manager=ollama_manager,
-        ):
-            if chunk["type"] == "token":
-                yield f"data: {json.dumps(chunk)}\n\n"
-            elif chunk["type"] == "final":
-                final_payload = chunk
-
-        if final_payload:
-            session = _record_investigation_turn(
-                graph_store=graph_store,
-                conversations=conversations,
-                session_id=request.session_id,
+            final_payload: dict[str, Any] | None = None
+            for chunk in stream_synthesize_answer(
                 question=request.question,
-                payload={
-                    **final_payload,
-                    "evidence": evidence_rows,
-                    "subgraph": subgraph,
-                    "follow_up_questions": followups,
-                    "query_plan": query_plan.model_dump(),
-                },
-                evidence_count=len(evidence_rows),
-                synthesis_mode=final_payload["synthesis_mode"],
-            )
-            final_payload["session_id"] = session["session_id"]
-            final_payload["graph_available"] = graph_store.available
-            final_payload["follow_up_questions"] = followups
-            yield f"data: {json.dumps(final_payload)}\n\n"
+                evidence=evidence_rows,
+                subgraph=subgraph,
+                conversation_history=history,
+                query_plan=query_plan,
+                ollama_manager=ollama_manager,
+            ):
+                if chunk["type"] == "token":
+                    yield f"data: {json.dumps(chunk)}\n\n"
+                elif chunk["type"] == "final":
+                    final_payload = chunk
 
+            if final_payload:
+                mode_label = str(final_payload.get("synthesis_mode") or "unknown")
+                session = _record_investigation_turn(
+                    graph_store=graph_store,
+                    conversations=conversations,
+                    session_id=request.session_id,
+                    question=request.question,
+                    payload={
+                        **final_payload,
+                        "evidence": evidence_rows,
+                        "subgraph": subgraph,
+                        "follow_up_questions": followups,
+                        "query_plan": query_plan.model_dump(),
+                    },
+                    evidence_count=len(evidence_rows),
+                    synthesis_mode=final_payload["synthesis_mode"],
+                )
+                final_payload["session_id"] = session["session_id"]
+                final_payload["graph_available"] = graph_store.available
+                final_payload["follow_up_questions"] = followups
+                final_payload["correlation_id"] = cid
+                yield f"data: {json.dumps(final_payload)}\n\n"
+        except Exception:
+            failed = True
+            raise
+        finally:
+            duration_sec = time.monotonic() - started_perf
+            if metrics is not None:
+                metrics.record_query(
+                    mode="stream",
+                    synthesis_category=_categorize_synthesis_mode(mode_label),
+                    duration_seconds=duration_sec,
+                    failed=failed,
+                )
+            logger.info(
+                "Query executed mode=stream synthesis=%s evidence_count=%d duration_ms=%.1f failed=%s",
+                mode_label,
+                len(evidence_rows),
+                duration_sec * 1000.0,
+                failed,
+                extra={
+                    "event": "query.completed",
+                    "context": {
+                        "mode": "stream",
+                        "synthesis_mode": _categorize_synthesis_mode(mode_label),
+                        "evidence_count": len(evidence_rows),
+                        "duration_ms": round(duration_sec * 1000.0, 2),
+                        "failed": failed,
+                    },
+                },
+            )
+
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    if cid:
+        headers["X-Correlation-ID"] = cid
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers=headers,
     )

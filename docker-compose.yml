@@ -3,6 +3,7 @@ services:
     image: neo4j:5
     container_name: chronograph-neo4j
     restart: unless-stopped
+    stop_grace_period: 30s
     mem_limit: 1280m
     environment:
       NEO4J_AUTH: ${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:-chronograph_dev_password}
@@ -27,6 +28,7 @@ services:
       dockerfile: backend/Dockerfile
     container_name: chronograph-backend
     restart: unless-stopped
+    stop_grace_period: 20s
     mem_limit: 1536m
     env_file:
       - .env
@@ -35,6 +37,10 @@ services:
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       DATA_DIR: /app/data
       CHRONOGRAPH_STORAGE_DIR: /app/state
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      READINESS_PROBE_TIMEOUT_SECONDS: ${READINESS_PROBE_TIMEOUT_SECONDS:-2.5}
+      SHUTDOWN_TIMEOUT_SECONDS: ${SHUTDOWN_TIMEOUT_SECONDS:-5.0}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -59,6 +65,7 @@ services:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     container_name: chronograph-frontend
     restart: unless-stopped
+    stop_grace_period: 15s
     mem_limit: 768m
     environment:
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
@@ -132,6 +139,7 @@ services:
       dockerfile: airflow/Dockerfile
     container_name: chronograph-airflow-webserver
     restart: unless-stopped
+    stop_grace_period: 20s
     profiles: ["with-airflow"]
     mem_limit: 1g
     env_file:
@@ -144,6 +152,8 @@ services:
       AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET:-chronograph_dev_airflow_secret}
       NEO4J_URI: bolt://neo4j:7687
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -172,6 +182,7 @@ services:
       dockerfile: airflow/Dockerfile
     container_name: chronograph-airflow-scheduler
     restart: unless-stopped
+    stop_grace_period: 20s
     profiles: ["with-airflow"]
     mem_limit: 1g
     env_file:
@@ -183,6 +194,8 @@ services:
       AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
       NEO4J_URI: bolt://neo4j:7687
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

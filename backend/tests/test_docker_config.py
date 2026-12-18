@@ -54,6 +54,12 @@ def test_docker_compose_and_dockerfiles_valid():
     assert services["neo4j"]["restart"] == "unless-stopped"
     assert services["backend"]["restart"] == "unless-stopped"
     assert services["frontend"]["restart"] == "unless-stopped"
+    assert services["backend"].get("stop_grace_period") == "20s"
+    assert services["neo4j"].get("stop_grace_period") == "30s"
+    assert services["frontend"].get("stop_grace_period") == "15s"
+    assert "LOG_FORMAT" in services["backend"]["environment"]
+    assert "READINESS_PROBE_TIMEOUT_SECONDS" in services["backend"]["environment"]
+    assert (PROJECT_ROOT / "docs" / "OPERATIONS_RUNBOOK.md").exists()
     assert any("127.0.0.1" in p for p in services["neo4j"]["ports"])
     assert any("127.0.0.1" in p for p in services["airflow-webserver"]["ports"])
     assert "NEO4J_server_memory_heap_max__size" in services["neo4j"]["environment"]

@@ -11,6 +11,7 @@ import httpx
 
 from app.ingestion.normalizer import format_utc_timestamp as format_utc_cursor
 from app.ingestion.normalizer import parse_utc_datetime
+from app.observability import redact_secrets, write_json_atomic
 
 
 def max_utc_cursor(current: str | None, candidate: str | None) -> str | None:
@@ -42,18 +43,17 @@ class ConnectorStateStore:
         self._load()
 
     def _load(self) -> None:
-        if not self.file_path.exists():
-            return
-        try:
-            self.state = json.loads(self.file_path.read_text(encoding="utf-8"))
-        except Exception:
-            self.state = {}
+        with self._lock:
+            if not self.file_path.exists():
+                return
+            try:
+                loaded = json.loads(self.file_path.read_text(encoding="utf-8"))
+                self.state = loaded if isinstance(loaded, dict) else {}
+            except Exception:
+                self.state = {}
 
     def _save(self) -> None:
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.file_path.with_name(f"{self.file_path.name}.tmp")
-        tmp_path.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
-        tmp_path.replace(self.file_path)
+        write_json_atomic(self.file_path, self.state, indent=2)
 
     def get(self, provider: str) -> dict[str, Any]:
         with self._lock:
@@ -129,16 +129,10 @@ class BaseConnector(ABC):
                     self.sleep_fn(1.0 * (2**attempt))
                     attempt += 1
                     continue
-                msg = str(exc)
-                for sec in secrets_to_redact:
-                    if sec:
-                        msg = msg.replace(sec, "***")
+                msg = redact_secrets(str(exc), secrets_to_redact)
                 raise ConnectorError(f"{self.provider} network error: {msg}") from exc
             except httpx.HTTPError as exc:
-                msg = str(exc)
-                for sec in secrets_to_redact:
-                    if sec:
-                        msg = msg.replace(sec, "***")
+                msg = redact_secrets(str(exc), secrets_to_redact)
                 raise ConnectorError(f"{self.provider} network error: {msg}") from exc
 
             if resp.status_code == 401:
@@ -166,10 +160,7 @@ class BaseConnector(ABC):
                 continue
 
             if resp.status_code >= 400:
-                detail = resp.text[:250]
-                for sec in secrets_to_redact:
-                    if sec:
-                        detail = detail.replace(sec, "***")
+                detail = redact_secrets(resp.text[:250], secrets_to_redact)
                 raise ConnectorError(
                     f"{self.provider} API returned HTTP {resp.status_code}: {detail}"
                 )

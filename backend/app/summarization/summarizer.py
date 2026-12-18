@@ -5,6 +5,7 @@ from typing import Any
 from app.extraction.ollama_client import OllamaClientManager
 from app.ingestion.normalizer import normalize_bound_timestamp
 from app.models import SummarizeRequest, SummarizeResponse
+from app.observability import get_correlation_id
 from app.retrieval.query_planner import min_utc_bound, validate_time_range
 from app.retrieval.temporal import _build_filtered_subgraph
 from app.temporal_rag.answer import build_citations, synthesize_answer
@@ -107,4 +108,5 @@ def summarize_graph_scope(
         citations=build_citations(evidence),
         subgraph=subgraph,
         synthesis_mode=synthesis["synthesis_mode"],
+        correlation_id=get_correlation_id(),
     )

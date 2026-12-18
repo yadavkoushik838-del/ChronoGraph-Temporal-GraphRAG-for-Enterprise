@@ -1,34 +1,63 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
 
-from app.api.deps import get_connector_manager, get_graph_store, get_ollama_manager
-from app.config import settings
+from app.api.deps import (
+    get_connector_manager,
+    get_graph_store,
+    get_metrics,
+    get_ollama_manager,
+    get_services,
+)
+from app.config import settings, settings_lock, update_runtime_settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
 from app.connectors.manager import ConnectorManager
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.models import ConnectorSyncRequest, SettingsUpdateRequest
+from app.observability import MetricsRegistry, redact_secrets
 from app.security import rate_limiter, require_api_key
+from app.services.container import ServiceContainer
 from app.services.investigation_service import build_health_report
 
 router = APIRouter(prefix="/api", tags=["health-and-admin"])
 
 
+@router.get("/live")
+def liveness(
+    services: ServiceContainer = Depends(get_services),
+) -> Any:
+    """Pure process liveness probe with zero blocking dependency I/O."""
+    with settings_lock:
+        version = settings.app_version
+        env = settings.app_env
+    return {
+        "status": "shutting_down" if services.is_shutting_down else "ok",
+        "probe_type": "liveness",
+        "shutting_down": services.is_shutting_down,
+        "backend": {
+            "available": True,
+            "version": version,
+            "env": env,
+        },
+    }
+
+
 @router.get("/health")
 def health(
-    graph_store: GraphStore = Depends(get_graph_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
-    connector_manager: ConnectorManager = Depends(get_connector_manager),
+    services: ServiceContainer = Depends(get_services),
 ) -> dict[str, Any]:
     return build_health_report(
-        graph_store,
-        ollama_manager,
-        connector_manager,
-        force_neo4j_probe=False,
+        services.graph_store,
+        services.ollama_manager,
+        services.connector_manager,
+        probe_dependencies=False,
+        include_totals=True,
+        shutting_down=services.is_shutting_down,
+        metrics=services.metrics,
     )
 
 
@@ -38,19 +67,55 @@ def readiness(
         default=False,
         description="Return HTTP 200 when operating in demo mode instead of HTTP 503",
     ),
-    graph_store: GraphStore = Depends(get_graph_store),
-    ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
-    connector_manager: ConnectorManager = Depends(get_connector_manager),
+    services: ServiceContainer = Depends(get_services),
 ) -> Any:
     report = build_health_report(
-        graph_store,
-        ollama_manager,
-        connector_manager,
-        force_neo4j_probe=True,
+        services.graph_store,
+        services.ollama_manager,
+        services.connector_manager,
+        probe_dependencies=True,
+        include_totals=False,
+        shutting_down=services.is_shutting_down,
+        metrics=services.metrics,
     )
+    if report.get("shutting_down"):
+        return JSONResponse(status_code=503, content=report)
     if report["ready"] or allow_demo:
         return report
     return JSONResponse(status_code=503, content=report)
+
+
+@router.get("/metrics", dependencies=[Depends(require_api_key)])
+def get_metrics_endpoint(
+    request: Request,
+    format: Literal["json", "prometheus"] | None = Query(
+        default=None,
+        description="Optional output format: json | prometheus",
+    ),
+    services: ServiceContainer = Depends(get_services),
+) -> Any:
+    """Return low-cardinality operational metrics and current dependency gauges."""
+    ollama_cached = services.ollama_manager.check_health(use_cache=True, probe_timeout=0.5)
+    gauges = {
+        "graph_available": 1 if services.graph_store.available else 0,
+        "ollama_available": 1 if ollama_cached.get("available") else 0,
+        "ollama_ready": 1 if ollama_cached.get("ready") else 0,
+        "shutting_down": 1 if services.is_shutting_down else 0,
+        "inflight_requests": services.inflight_requests,
+        "active_background_tasks": services.task_manager.active_count() if services.task_manager else 0,
+    }
+    accept = (request.headers.get("accept") or "").lower()
+    want_prom = format == "prometheus" or (format is None and "text/plain" in accept)
+    if want_prom:
+        return PlainTextResponse(
+            content=services.metrics.to_prometheus_text(gauges=gauges),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+    return {
+        **services.metrics.snapshot(gauges=gauges),
+        "storage_mode": "neo4j" if services.graph_store.available else "demo_in_memory",
+        "recent_background_failures": services.task_manager.recent_failures if services.task_manager else [],
+    }
 
 
 @router.get("/settings", dependencies=[Depends(require_api_key)])
@@ -64,13 +129,13 @@ def get_settings(
         "config": settings.public_summary(),
         "status": {
             "neo4j_available": neo4j_status["available"],
-            "neo4j_error": neo4j_status["error"],
+            "neo4j_error": redact_secrets(str(neo4j_status["error"])) if neo4j_status["error"] else None,
             "demo_mode": not neo4j_status["available"],
             "ollama_available": ollama_status["available"],
             "ollama_ready": ollama_status["ready"],
             "active_ollama_model": ollama_status["active_model"],
             "available_ollama_models": ollama_status["models"],
-            "ollama_error": ollama_status["error"],
+            "ollama_error": redact_secrets(str(ollama_status["error"])) if ollama_status["error"] else None,
         },
     }
 
@@ -81,13 +146,13 @@ def update_settings(
     graph_store: GraphStore = Depends(get_graph_store),
     ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
 ) -> dict[str, Any]:
+    update_runtime_settings(
+        ollama_model=update.ollama_model,
+        extraction_mode=update.extraction_mode,
+        synthesis_mode=update.synthesis_mode,
+    )
     if update.ollama_model:
-        settings.ollama_model = update.ollama_model
-        ollama_manager.preferred_model = update.ollama_model
-    if update.extraction_mode:
-        settings.extraction_mode = update.extraction_mode
-    if update.synthesis_mode:
-        settings.synthesis_mode = update.synthesis_mode
+        ollama_manager.set_preferred_model(update.ollama_model)
     return get_settings(graph_store=graph_store, ollama_manager=ollama_manager)
 
 
@@ -98,13 +163,14 @@ def test_connections(
 ) -> dict[str, Any]:
     neo4j_ok = graph_store.reconnect()
     ollama_ok, active_model, models, ollama_error = ollama_manager.resolve_active_model()
+    raw_neo4j_err = None if neo4j_ok else graph_store.connection_error
     return {
         "neo4j_available": neo4j_ok,
-        "neo4j_error": None if neo4j_ok else graph_store.connection_error,
+        "neo4j_error": redact_secrets(raw_neo4j_err) if raw_neo4j_err else None,
         "ollama_available": ollama_ok,
         "active_ollama_model": active_model,
         "available_ollama_models": models,
-        "ollama_error": ollama_error,
+        "ollama_error": redact_secrets(ollama_error) if ollama_error else None,
     }
 
 
@@ -136,6 +202,7 @@ def sync_connector(
     graph_store: GraphStore = Depends(get_graph_store),
     ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
     connector_manager: ConnectorManager = Depends(get_connector_manager),
+    metrics: MetricsRegistry = Depends(get_metrics),
 ) -> dict[str, Any]:
     req = request or ConnectorSyncRequest()
     try:
@@ -148,6 +215,7 @@ def sync_connector(
             targets=req.targets or None,
             limit=req.limit,
             extraction_mode=mode,
+            metrics=metrics,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

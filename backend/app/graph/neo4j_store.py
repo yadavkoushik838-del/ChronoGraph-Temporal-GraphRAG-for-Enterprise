@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,7 @@ from app.ingestion.normalizer import (
     try_parse_utc_datetime,
     utc_sort_key,
 )
+from app.observability import redact_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -41,13 +43,15 @@ class GraphStore:
         storage_dir: str | None = None,
         driver: Any | None = None,
     ):
-        self.uri = uri or NEO4J_URI
-        self.username = username or NEO4J_USERNAME
-        self.password = password or NEO4J_PASSWORD
+        self.uri = NEO4J_URI if uri is None else uri
+        self.username = NEO4J_USERNAME if username is None else username
+        self.password = NEO4J_PASSWORD if password is None else password
         state_root = Path(storage_dir or settings.storage_dir)
         self.local_store = LocalGraphStore(state_file=state_root / "graph_state.json")
         self.driver = driver
         self._injected_driver = driver is not None
+        self._driver_lock = threading.RLock()
+        self._closed = False
         self._last_connect_attempt = 0.0
         self.connection_error: str | None = None
 
@@ -60,23 +64,31 @@ class GraphStore:
                 logger.warning("Failed ensuring Neo4j schema on injected driver: %s", exc)
 
     def _connect(self) -> None:
-        self._last_connect_attempt = time.monotonic()
-        try:
-            drv = GraphDatabase.driver(
-                self.uri,
-                auth=(self.username, self.password),
-                connection_timeout=1.2,
-            )
-            drv.verify_connectivity()
-            self.driver = drv
-            self.connection_error = None
-            self.ensure_schema()
-        except Exception as exc:
-            self.driver = None
-            msg = str(exc)
-            if self.password:
-                msg = msg.replace(self.password, "***")
-            self.connection_error = msg
+        with self._driver_lock:
+            if self._closed:
+                return
+            self._last_connect_attempt = time.monotonic()
+            if not (self.uri or "").strip():
+                self.driver = None
+                self.connection_error = "Neo4j URI is not configured."
+                return
+            try:
+                drv = GraphDatabase.driver(
+                    self.uri,
+                    auth=(self.username, self.password),
+                    connection_timeout=1.2,
+                    connection_acquisition_timeout=1.5,
+                )
+                drv.verify_connectivity()
+                self.driver = drv
+                self.connection_error = None
+                self.ensure_schema()
+            except Exception as exc:
+                self.driver = None
+                self.connection_error = redact_secrets(
+                    str(exc),
+                    (self.password,) if self.password else (),
+                )
 
     def check_health(
         self,
@@ -85,51 +97,70 @@ class GraphStore:
         min_retry_interval: float = 10.0,
     ) -> dict[str, Any]:
         """Verify live Neo4j Bolt connectivity without returning stale status or breaking mocks."""
-        if self.driver is not None and not self._injected_driver:
-            verify_fn = getattr(self.driver, "verify_connectivity", None)
-            if callable(verify_fn):
-                try:
-                    verify_fn()
-                    self.connection_error = None
-                except Exception as exc:
-                    msg = str(exc)
-                    if self.password:
-                        msg = msg.replace(self.password, "***")
-                    self.close()
-                    self.connection_error = msg
+        with self._driver_lock:
+            if self.driver is not None and not self._injected_driver:
+                verify_fn = getattr(self.driver, "verify_connectivity", None)
+                if callable(verify_fn):
+                    try:
+                        verify_fn()
+                        self.connection_error = None
+                    except Exception as exc:
+                        msg = redact_secrets(
+                            str(exc),
+                            (self.password,) if self.password else (),
+                        )
+                        self._close_driver_only()
+                        self.connection_error = msg
 
-        if (
-            self.driver is None
-            and attempt_reconnect
-            and not self._injected_driver
-            and (min_retry_interval <= 0 or (time.monotonic() - self._last_connect_attempt) >= min_retry_interval)
-        ):
-            self._connect()
+            if (
+                self.driver is None
+                and not self._closed
+                and attempt_reconnect
+                and not self._injected_driver
+                and (min_retry_interval <= 0 or (time.monotonic() - self._last_connect_attempt) >= min_retry_interval)
+            ):
+                self._connect()
 
-        ok = self.available
-        return {
-            "available": ok,
-            "uri": self.uri,
-            "mode": "neo4j" if ok else "demo_in_memory",
-            "error": None if ok else self.connection_error,
-        }
+            ok = self.available
+            return {
+                "available": ok,
+                "configured": bool((self.uri or "").strip()),
+                "uri": self.uri,
+                "mode": "neo4j" if ok else "demo_in_memory",
+                "error": None if ok else self.connection_error,
+            }
 
     def reconnect(self) -> bool:
-        self.close()
-        self._connect()
-        return self.available
+        with self._driver_lock:
+            self._close_driver_only()
+            self._closed = False
+            self._connect()
+            return self.available
 
     @property
     def available(self) -> bool:
         return self.driver is not None
 
-    def close(self) -> None:
-        if self.driver:
-            try:
-                self.driver.close()
-            except Exception:
-                pass
+    def _close_driver_only(self) -> None:
+        with self._driver_lock:
+            drv = self.driver
             self.driver = None
+            if drv is not None:
+                try:
+                    drv.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Error while closing Neo4j driver: %s",
+                        type(exc).__name__,
+                        extra={"event": "neo4j.close.error", "context": {"error_type": type(exc).__name__}},
+                    )
+
+    def close(self) -> None:
+        with self._driver_lock:
+            if self._closed and self.driver is None:
+                return
+            self._closed = True
+            self._close_driver_only()
 
     @staticmethod
     def _execute_write(session: Any, work_fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1773,6 +1804,30 @@ class GraphStore:
             "entities": [e["name"] for e in ent_objs if e.get("name")],
             "relationships": rels,
             "metadata": json.loads(d["metadata_json"]) if d.get("metadata_json") else {},
+        }
+
+    def get_health_totals(self) -> dict[str, int]:
+        """Return lightweight graph counts for /api/health without expensive analytics or Louvain."""
+        if not self.available:
+            return self.local_store.get_health_totals()
+
+        with self.driver.session() as session:
+            src_cnt = session.run("MATCH (s:Source) RETURN count(s) AS c").single()["c"]
+            syn_cnt = session.run(
+                "MATCH (s:Source) WHERE coalesce(s.synthetic, false) = true RETURN count(s) AS c"
+            ).single()["c"]
+            ent_cnt = session.run("MATCH (e:Entity) RETURN count(e) AS c").single()["c"]
+            rel_cnt = session.run("MATCH (:Entity)-[r]->(:Entity) RETURN count(r) AS c").single()["c"]
+            evt_cnt = session.run(
+                "MATCH (e:Entity) WHERE e.entity_type IN ['Event', 'Decision'] RETURN count(e) AS c"
+            ).single()["c"]
+        return {
+            "source_records": src_cnt,
+            "synthetic_records": syn_cnt,
+            "extracted_entities": ent_cnt,
+            "graph_relationships": rel_cnt,
+            "historical_events": evt_cnt or src_cnt,
+            "communities": 0,
         }
 
     def get_analytics(self) -> dict[str, Any]:

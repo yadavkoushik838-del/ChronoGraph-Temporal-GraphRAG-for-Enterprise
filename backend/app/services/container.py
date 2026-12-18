@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any
 
 from app.config import settings
 from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
+from app.observability import BackgroundTaskManager, MetricsRegistry
 from app.security import is_production_env, validate_cors_origins
+
+logger = logging.getLogger("chronograph.lifecycle")
 
 _WEAK_API_KEY_PLACEHOLDERS = frozenset(
     {"changeme", "change_me", "default", "secret", "password", "chronograph_dev_password", "test"}
@@ -25,9 +32,134 @@ class ServiceContainer:
     conversations: ConversationStore
     ollama_manager: OllamaClientManager
     connector_manager: ConnectorManager
+    metrics: MetricsRegistry = field(default_factory=MetricsRegistry)
+    task_manager: BackgroundTaskManager | None = None
 
-    def close(self) -> None:
-        self.graph_store.close()
+    def __post_init__(self) -> None:
+        if self.task_manager is None:
+            self.task_manager = BackgroundTaskManager(metrics=self.metrics)
+        self._lifecycle_lock = threading.Lock()
+        self._inflight_cond = threading.Condition()
+        self._inflight_count = 0
+        self._shutting_down = False
+        self._closed = False
+        self._close_errors: list[str] = []
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutting_down
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    @property
+    def inflight_requests(self) -> int:
+        with self._inflight_cond:
+            return self._inflight_count
+
+    @property
+    def close_errors(self) -> list[str]:
+        with self._lifecycle_lock:
+            return list(self._close_errors)
+
+    def try_begin_operation(self) -> bool:
+        """Reserve an active operation slot unless shutdown has already started."""
+        with self._inflight_cond:
+            if self._shutting_down or self._closed:
+                return False
+            self._inflight_count += 1
+            return True
+
+    def end_operation(self) -> None:
+        with self._inflight_cond:
+            if self._inflight_count > 0:
+                self._inflight_count -= 1
+            if self._inflight_count == 0:
+                self._inflight_cond.notify_all()
+
+    def begin_shutdown(self, drain_timeout: float = 2.0) -> int:
+        """Prevent new operational work and wait up to drain_timeout for active work to complete."""
+        with self._inflight_cond:
+            self._shutting_down = True
+            deadline = time.monotonic() + max(0.0, float(drain_timeout))
+            while self._inflight_count > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._inflight_cond.wait(timeout=remaining)
+            return self._inflight_count
+
+    def close(self, timeout_seconds: float | None = None) -> dict[str, Any]:
+        """Gracefully drain active requests, stop background tasks, and close clients idempotently."""
+        total_budget = (
+            float(settings.shutdown_timeout_seconds)
+            if timeout_seconds is None
+            else max(0.1, float(timeout_seconds))
+        )
+        with self._lifecycle_lock:
+            if self._closed:
+                return {
+                    "already_closed": True,
+                    "remaining_inflight": self.inflight_requests,
+                    "errors": list(self._close_errors),
+                }
+
+            drain_budget = min(total_budget * 0.5, 3.0)
+            start = time.monotonic()
+            remaining_inflight = self.begin_shutdown(drain_timeout=drain_budget)
+            step_timeout = max(0.1, (total_budget - (time.monotonic() - start)) / 2.0)
+            errors: list[str] = []
+
+            if hasattr(self.ollama_manager, "shutdown"):
+                try:
+                    self.ollama_manager.shutdown(timeout=step_timeout)
+                except Exception as exc:
+                    err = f"ollama_manager.shutdown:{type(exc).__name__}"
+                    errors.append(err)
+                    logger.warning(
+                        "Error during Ollama manager shutdown: %s",
+                        type(exc).__name__,
+                        extra={"event": "shutdown.resource.error", "context": {"resource": "ollama_manager"}},
+                    )
+
+            task_summary: dict[str, int] = {"tracked": 0, "joined": 0, "timed_out": 0}
+            if self.task_manager is not None:
+                try:
+                    task_summary = self.task_manager.shutdown(timeout=step_timeout)
+                except Exception as exc:
+                    err = f"task_manager.shutdown:{type(exc).__name__}"
+                    errors.append(err)
+                    logger.warning(
+                        "Error during background task shutdown: %s",
+                        type(exc).__name__,
+                        extra={"event": "shutdown.resource.error", "context": {"resource": "task_manager"}},
+                    )
+
+            try:
+                self.graph_store.close()
+            except Exception as exc:
+                err = f"graph_store.close:{type(exc).__name__}"
+                errors.append(err)
+                logger.warning(
+                    "Error during graph store shutdown: %s",
+                    type(exc).__name__,
+                    extra={"event": "shutdown.resource.error", "context": {"resource": "graph_store"}},
+                )
+
+            self._closed = True
+            self._close_errors = list(errors)
+            summary = {
+                "already_closed": False,
+                "remaining_inflight": remaining_inflight,
+                "tasks": task_summary,
+                "errors": errors,
+            }
+            logger.info(
+                "ChronoGraph service container closed cleanly.",
+                extra={"event": "shutdown.completed", "context": summary},
+            )
+            return summary
 
 
 def validate_runtime_security() -> None:

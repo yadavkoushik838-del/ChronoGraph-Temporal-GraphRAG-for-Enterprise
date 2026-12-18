@@ -44,7 +44,7 @@ ChronoGraph is an AI-powered **Temporal GraphRAG** platform that reconstructs *w
 3. **Neo4j 5 Temporal Knowledge Graph**: Parameterized `UNWIND` batched Cypher writes via `session.execute_write`, strict label/relationship allowlists, valid-time properties, stale-edge reconciliation on content updates, `:IngestionRun` & `:Investigation` persistence, plus explicit Demo Graph fallback when Neo4j is unreachable.
 4. **Temporal GraphRAG Engine**: Query planning supporting date ranges, quarters, months, explicit `QueryRequest.as_of` point-in-time cutoffs, before/after decision anchors, and pronoun follow-ups; structures answers into *Confirmed Facts*, *Evidence-Supported Interpretations*, and *Unknown / Insufficient Information* with fabricated-citation scrubbing.
 5. **7 Enterprise UI Views**: **Dashboard** (with explicit synthetic demo-data indicators), **AI Chat** (`AbortController` cancellation, `X-API-Key` SSE streaming, session history, citation drawer), **Knowledge Graph** (debounced search + React Flow exploration), **Timeline Explorer**, **Source Explorer**, **Analytics & Summarization**, and **Settings** (live service probes, optional session `X-API-Key`, SaaS connector test/sync controls honoring LLM extraction mode).
-6. **API Security, Service DI & CI**: FastAPI `app.state.services` dependency injection (`ServiceContainer`), modular `api/` routers & `services/` layer, `APP_ENV=production` secret guard, optional `X-API-Key` / Bearer auth (`hmac.compare_digest`), sliding-window rate limiter, and `.github/workflows/ci.yml` CI verification.
+6. **API Security, Service DI, Observability & CI**: FastAPI `app.state.services` dependency injection (`ServiceContainer`), modular `api/` routers & `services/` layer, `APP_ENV=production` secret guard, optional `X-API-Key` / Bearer auth (`hmac.compare_digest`), sliding-window rate limiter, structured JSON logging with `X-Correlation-ID` propagation & secret redaction, separated `/api/live`, `/api/health`, and timeout-bounded `/api/ready` probes, protected `/api/metrics` (JSON & Prometheus), graceful shutdown draining, and `.github/workflows/ci.yml` CI verification.
 
 ---
 
@@ -63,9 +63,10 @@ ChronoGraph/
 │   ├── pyproject.toml                # Ruff lint configuration
 │   ├── requirements.txt
 │   ├── app/
-│   │   ├── config.py                 # Pydantic settings & secret masking
-│   │   ├── main.py                   # create_app() + lifespan DI container setup
+│   │   ├── config.py                 # Pydantic settings, thread-safe runtime updates & masking
+│   │   ├── main.py                   # create_app(), correlation/observability middleware & lifespan
 │   │   ├── models.py                 # Request/response schemas (including QueryRequest.as_of)
+│   │   ├── observability.py          # Structured JSON logs, redaction, metrics, tasks, atomic IO
 │   │   ├── security.py               # Production secret guard, X-API-Key & rate limiter
 │   │   ├── api/                      # Modular FastAPI routers & dependency providers
 │   │   ├── services/                 # ServiceContainer, unified ingestion & investigation services
@@ -88,6 +89,7 @@ ChronoGraph/
 │   ├── CONNECTORS.md                 # Slack, GitHub, Jira configuration & scopes
 │   ├── DATASET.md                    # Synthetic sample corpus reference
 │   ├── DOCKER.md                     # Container stack & persistence guide
+│   ├── OPERATIONS_RUNBOOK.md         # Backup, recovery, rotation, health & troubleshooting guide
 │   └── SCHEMA.md                     # Neo4j temporal graph schema
 ├── frontend/
 │   ├── .eslintrc.json                # ESLint config (next/core-web-vitals + next/typescript)
@@ -112,6 +114,7 @@ ChronoGraph/
 - [REST API Reference](docs/API.md)
 - [Enterprise SaaS Connectors Guide](docs/CONNECTORS.md)
 - [Docker & Compose Deployment Guide](docs/DOCKER.md)
+- [Operations, Backup & Recovery Runbook](docs/OPERATIONS_RUNBOOK.md)
 - [Apache Airflow Orchestration Guide](docs/AIRFLOW.md)
 - [Sample Dataset Guide](docs/DATASET.md)
 
@@ -137,8 +140,10 @@ Copy-Item .env.example .env
 Key variables in `.env`:
 - `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`: Neo4j 5 connection settings
 - `OLLAMA_BASE_URL`, `OLLAMA_MODEL=llama3.2:3b`, `OLLAMA_TIMEOUT_SECONDS=120`: Local Ollama configuration
-- `CHRONOGRAPH_API_KEY`: Optional secret enabling `X-API-Key` auth on mutating/admin routes (leave blank for local unauthenticated dev)
+- `CHRONOGRAPH_API_KEY`: Optional secret enabling `X-API-Key` auth on mutating/admin/metrics routes (leave blank for local unauthenticated dev)
 - `RATE_LIMIT_REQUESTS_PER_MINUTE=120`: Request rate limit for query and sync endpoints
+- `LOG_LEVEL=INFO`, `LOG_FORMAT=json`: Structured JSON application logging with automatic secret redaction
+- `READINESS_PROBE_TIMEOUT_SECONDS=2.5`, `SHUTDOWN_TIMEOUT_SECONDS=5.0`: Bounded probe and graceful shutdown drain budgets
 - `SLACK_BOT_TOKEN`, `GITHUB_TOKEN`, `JIRA_BASE_URL`, `JIRA_API_TOKEN`, etc.: Optional live SaaS connector credentials (see [docs/CONNECTORS.md](docs/CONNECTORS.md))
 
 ### 2. Ollama Setup
