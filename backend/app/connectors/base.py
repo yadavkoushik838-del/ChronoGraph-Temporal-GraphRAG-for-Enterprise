@@ -1,13 +1,78 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+from dateutil import parser as dateutil_parser
+
+
+_NUMERIC_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+def parse_utc_datetime(raw_timestamp: Any) -> datetime:
+    """Parse ISO-8601 (with offsets & fractional seconds), Slack/Unix epochs, or legacy dates to UTC."""
+    if isinstance(raw_timestamp, datetime):
+        dt = raw_timestamp
+    elif isinstance(raw_timestamp, (int, float)):
+        epoch = Decimal(str(raw_timestamp))
+        if epoch > Decimal("1e12"):
+            epoch /= Decimal("1000")
+        secs = int(epoch)
+        usec = int(((epoch - secs) * Decimal("1000000")).quantize(Decimal("1")))
+        return datetime.fromtimestamp(secs, tz=timezone.utc).replace(microsecond=max(0, min(999999, usec)))
+    elif isinstance(raw_timestamp, str):
+        candidate = raw_timestamp.strip()
+        if not candidate:
+            raise ValueError("Timestamp cannot be empty.")
+        if _NUMERIC_EPOCH_RE.fullmatch(candidate):
+            try:
+                epoch = Decimal(candidate)
+            except InvalidOperation as exc:
+                raise ValueError(f"Unparseable numeric timestamp: {raw_timestamp!r}") from exc
+            if epoch > Decimal("1e12"):
+                epoch /= Decimal("1000")
+            secs = int(epoch)
+            usec = int(((epoch - secs) * Decimal("1000000")).quantize(Decimal("1")))
+            return datetime.fromtimestamp(secs, tz=timezone.utc).replace(
+                microsecond=max(0, min(999999, usec))
+            )
+        try:
+            dt = dateutil_parser.parse(candidate)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"Unparseable timestamp: {raw_timestamp!r}") from exc
+    else:
+        raise ValueError(f"Unsupported timestamp type: {type(raw_timestamp).__name__}")
+
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def format_utc_cursor(dt: datetime) -> str:
+    """Format a UTC datetime preserving seconds and microsecond precision when present."""
+    utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    if utc_dt.microsecond:
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def max_utc_cursor(current: str | None, candidate: str | None) -> str | None:
+    """Return the later of two timestamps using parsed UTC datetime comparison."""
+    if not candidate:
+        return current
+    cand_dt = parse_utc_datetime(candidate)
+    if not current:
+        return format_utc_cursor(cand_dt)
+    cur_dt = parse_utc_datetime(current)
+    return format_utc_cursor(cand_dt) if cand_dt > cur_dt else format_utc_cursor(cur_dt)
 
 
 class ConnectorError(RuntimeError):
@@ -48,12 +113,21 @@ class ConnectorStateStore:
                 entry["target_cursors"] = dict(entry["target_cursors"])
             return entry
 
-    def update(self, provider: str, patch: dict[str, Any]) -> dict[str, Any]:
+    def update(
+        self,
+        provider: str,
+        patch: dict[str, Any],
+        *,
+        replace_target_cursors: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
             cur = dict(self.state.get(provider, {}))
             if "target_cursors" in patch and isinstance(patch["target_cursors"], dict):
-                merged = dict(cur.get("target_cursors") or {})
-                merged.update(patch["target_cursors"])
+                if replace_target_cursors:
+                    merged = dict(patch["target_cursors"])
+                else:
+                    merged = dict(cur.get("target_cursors") or {})
+                    merged.update(patch["target_cursors"])
                 patch = {**patch, "target_cursors": merged}
             cur.update(patch)
             self.state[provider] = cur
@@ -75,6 +149,9 @@ class BaseConnector(ABC):
         self.max_retries = max_retries
         self.sleep_fn = sleep_fn
         self.transport = transport
+        self.last_target_cursors: dict[str, str] = {}
+        self.last_failed_targets: dict[str, str] = {}
+        self.last_truncated_targets: set[str] = set()
 
     def _build_client(self, headers: dict[str, str] | None = None, auth: Any = None) -> httpx.Client:
         return httpx.Client(
@@ -98,6 +175,16 @@ class BaseConnector(ABC):
         while True:
             try:
                 resp = client.request(method, url, params=params, json=json_body)
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                if attempt < self.max_retries:
+                    self.sleep_fn(1.0 * (2**attempt))
+                    attempt += 1
+                    continue
+                msg = str(exc)
+                for sec in secrets_to_redact:
+                    if sec:
+                        msg = msg.replace(sec, "***")
+                raise ConnectorError(f"{self.provider} network error: {msg}") from exc
             except httpx.HTTPError as exc:
                 msg = str(exc)
                 for sec in secrets_to_redact:

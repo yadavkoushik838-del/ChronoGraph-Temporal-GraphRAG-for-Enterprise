@@ -290,6 +290,7 @@ class JiraAdapter(BaseSourceAdapter):
                 "issue_type": raw.get("issue_type") or _nested_str(fields, "issuetype", "name"),
                 "status": raw.get("status") or _nested_str(fields, "status", "name"),
                 "priority": raw.get("priority") or _nested_str(fields, "priority", "name"),
+                "original_timestamp": raw.get("original_timestamp"),
                 "comment_count": len(comments) if isinstance(comments, list) else 0,
             }.items()
             if v is not None

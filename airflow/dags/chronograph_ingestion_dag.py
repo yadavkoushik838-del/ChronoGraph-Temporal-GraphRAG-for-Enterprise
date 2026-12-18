@@ -206,8 +206,11 @@ def task_sync_configured_connectors(graph_store: Any = None, **context) -> dict[
             try:
                 sync_res = manager.sync_connector(provider, graph_store=store)
                 results[provider] = sync_res
-                if sync_res.get("records_failed", 0) > 0:
-                    failures.append(f"{provider}: {sync_res['records_failed']} failed record(s)")
+                if sync_res.get("records_failed", 0) > 0 or sync_res.get("target_errors"):
+                    failures.append(
+                        f"{provider}: failed_records={sync_res.get('records_failed', 0)} "
+                        f"target_errors={sync_res.get('target_errors') or {}}"
+                    )
             except Exception as exc:
                 logger.error("Connector %s sync encountered error: %s", provider, exc)
                 results[provider] = {"error": str(exc)}

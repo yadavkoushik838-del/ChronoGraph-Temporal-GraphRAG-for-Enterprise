@@ -12,9 +12,9 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 - `POST /api/settings/test-connection` — Probes Neo4j and Ollama connectivity live (protected if API key enabled).
 
 ## Enterprise SaaS Connectors
-- `GET /api/connectors` — Lists Slack, GitHub, and Jira configuration status, configured targets, last sync time, summary `cursor`, isolated per-target `target_cursors`, and last error.
+- `GET /api/connectors` — Lists Slack, GitHub, and Jira configuration status, configured targets, last sync time, summary `cursor`, isolated per-target/stream `target_cursors` (including independent GitHub `#issues` / `#commits` watermarks), and last error.
 - `POST /api/connectors/{provider}/test` — Executes live auth validation (`auth.test`, `/user`, `/rest/api/3/myself`) for `slack`, `github`, or `jira`.
-- `POST /api/connectors/{provider}/sync` — Performs incremental API synchronization (`ConnectorSyncRequest`: optional `since`, `targets`, `limit`, `use_llm_extraction`), validates & upserts records with content-hash change detection (`records_updated`, `records_duplicates`), extracts graph triples, replaces stale source edges on edits, persists provenance, and updates per-target `target_cursors_after`.
+- `POST /api/connectors/{provider}/sync` — Performs incremental API synchronization (`ConnectorSyncRequest`: optional `since`, `targets`, `limit`, `use_llm_extraction`), validates & upserts records with content-hash change detection (`records_updated`, `records_duplicates`), extracts graph triples, replaces stale source edges on edits, persists provenance via Phase 2.1B staged `:IngestionState` transactions, isolates independent targets/streams so failures do not block healthy targets or advance failed/truncated cursors, and returns `target_cursors_after` and `target_errors`.
 
 ## Ingestion
 - `POST /api/ingest/sample?include_all=true&extraction_mode=auto&force_reingest=false` — Loads and extracts synthetic sample enterprise records.

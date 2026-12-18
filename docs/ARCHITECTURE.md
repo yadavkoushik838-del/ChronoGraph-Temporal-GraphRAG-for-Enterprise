@@ -7,11 +7,11 @@ Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datas
         │
         ▼
 [Module 1: Ingestion Pipeline & Enterprise Connectors]
-  - Slack Web API (OAuth bot token, channels, paginated threads, users, permalinks, per-channel cursors)
-  - GitHub REST API (PAT, issues, PRs, paginated reviews & comments, commits, per-repo cursors)
-  - Jira REST API (Cloud Basic Auth / Data Center PAT, JQL, ADF text, changelog transitions, per-project cursors)
-  - Retry/429/5xx backoff, UTC ISO-8601 Normalization, SHA-256 Content-Hash Upsert & Deduplication
-  - Provenance Metadata (source_name, original_ref, synthetic flag)
+  - Slack Web API (OAuth bot token, conversations.list/history/replies cursor pagination, ::before progressive backfill for limit truncation, Decimal ts bounds, users, permalinks, per-channel cursors)
+  - GitHub REST API (PAT, issues/PRs updated-ASC with independent #issues watermarks, reverse-chronological commits with #commits & #commits_until backfill cursors, legacy repo key migration)
+  - Jira REST API (Cloud Basic Auth / Data Center PAT, v3 nextPageToken & v2 startAt/total pagination regardless of missing isLast, duplicate/empty-page loop guards, UTC/offset/fractional-second JQL & comparison handling, ADF text, changelog transitions, per-project cursors)
+  - Retry/429/5xx/transient-network backoff, UTC ISO-8601 Normalization, SHA-256 Content-Hash Upsert & Deduplication
+  - Provenance Metadata (source_name, original_ref, original_timestamp, synthetic flag)
         │
         ▼
 [Module 2: LlamaIndex + Ollama Graph Extractor]
@@ -42,7 +42,7 @@ Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datas
 [FastAPI Application Services & Modular Routers]
   - `create_app()` + `lifespan()` DI via `app.state.services` (`ServiceContainer`)
   - Shared `ingestion_service` (per-source concurrency locking, failure-safe persistence, bounded crash recovery) & `investigation_service` powering REST routes & Airflow DAG tasks
-  - `ConnectorManager` cursor safety (never advances target or summary cursors past failed records)
+  - `ConnectorManager` cursor safety (replaces `target_cursors` atomically via `ConnectorStateStore`, isolates fetch and ingestion failures per target/stream, preserves healthy target progress, holds failed and truncated backfill watermarks, exposes `target_errors`)
         │
         ▼
 [Next.js + Tailwind + React Flow Enterprise UI]

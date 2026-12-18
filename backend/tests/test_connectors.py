@@ -730,3 +730,467 @@ def test_connector_cursors_do_not_advance_past_failed_records(tmp_path, monkeypa
     assert sync2["cursor_after"] == "2024-03-02T10:00:00Z"
     assert mgr.state_store.get("github")["last_error"] is None
     assert "github-acme-alpha-pr-1" in store.get_seen_id_hashes()
+
+
+def test_jira_pagination_missing_is_last_empty_repeated_and_errors(tmp_path):
+    from app.connectors.base import ConnectorError
+
+    # 1. Missing isLast with startAt + total (Jira REST v2 style) must fetch ALL pages cleanly
+    def v2_no_is_last_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            return httpx.Response(410, text="gone")
+        if request.url.path == "/rest/api/2/search":
+            start_at = int(request.url.params.get("startAt", "0"))
+            pages = {
+                0: [
+                    {"key": "PLAT-1", "fields": {"summary": "Issue 1", "description": "Alice evaluated GCP.", "updated": "2024-01-01T10:00:00Z", "comment": {"comments": []}}},
+                    {"key": "PLAT-2", "fields": {"summary": "Issue 2", "description": "Bob evaluated Kubernetes.", "updated": "2024-01-02T10:00:00Z", "comment": {"comments": []}}},
+                ],
+                2: [
+                    {"key": "PLAT-3", "fields": {"summary": "Issue 3", "description": "Chen configured Terraform.", "updated": "2024-01-03T10:00:00Z", "comment": {"comments": []}}},
+                    {"key": "PLAT-4", "fields": {"summary": "Issue 4", "description": "Maya reviewed Prometheus.", "updated": "2024-01-04T10:00:00Z", "comment": {"comments": []}}},
+                ],
+                4: [
+                    {"key": "PLAT-5", "fields": {"summary": "Issue 5", "description": "Priya finalized Neo4j.", "updated": "2024-01-05T10:00:00Z", "comment": {"comments": []}}},
+                ],
+            }
+            # Note: deliberately omit "isLast" key and pass malformed string maxResults check elsewhere
+            return httpx.Response(
+                200,
+                json={"startAt": start_at, "maxResults": 2, "total": 5, "issues": pages.get(start_at, [])},
+            )
+        return httpx.Response(404)
+
+    jira_v2 = JiraConnector(
+        base_url="https://jira.acme.local",
+        api_token="pat-secret",
+        project_keys=["PLAT"],
+        transport=httpx.MockTransport(v2_no_is_last_handler),
+    )
+    recs, cursor, warns = jira_v2.fetch_records(limit=20)
+    assert warns == []
+    assert [r["id"] for r in recs] == ["PLAT-1", "PLAT-2", "PLAT-3", "PLAT-4", "PLAT-5"]
+    assert cursor == "2024-01-05T10:00:00Z"
+
+    # 2. Repeated page loop + empty page safety
+    def repeated_page_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            return httpx.Response(
+                200,
+                json={
+                    "nextPageToken": "tok-loop",
+                    "issues": [
+                        {"key": "LOOP-1", "fields": {"summary": "Stuck page", "updated": "2024-01-01T10:00:00Z", "comment": {"comments": []}}}
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    jira_loop = JiraConnector(
+        base_url="https://jira.acme.local",
+        api_token="pat-secret",
+        project_keys=["LOOP"],
+        transport=httpx.MockTransport(repeated_page_handler),
+    )
+    loop_recs, loop_cursor, loop_warns = jira_loop.fetch_records(since="2023-12-01T00:00:00Z", limit=50)
+    assert len(loop_recs) == 1
+    assert any("duplicate page" in w.lower() or "repeated" in w.lower() for w in loop_warns)
+    # Cursor must NOT advance when pagination aborted on duplicate page!
+    assert loop_cursor == "2023-12-01T00:00:00Z"
+
+    def empty_page_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"total": "not-an-int", "issues": []})
+
+    jira_empty = JiraConnector(
+        base_url="https://jira.acme.local",
+        api_token="pat-secret",
+        project_keys=["EMPTY"],
+        transport=httpx.MockTransport(empty_page_handler),
+    )
+    empty_recs, empty_cursor, empty_warns = jira_empty.fetch_records(since="2024-01-01T00:00:00Z")
+    assert empty_recs == []
+    assert empty_cursor == "2024-01-01T00:00:00Z"
+    assert empty_warns == []
+
+    # 3. Independent target isolation: OPS fails Page 2 API error while ARCH succeeds and keeps its cursor
+    def multi_proj_err_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/search/jql":
+            jql = request.url.params.get("jql", "")
+            start_at = int(request.url.params.get("startAt", "0"))
+            if 'project IN ("ARCH")' in jql:
+                return httpx.Response(
+                    200,
+                    json={
+                        "isLast": True,
+                        "issues": [
+                            {"key": "ARCH-10", "fields": {"summary": "ARCH healthy", "description": "Alice chose GCP.", "updated": "2024-04-01T12:00:00Z", "comment": {"comments": []}}}
+                        ],
+                    },
+                )
+            if 'project IN ("OPS")' in jql:
+                if start_at == 0:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "startAt": 0,
+                            "maxResults": 1,
+                            "total": 2,
+                            "issues": [
+                                {"key": "OPS-10", "fields": {"summary": "OPS p1", "updated": "2024-04-01T09:00:00Z", "comment": {"comments": []}}}
+                            ],
+                        },
+                    )
+                return httpx.Response(500, text="upstream jira server error")
+        return httpx.Response(404)
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    jira_err = JiraConnector(
+        base_url="https://jira.acme.local",
+        api_token="pat-secret",
+        project_keys=["ARCH", "OPS"],
+        max_retries=0,
+        transport=httpx.MockTransport(multi_proj_err_handler),
+    )
+    mgr = ConnectorManager(storage_dir=str(tmp_path), connectors={"jira": jira_err})
+    mgr.state_store.update("jira", {"cursor": "2024-03-01T00:00:00Z", "target_cursors": {"ARCH": "2024-03-01T00:00:00Z", "OPS": "2024-03-01T00:00:00Z"}})
+    res = mgr.sync_connector("jira", graph_store=store, extraction_mode="heuristic")
+    assert res["target_cursors_after"]["ARCH"] == "2024-04-01T12:00:00Z"
+    assert res["target_cursors_after"]["OPS"] == "2024-03-01T00:00:00Z"
+    assert res["cursor_after"] == "2024-03-01T00:00:00Z"
+    assert "OPS" in res["target_errors"]
+    assert "ARCH-10" in store.get_seen_id_hashes()
+
+    # Single failing project raises ConnectorError directly
+    jira_single_fail = JiraConnector(
+        base_url="https://jira.acme.local",
+        api_token="pat-secret",
+        project_keys=["OPS"],
+        max_retries=0,
+        transport=httpx.MockTransport(lambda req: httpx.Response(500, text="jira down")),
+    )
+    with pytest.raises(ConnectorError, match="HTTP 500"):
+        jira_single_fail.fetch_records()
+
+
+def test_jira_timezone_offsets_fractional_seconds_and_jql_ordering(tmp_path):
+    seen_jqls: list[str] = []
+    phase = {"step": 1}
+
+    def tz_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/rest/api/3/search/jql":
+            return httpx.Response(404)
+        jql = request.url.params.get("jql", "")
+        seen_jqls.append(jql)
+        if phase["step"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "isLast": True,
+                    "issues": [
+                        # 20:15:30.250+05:30 == 14:45:30.250000Z
+                        {"key": "TZ-1", "fields": {"summary": "IST update", "description": "Alice discussed GCP.", "updated": "2024-02-01T20:15:30.250+0530", "comment": {"comments": []}}},
+                        # 10:30:45-04:00 == 14:30:45Z (earlier in UTC even though 14:30 < 20:15)
+                        {"key": "TZ-2", "fields": {"summary": "EDT update", "description": "Bob reviewed AWS.", "updated": "2024-02-01T10:30:45-04:00", "comment": {"comments": []}}},
+                        # Legacy space format == 14:45:30.500000Z (strictly latest UTC)
+                        {"key": "TZ-3", "fields": {"summary": "Legacy fractional", "description": "Chen tuned Kubernetes.", "updated": "2024-02-01 14:45:30.500", "comment": {"comments": []}}},
+                    ],
+                },
+            )
+        # Step 2: minute-level JQL returns an older boundary issue (< 14:45:30.500Z), exact boundary duplicate, and newer fractional issue
+        return httpx.Response(
+            200,
+            json={
+                "isLast": True,
+                "issues": [
+                    {"key": "TZ-OLD", "fields": {"summary": "Older sub-minute", "description": "Old event.", "updated": "2024-02-01T14:45:10Z", "comment": {"comments": []}}},
+                    {"key": "TZ-3", "fields": {"summary": "Legacy fractional", "description": "Chen tuned Kubernetes.", "updated": "2024-02-01 14:45:30.500", "comment": {"comments": []}}},
+                    {"key": "TZ-4", "fields": {"summary": "Newer fractional", "description": "Maya approved Terraform.", "updated": "2024-02-01T14:45:30.900Z", "comment": {"comments": []}}},
+                ],
+            },
+        )
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    jira = JiraConnector(
+        base_url="https://jira.acme.local",
+        api_token="pat-secret",
+        project_keys=["TZ"],
+        transport=httpx.MockTransport(tz_handler),
+    )
+    mgr = ConnectorManager(storage_dir=str(tmp_path), connectors={"jira": jira})
+
+    sync1 = mgr.sync_connector("jira", graph_store=store, extraction_mode="heuristic")
+    assert sync1["records_valid"] == 3
+    # Cursor must be exact UTC with preserved fractional seconds (not 20:15 naive string!)
+    assert sync1["target_cursors_after"]["TZ"] == "2024-02-01T14:45:30.500000Z"
+    assert store.local_store.sources["TZ-1"]["metadata"]["original_timestamp"] == "2024-02-01T20:15:30.250+0530"
+
+    phase["step"] = 2
+    sync2 = mgr.sync_connector("jira", graph_store=store, extraction_mode="heuristic")
+    # JQL floored to UTC minute boundary 14:45; sub-minute TZ-OLD filtered client-side; TZ-3 deduped; TZ-4 ingested!
+    assert 'updated >= "2024-02-01 14:45"' in seen_jqls[-1]
+    assert sync2["records_fetched"] == 2
+    assert sync2["records_duplicates"] == 1
+    assert sync2["records_valid"] == 1
+    assert sync2["target_cursors_after"]["TZ"] == "2024-02-01T14:45:30.900000Z"
+    assert "TZ-OLD" not in store.get_seen_id_hashes()
+    assert "TZ-4" in store.get_seen_id_hashes()
+
+    # Optional non-UTC Jira server timezone shifts JQL date cleanly
+    jira_ny = JiraConnector(
+        base_url="https://jira.acme.local",
+        api_token="pat-secret",
+        project_keys=["TZ"],
+        jql_timezone="America/New_York",
+        transport=httpx.MockTransport(tz_handler),
+    )
+    jira_ny.fetch_records(since="2024-02-01T20:15:30.250+05:30")
+    # 20:15:30+05:30 == 14:45:30 UTC == 09:45:30 EST (-05:00)
+    assert 'updated >= "2024-02-01 09:45"' in seen_jqls[-1]
+
+
+def test_slack_historical_backfill_multi_page_rate_limit_and_error_isolation(tmp_path):
+    # Reverse-chronological history in C100: [500, 400, 300] on p1 and [200, 100] on p2
+    all_c100 = [
+        {"ts": "1700000500.000100", "user": "U1", "text": "Alice finalized GCP migration plan."},
+        {"ts": "1700000400.000100", "user": "U1", "text": "Bob evaluated Kubernetes costs."},
+        {"ts": "1700000300.000100", "user": "U1", "text": "Chen wrote Terraform modules."},
+        {"ts": "1700000200.000100", "user": "U1", "text": "Maya tested Cloud SQL failover."},
+        {"ts": "1700000100.000100", "user": "U1", "text": "Priya raised early AWS concerns."},
+    ]
+    transient = {"c100_timeouts": 0}
+    c200_fail = {"enabled": False}
+
+    def slack_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.split("/")[-1]
+        if path == "auth.test":
+            return httpx.Response(200, json={"ok": True, "team": "Acme", "url": "https://acme.slack.com"})
+        if path == "users.info":
+            return httpx.Response(200, json={"ok": True, "user": {"profile": {"real_name": "Engineer"}}})
+        if path == "conversations.history":
+            ch = request.url.params.get("channel")
+            if ch == "C100":
+                if transient["c100_timeouts"] == 0:
+                    transient["c100_timeouts"] += 1
+                    raise httpx.ReadTimeout("simulated transient timeout", request=request)
+                oldest = request.url.params.get("oldest")
+                latest = request.url.params.get("latest")
+                filtered = [
+                    m for m in all_c100
+                    if (not oldest or float(m["ts"]) > float(oldest))
+                    and (not latest or float(m["ts"]) < float(latest))
+                ]
+                page_limit = int(request.url.params.get("limit", "100"))
+                cursor = int(request.url.params.get("cursor") or "0")
+                chunk = filtered[cursor : cursor + page_limit]
+                has_more = (cursor + page_limit) < len(filtered)
+                next_cur = str(cursor + page_limit) if has_more else ""
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "has_more": has_more,
+                        "response_metadata": {"next_cursor": next_cur},
+                        "messages": chunk,
+                    },
+                )
+            if ch == "C200":
+                if c200_fail["enabled"]:
+                    return httpx.Response(500, json={"ok": False, "error": "internal_error"})
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "has_more": False, "messages": [{"ts": "1700000600.000100", "user": "U1", "text": "C200 message."}]},
+                )
+        return httpx.Response(404)
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    slack = SlackConnector(
+        bot_token="xoxb-backfill",
+        channel_ids=["C100"],
+        max_retries=2,
+        sleep_fn=lambda _: None,
+        transport=httpx.MockTransport(slack_handler),
+    )
+    mgr = ConnectorManager(storage_dir=str(tmp_path), connectors={"slack": slack})
+
+    # Incremental backfill across 3 limited runs retrieves ALL 5 older messages progressively
+    r1 = mgr.sync_connector("slack", graph_store=store, limit=2, extraction_mode="heuristic")
+    assert r1["records_valid"] == 2
+    # High watermark must NOT jump to 500 while 300/200/100 are still pending!
+    assert "C100" not in r1["target_cursors_after"]
+    assert r1["target_cursors_after"]["C100::before"] == "1700000400.000100"
+    assert r1["cursor_after"] is None
+
+    r2 = mgr.sync_connector("slack", graph_store=store, limit=2, extraction_mode="heuristic")
+    assert r2["records_valid"] == 2
+    assert r2["target_cursors_after"]["C100::before"] == "1700000200.000100"
+    assert "C100" not in r2["target_cursors_after"]
+
+    r3 = mgr.sync_connector("slack", graph_store=store, limit=2, extraction_mode="heuristic")
+    assert r3["records_valid"] == 1
+    assert "C100::before" not in r3["target_cursors_after"]
+    assert "C100::pending_max" not in r3["target_cursors_after"]
+    assert r3["target_cursors_after"]["C100"] == "1700000500.000100"
+    assert r3["cursor_after"] == "1700000500.000100"
+    for ts_suffix in ("100", "200", "300", "400", "500"):
+        assert f"slack-C100-1700000{ts_suffix}.000100" in store.get_seen_id_hashes()
+
+    # Re-syncing commits nothing duplicate
+    r4 = mgr.sync_connector("slack", graph_store=store, limit=10, extraction_mode="heuristic")
+    assert r4["records_fetched"] == 0
+    assert r4["records_valid"] == 0
+
+    # Multi-channel failure isolation: C200 fails while C100 picks up newer message cleanly
+    all_c100.insert(0, {"ts": "1700000900.000100", "user": "U1", "text": "Alice deployed Neo4j cluster."})
+    c200_fail["enabled"] = True
+    slack_multi = SlackConnector(
+        bot_token="xoxb-backfill",
+        channel_ids=["C100", "C200"],
+        max_retries=0,
+        sleep_fn=lambda _: None,
+        transport=httpx.MockTransport(slack_handler),
+    )
+    mgr.connectors["slack"] = slack_multi
+    rm = mgr.sync_connector("slack", graph_store=store, limit=20, extraction_mode="heuristic")
+    assert rm["target_cursors_after"]["C100"] == "1700000900.000100"
+    assert "C200" not in rm["target_cursors_after"]
+    assert "C200" in rm["target_errors"]
+
+
+def test_github_independent_issue_commit_cursors_legacy_migration_and_backfill(tmp_path, monkeypatch):
+    from app.services import ingestion_service
+
+    commits_fail = {"enabled": False}
+    seen_issue_since: list[str | None] = []
+    seen_commit_params: list[tuple[str | None, str | None]] = []
+
+    all_commits = [
+        {"sha": "cccc4444", "html_url": "https://github.com/acme/svc/commit/cccc4444", "author": {"login": "Alice"}, "commit": {"message": "feat: commit 4", "author": {"name": "Alice", "date": "2024-04-04T10:00:00Z"}}},
+        {"sha": "cccc3333", "html_url": "https://github.com/acme/svc/commit/cccc3333", "author": {"login": "Bob"}, "commit": {"message": "feat: commit 3", "author": {"name": "Bob", "date": "2024-04-03T10:00:00Z"}}},
+        {"sha": "cccc2222", "html_url": "https://github.com/acme/svc/commit/cccc2222", "author": {"login": "Chen"}, "commit": {"message": "feat: commit 2", "author": {"name": "Chen", "date": "2024-04-02T10:00:00Z"}}},
+        {"sha": "cccc1111", "html_url": "https://github.com/acme/svc/commit/cccc1111", "author": {"login": "Maya"}, "commit": {"message": "feat: commit 1", "author": {"name": "Maya", "date": "2024-04-01T10:00:00Z"}}},
+    ]
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/svc/pulls/10/reviews":
+            return httpx.Response(200, json=[])
+        if path == "/repos/acme/svc/issues":
+            since_val = request.url.params.get("since")
+            seen_issue_since.append(since_val)
+            items = [
+                {
+                    "number": 10,
+                    "title": "Modernize Kubernetes ingress",
+                    "body": "Alice proposed Envoy on GCP.",
+                    "state": "open",
+                    "updated_at": "2024-02-15T10:00:00Z",
+                    "user": {"login": "Alice"},
+                    "comments": 0,
+                    "pull_request": {},
+                    "html_url": "https://github.com/acme/svc/pull/10",
+                }
+            ]
+            items = [it for it in items if not since_val or it["updated_at"] >= since_val]
+            return httpx.Response(200, json=items)
+
+        if path == "/repos/acme/svc/commits":
+            if commits_fail["enabled"]:
+                return httpx.Response(500, json={"message": "commit endpoint failure"})
+            since_val = request.url.params.get("since")
+            until_val = request.url.params.get("until")
+            seen_commit_params.append((since_val, until_val))
+            filtered = [
+                c for c in all_commits
+                if (not since_val or c["commit"]["author"]["date"] >= since_val)
+                and (not until_val or c["commit"]["author"]["date"] <= until_val)
+            ]
+            return httpx.Response(200, json=filtered)
+        return httpx.Response(404)
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    gh = GitHubConnector(
+        token="ghp_sep",
+        repos=["acme/svc"],
+        max_retries=0,
+        sleep_fn=lambda _: None,
+        transport=httpx.MockTransport(gh_handler),
+    )
+    mgr = ConnectorManager(storage_dir=str(tmp_path), connectors={"github": gh})
+
+    # 1. Pre-2.1C legacy cursor migrates safely to independent #issues & #commits; failed commits never block #issues
+    mgr.state_store.update("github", {"target_cursors": {"acme/svc": "2024-01-01T00:00:00Z"}})
+    commits_fail["enabled"] = True
+    s1 = mgr.sync_connector("github", graph_store=store, limit=10, extraction_mode="heuristic")
+    assert s1["target_cursors_after"]["acme/svc#issues"] == "2024-02-15T10:00:00Z"
+    assert "acme/svc#commits" not in s1["target_cursors_after"]
+    assert s1["target_cursors_after"]["acme/svc"] == "2024-01-01T00:00:00Z"
+    assert "acme/svc#commits" in s1["target_errors"]
+
+    # 2. Recover commits with limit=3 (1 inclusive boundary PR + 2 commits) -> #commits_until backfills older commits cleanly!
+    commits_fail["enabled"] = False
+    s2 = mgr.sync_connector("github", graph_store=store, limit=3, extraction_mode="heuristic")
+    # First commit query inherited legacy 2024-01-01T00:00:00Z (NOT #issues' 2024-02-15)
+    assert seen_commit_params[-1][0] == "2024-01-01T00:00:00Z"
+    assert s2["target_cursors_after"]["acme/svc#commits_until"] == "2024-04-03T10:00:00Z"
+    assert "acme/svc#commits" not in s2["target_cursors_after"]
+
+    # Complete backfill
+    s3 = mgr.sync_connector("github", graph_store=store, limit=5, extraction_mode="heuristic")
+    assert "acme/svc#commits_until" not in s3["target_cursors_after"]
+    assert s3["target_cursors_after"]["acme/svc#commits"] == "2024-04-04T10:00:00Z"
+    assert s3["target_cursors_after"]["acme/svc#issues"] == "2024-02-15T10:00:00Z"
+    assert s3["target_cursors_after"]["acme/svc"] == "2024-02-15T10:00:00Z"
+    for prefix in ("111", "222", "333", "444"):
+        assert f"github-acme-svc-commit-cccc{prefix}" in store.get_seen_id_hashes()
+
+    # 3. Ingestion failure on a new PR holds #issues while letting a new commit advance #commits cleanly
+    real_extract = ingestion_service.extract_structured_record
+
+    def _fail_pr_only(record_dict, **kwargs):
+        if record_dict.get("id") == "github-acme-svc-pr-11":
+            raise RuntimeError("simulated PR extraction failure")
+        return real_extract(record_dict, **kwargs)
+
+    monkeypatch.setattr(ingestion_service, "extract_structured_record", _fail_pr_only)
+
+    def gh_mixed_fail_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/acme/svc/pulls/11/reviews":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/repos/acme/svc/issues":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "number": 11,
+                        "title": "Failing PR",
+                        "body": "Bob proposed AWS removal.",
+                        "state": "open",
+                        "updated_at": "2024-05-01T10:00:00Z",
+                        "user": {"login": "Bob"},
+                        "comments": 0,
+                        "pull_request": {},
+                        "html_url": "https://github.com/acme/svc/pull/11",
+                    }
+                ],
+            )
+        if request.url.path == "/repos/acme/svc/commits":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "sha": "cccc5555",
+                        "html_url": "https://github.com/acme/svc/commit/cccc5555",
+                        "author": {"login": "Alice"},
+                        "commit": {"message": "feat: commit 5 on GCP", "author": {"name": "Alice", "date": "2024-05-02T10:00:00Z"}},
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    mgr.connectors["github"] = GitHubConnector(token="ghp_sep", repos=["acme/svc"], transport=httpx.MockTransport(gh_mixed_fail_handler))
+    s4 = mgr.sync_connector("github", graph_store=store, limit=10, extraction_mode="heuristic")
+    assert s4["records_failed"] == 1
+    assert s4["target_cursors_after"]["acme/svc#commits"] == "2024-05-02T10:00:00Z"
+    assert s4["target_cursors_after"]["acme/svc#issues"] == "2024-02-15T10:00:00Z"
+    assert "github-acme-svc-commit-cccc555" in store.get_seen_id_hashes()
+    assert "github-acme-svc-pr-11" not in store.get_seen_id_hashes()

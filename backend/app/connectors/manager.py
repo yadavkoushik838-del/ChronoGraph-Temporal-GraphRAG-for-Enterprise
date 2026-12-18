@@ -11,12 +11,12 @@ from app.connectors.slack import SlackConnector
 from app.extraction.ollama_client import OllamaClientManager
 
 
-def _resolve_record_target(
+def _resolve_record_targets(
     provider: str,
     failed_entry: dict[str, Any],
     raw_records: list[dict[str, Any]],
-) -> str | None:
-    """Resolve the incremental target cursor key associated with a failed record."""
+) -> list[str]:
+    """Resolve cursor keys impacted by a failed record (including stream keys for GitHub)."""
     idx = failed_entry.get("index")
     raw = (
         raw_records[idx]
@@ -26,29 +26,41 @@ def _resolve_record_target(
     rec = failed_entry.get("record") if isinstance(failed_entry.get("record"), dict) else {}
     meta = rec.get("metadata") if isinstance(rec.get("metadata"), dict) else {}
 
+    keys: list[str] = []
     if rec.get("target"):
-        return str(rec["target"])
+        keys.append(str(rec["target"]))
     if raw.get("target"):
-        return str(raw["target"])
+        keys.append(str(raw["target"]))
 
     rid = str(failed_entry.get("record_id") or rec.get("id") or raw.get("id") or "")
 
     if provider == "github":
-        repo = raw.get("repository") or rec.get("repository") or meta.get("repository")
+        repo = raw.get("repository") or rec.get("repository") or meta.get("repo") or meta.get("repository")
+        kind = str(raw.get("kind") or rec.get("kind") or meta.get("kind") or "")
         if repo:
-            return str(repo)
+            repo_str = str(repo)
+            if kind == "commit" or "-commit-" in rid:
+                keys.append(f"{repo_str}#commits")
+            elif kind in {"issue", "pull_request"} or "-pr-" in rid or "-issue-" in rid:
+                keys.append(f"{repo_str}#issues")
+            else:
+                keys.append(f"{repo_str}#issues")
+                keys.append(f"{repo_str}#commits")
+            keys.append(repo_str)
     elif provider == "jira":
         issue_key = raw.get("issue_key") or rec.get("issue_key") or meta.get("issue_key")
         if isinstance(issue_key, str) and "-" in issue_key:
-            return issue_key.split("-", 1)[0]
+            keys.append(issue_key.split("-", 1)[0])
     elif provider == "slack":
         ch_id = raw.get("channel_id") or rec.get("channel_id") or meta.get("channel_id")
         if ch_id:
-            return str(ch_id)
-        if rid.startswith("slack-") and "-" in rid[6:]:
-            return rid[6:].rsplit("-", 1)[0]
+            keys.append(str(ch_id))
+        elif rid.startswith("slack-") and "-" in rid[6:]:
+            ch_parsed = rid[6:].rsplit("-", 1)[0]
+            keys.append(ch_parsed)
 
-    return None
+    # Deduplicate while preserving order
+    return list(dict.fromkeys(k for k in keys if k))
 
 
 class ConnectorManager:
@@ -126,38 +138,94 @@ class ConnectorManager:
         )
 
         failed_entries = list(res.get("failed_records") or [])
-        failed_targets: set[str] = set()
+        fetch_failed_targets = dict(getattr(conn, "last_failed_targets", None) or {})
+        truncated_targets = set(getattr(conn, "last_truncated_targets", None) or ())
+
+        failed_target_keys: set[str] = set(fetch_failed_targets.keys())
+        for ft_key in list(fetch_failed_targets.keys()):
+            if "#" in ft_key:
+                failed_target_keys.add(ft_key.split("#", 1)[0])
+
         unresolved_failure = False
         for entry in failed_entries:
-            target_key = _resolve_record_target(provider, entry, raw_records)
-            if target_key:
-                failed_targets.add(target_key)
+            target_keys = _resolve_record_targets(provider, entry, raw_records)
+            if target_keys:
+                failed_target_keys.update(target_keys)
             else:
                 unresolved_failure = True
 
-        has_failures = bool(res.get("records_failed", 0) > 0 or failed_entries)
-        if unresolved_failure or (has_failures and not failed_targets and len(next_target_cursors) > 1):
-            # Cannot safely narrow which target failed, so keep all target cursors unchanged.
+        # Do not hold unrelated backfill state when one channel fails; protect failed targets' transient keys too
+        protected_prefixes = tuple(
+            f"{k}::" for k in failed_target_keys
+        ) + tuple(f"{k}#" for k in failed_target_keys if "#" not in k)
+
+        has_ingest_failures = bool(res.get("records_failed", 0) > 0 or failed_entries)
+        has_any_failures = has_ingest_failures or bool(fetch_failed_targets)
+
+        if unresolved_failure or (
+            has_ingest_failures
+            and not failed_target_keys
+            and len(next_target_cursors) > 1
+        ):
             merged_cursors = dict(saved_target_cursors)
-        elif has_failures and not failed_targets and len(next_target_cursors) == 1:
+        elif has_ingest_failures and not failed_target_keys and len(next_target_cursors) == 1:
             merged_cursors = dict(saved_target_cursors)
         else:
             merged_cursors = dict(saved_target_cursors)
+            # Remove transient backfill keys that the connector explicitly finished/popped
+            for prev_key in list(saved_target_cursors.keys()):
+                if ("::" in prev_key or "#commits_until" in prev_key or "#commits_pending_max" in prev_key) and prev_key not in next_target_cursors:
+                    is_protected = prev_key in failed_target_keys or prev_key.startswith(protected_prefixes)
+                    if not is_protected:
+                        merged_cursors.pop(prev_key, None)
+
             for target_key, cursor_val in next_target_cursors.items():
-                if target_key in failed_targets:
+                is_failed_key = target_key in failed_target_keys or (
+                    provider == "slack"
+                    and "::" in target_key
+                    and target_key.split("::", 1)[0] in failed_target_keys
+                ) or (
+                    provider == "github"
+                    and "#" in target_key
+                    and (
+                        target_key in failed_target_keys
+                        or target_key.rsplit("#", 1)[0] in failed_target_keys
+                        and target_key.endswith(("_until", "_pending_max"))
+                    )
+                )
+                if is_failed_key:
+                    continue
+                # For GitHub legacy repo key: protect when either stream failed for that repo
+                if provider == "github" and "#" not in target_key and target_key in failed_target_keys:
                     continue
                 merged_cursors[target_key] = cursor_val
 
-        if has_failures:
+        # Exclude transient backfill helper keys from max summary cursor calculation
+        committed_watermarks = [
+            v
+            for k, v in merged_cursors.items()
+            if "::" not in k and not k.endswith(("_until", "_pending_max"))
+        ]
+        if has_any_failures or truncated_targets:
             summary_cursor = saved_state.get("cursor")
+            err_parts: list[str] = []
+            if fetch_failed_targets:
+                err_parts.append(
+                    "; ".join(f"{k}: {v}" for k, v in fetch_failed_targets.items())
+                )
+            if has_ingest_failures:
+                err_parts.append(
+                    f"{len(failed_entries) or res['records_failed']} record(s) failed ingestion"
+                )
             last_error: str | None = (
-                f"{len(failed_entries) or res['records_failed']} record(s) failed ingestion; "
-                "cursor held for failed target(s)."
+                " | ".join(err_parts) + "; cursor held for failed target(s)."
+                if err_parts
+                else None
             )
         else:
             summary_cursor = (
                 next_cursor
-                or (max(merged_cursors.values()) if merged_cursors else None)
+                or (max(committed_watermarks) if committed_watermarks else None)
                 or saved_state.get("cursor")
             )
             last_error = None
@@ -172,7 +240,14 @@ class ConnectorManager:
                 "last_records_valid": res["records_valid"],
                 "last_records_updated": res["records_updated"],
             },
+            replace_target_cursors=True,
         )
+
+        target_errors = dict(fetch_failed_targets)
+        for entry in failed_entries:
+            t_keys = _resolve_record_targets(provider, entry, raw_records)
+            label = t_keys[0] if t_keys else "__global__"
+            target_errors.setdefault(label, str(entry.get("reason") or "ingestion failure"))
 
         return {
             "provider": provider,
@@ -188,6 +263,7 @@ class ConnectorManager:
             "cursor_before": effective_since,
             "cursor_after": summary_cursor,
             "target_cursors_after": merged_cursors,
+            "target_errors": target_errors,
             "demo_mode": not graph_store.available,
             "warnings": warnings,
             "errors": res["errors"],
