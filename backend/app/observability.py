@@ -599,9 +599,20 @@ class BackgroundTaskManager:
         correlation_id: str | None = None,
         tenant_context: Any | None = None,
         require_tenant_context: bool = False,
+        enforce_data_plane_guard: bool = False,
     ) -> threading.Thread | None:
         if require_tenant_context and tenant_context is None:
             raise RuntimeError("Tenant-scoped background task requires explicit TenantContext.")
+        if tenant_context is not None and (
+            enforce_data_plane_guard
+            or task_type in {"ingestion", "connector_sync", "query", "summarization"}
+        ):
+            from app.auth.context import enforce_default_workspace_data_plane
+
+            enforce_default_workspace_data_plane(
+                tenant_context,
+                default_workspace_id=settings.default_workspace_id,
+            )
 
         if self._stop_event.is_set():
             if self._metrics:

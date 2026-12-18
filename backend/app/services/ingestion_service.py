@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from app.config import settings
-from app.auth import TenantContext, get_current_tenant_context, tenant_context_scope
+from app.auth import TenantContext, enforce_default_workspace_data_plane, get_current_tenant_context, tenant_context_scope
 from app.extraction.extractor import extract_structured_record
 from app.extraction.ollama_client import OllamaClientManager
 from app.ingestion.pipeline import IngestionPipeline
@@ -135,6 +135,7 @@ def persist_normalized_records(
     allow_overwrite: bool = False,
     allow_content_updates: bool = False,
     record_indices: dict[str, int] | None = None,
+    tenant_context: TenantContext | None = None,
 ) -> dict[str, Any]:
     """Extract entities/relationships and persist atomic source+graph state for normalized records.
 
@@ -152,6 +153,8 @@ def persist_normalized_records(
        re-process the record idempotently.
     """
     updated_set = updated_record_ids or set()
+    ctx = tenant_context or get_current_tenant_context()
+    enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
     index_lookup = record_indices or {}
     stored_neo4j = 0
     entities_count = 0
@@ -359,6 +362,7 @@ def ingest_records_batch(
 ) -> dict[str, Any]:
     """Validate, deduplicate/reconcile, extract structured knowledge, and persist with failure-safe state."""
     ctx = tenant_context or get_current_tenant_context()
+    enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
     with tenant_context_scope(ctx):
         started_perf = time.monotonic()
         if hasattr(graph_store, "get_seen_id_hashes"):

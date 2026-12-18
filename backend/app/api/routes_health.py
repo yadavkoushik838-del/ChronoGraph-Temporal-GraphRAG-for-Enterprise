@@ -6,13 +6,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.api.deps import (
+    _ensure_production_auth_configured,
     get_connector_manager,
     get_graph_store,
     get_metrics,
     get_ollama_manager,
     get_services,
     require_permission,
-    require_platform_permission,
 )
 from app.auth import (
     PERM_PLATFORM_METRICS_READ,
@@ -21,7 +21,9 @@ from app.auth import (
     PERM_WS_CONNECTOR_WRITE,
     PERM_WS_SETTINGS_READ,
     PERM_WS_SETTINGS_WRITE,
+    RBACService,
     TenantContext,
+    log_authz_event,
 )
 from app.config import settings, settings_lock, update_runtime_settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
@@ -29,22 +31,48 @@ from app.connectors.manager import ConnectorManager
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.models import ConnectorSyncRequest, SettingsUpdateRequest
-from app.observability import MetricsRegistry, redact_secrets
-from app.security import authenticate_request, rate_limiter
+from app.observability import MetricsRegistry, get_correlation_id, redact_secrets
+from app.security import authenticate_request, is_production_env, rate_limiter
 from app.services.container import ServiceContainer
 from app.services.investigation_service import build_health_report
 
 router = APIRouter(prefix="/api", tags=["health-and-admin"])
 
 
-def _require_metrics_access(
-    request: Request,
-    services: ServiceContainer = Depends(get_services),
-) -> None:
+def _require_metrics_access(request: Request) -> None:
+    services = _ensure_production_auth_configured(request)
     principal = authenticate_request(request, services)
-    if principal.principal_type in {"api_key", "dev_bypass"}:
+    if principal.principal_type == "api_key":
         return
-    require_platform_permission(PERM_PLATFORM_METRICS_READ)(request)
+    if principal.principal_type == "dev_bypass":
+        if is_production_env():
+            raise HTTPException(status_code=503, detail="Development bypass prohibited in production.")
+        return
+
+    user = principal.user
+    assert user is not None
+    cid = get_correlation_id() or "req-unknown"
+    perms = RBACService.evaluate_platform_permissions(user.get("platform_role"))
+    if PERM_PLATFORM_METRICS_READ not in perms:
+        log_authz_event(
+            action="platform_access",
+            decision="deny",
+            principal_id=user["user_id"],
+            principal_type="user",
+            permission=PERM_PLATFORM_METRICS_READ,
+            reason="insufficient_platform_role",
+            correlation_id=cid,
+        )
+        raise HTTPException(status_code=403, detail=f"Permission denied: missing {PERM_PLATFORM_METRICS_READ}.")
+
+    log_authz_event(
+        action="platform_access",
+        decision="allow",
+        principal_id=user["user_id"],
+        principal_type="user",
+        permission=PERM_PLATFORM_METRICS_READ,
+        correlation_id=cid,
+    )
 
 
 @router.get("/live")
@@ -71,6 +99,10 @@ def liveness(
 def health(
     services: ServiceContainer = Depends(get_services),
 ) -> dict[str, Any]:
+    oidc_configured = bool(
+        (settings.oidc_issuer_url or "").strip()
+        or (services.oidc_authenticator and services.oidc_authenticator.is_configured())
+    )
     return build_health_report(
         services.graph_store,
         services.ollama_manager,
@@ -79,6 +111,7 @@ def health(
         include_totals=True,
         shutting_down=services.is_shutting_down,
         metrics=services.metrics,
+        oidc_configured=oidc_configured,
     )
 
 
@@ -90,6 +123,10 @@ def readiness(
     ),
     services: ServiceContainer = Depends(get_services),
 ) -> Any:
+    oidc_configured = bool(
+        (settings.oidc_issuer_url or "").strip()
+        or (services.oidc_authenticator and services.oidc_authenticator.is_configured())
+    )
     report = build_health_report(
         services.graph_store,
         services.ollama_manager,
@@ -98,6 +135,7 @@ def readiness(
         include_totals=False,
         shutting_down=services.is_shutting_down,
         metrics=services.metrics,
+        oidc_configured=oidc_configured,
     )
     if report.get("shutting_down"):
         return JSONResponse(status_code=503, content=report)

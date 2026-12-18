@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api import routes_auth, routes_graph, routes_health, routes_ingestion, routes_query
-from app.auth import IdentityConflictError, tenant_context_scope
+from app.auth import IdentityConflictError, WorkspaceNotPartitionedError, tenant_context_scope
 from app.config import settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
 from app.observability import (
@@ -234,6 +234,16 @@ def create_app() -> FastAPI:
     async def handle_identity_conflict(_request: Request, exc: IdentityConflictError):
         return JSONResponse(
             status_code=409,
+            content={
+                "detail": redact_secrets(str(exc)),
+                "correlation_id": get_correlation_id(),
+            },
+        )
+
+    @application.exception_handler(WorkspaceNotPartitionedError)
+    async def handle_workspace_not_partitioned(_request: Request, exc: WorkspaceNotPartitionedError):
+        return JSONResponse(
+            status_code=501,
             content={
                 "detail": redact_secrets(str(exc)),
                 "correlation_id": get_correlation_id(),

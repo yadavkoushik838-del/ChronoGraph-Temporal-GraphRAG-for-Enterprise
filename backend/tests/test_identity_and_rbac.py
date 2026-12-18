@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi.testclient import TestClient
 
 from app.auth import (
+    PERM_PLATFORM_ROLE_ASSIGN,
     PERM_WS_GRAPH_READ,
     ROLE_ANALYST,
     ROLE_ORG_ADMIN,
@@ -35,10 +36,12 @@ from app.auth import (
     MembershipRuleError,
     OIDCAuthError,
     OIDCAuthenticator,
+    OIDCConfigurationError,
     OIDCProviderConfig,
     RBACService,
     TenantContext,
     TokenRevocationStore,
+    WorkspaceNotPartitionedError,
     get_current_tenant_context,
     require_current_tenant_context,
 )
@@ -512,6 +515,21 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
         istore.upsert_org_membership(org_id=org_a["org_id"], user_id=u_viewer["user_id"], org_role=ROLE_ORG_MEMBER)
         istore.upsert_org_membership(org_id=org_a["org_id"], user_id=u_disabled["user_id"], org_role=ROLE_ORG_MEMBER)
 
+        # Assign Default-Org / Default-Workspace memberships for live single-tenant data-plane RBAC tests
+        for uid, o_role in (
+            (u_ws_admin["user_id"], ROLE_ORG_MEMBER),
+            (u_analyst["user_id"], ROLE_ORG_MEMBER),
+            (u_viewer["user_id"], ROLE_ORG_MEMBER),
+            (u_org_admin["user_id"], ROLE_ORG_ADMIN),
+            (u_member["user_id"], ROLE_ORG_MEMBER),
+            (u_disabled["user_id"], ROLE_ORG_MEMBER),
+        ):
+            istore.upsert_org_membership(org_id="default-org", user_id=uid, org_role=o_role)
+        istore.upsert_workspace_membership(org_id="default-org", workspace_id="default-workspace", user_id=u_ws_admin["user_id"], ws_role=ROLE_WS_ADMIN)
+        istore.upsert_workspace_membership(org_id="default-org", workspace_id="default-workspace", user_id=u_analyst["user_id"], ws_role=ROLE_ANALYST)
+        istore.upsert_workspace_membership(org_id="default-org", workspace_id="default-workspace", user_id=u_viewer["user_id"], ws_role=ROLE_VIEWER)
+        istore.upsert_workspace_membership(org_id="default-org", workspace_id="default-workspace", user_id=u_disabled["user_id"], ws_role=ROLE_VIEWER)
+
         # Assign Workspace A1 memberships (note Org Admin has NO ws_a2 membership -> restricted!)
         istore.upsert_workspace_membership(org_id=org_a["org_id"], workspace_id=ws_a1["workspace_id"], user_id=u_ws_admin["user_id"], ws_role=ROLE_WS_ADMIN)
         istore.upsert_workspace_membership(org_id=org_a["org_id"], workspace_id=ws_a1["workspace_id"], user_id=u_analyst["user_id"], ws_role=ROLE_ANALYST)
@@ -521,18 +539,19 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
         def hdr(sub: str, jti: str = "j1") -> dict[str, str]:
             return {"Authorization": f"Bearer {_mint_jwt(priv, kid='k1', iss=issuer, sub=sub, jti=f'{sub}-{jti}')}"}
 
+        ws_default_id = "default-workspace"
         ws_a1_id = ws_a1["workspace_id"]
         ws_a2_id = ws_a2["workspace_id"]
         ws_b1_id = ws_b1["workspace_id"]
 
         # Disabled user rejected
-        assert client.get(f"/api/workspaces/{ws_a1_id}/graph", headers=hdr("disabled-u")).status_code == 403
+        assert client.get(f"/api/workspaces/{ws_default_id}/graph", headers=hdr("disabled-u")).status_code == 403
 
         # /api/v1/auth/me resolves server-verified memberships
         me = client.get("/api/v1/auth/me", headers=hdr("analyst-a1"))
         assert me.status_code == 200
         assert me.json()["user"]["oidc_sub"] == "analyst-a1"
-        assert me.json()["workspaces"][0]["ws_role"] == ROLE_ANALYST
+        assert any(w["workspace_id"] == ws_a1_id and w["ws_role"] == ROLE_ANALYST for w in me.json()["workspaces"])
 
         # Forged client tenant / role override headers rejected unconditionally (HTTP 403)
         for bad_header in (
@@ -544,14 +563,14 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
             {"X-Tenant-Context": '{"org_id": "acme-b"}'},
         ):
             r_forged = client.get(
-                f"/api/workspaces/{ws_a1_id}/graph",
+                f"/api/workspaces/{ws_default_id}/graph",
                 headers={**hdr("analyst-a1"), **bad_header},
             )
             assert r_forged.status_code == 403, bad_header
 
-        # Workspace Administrator ingests data in ws_a1 -> succeeds (200)
+        # Workspace Administrator ingests data into default-workspace -> succeeds (200)
         ing = client.post(
-            f"/api/workspaces/{ws_a1_id}/ingest/records",
+            f"/api/workspaces/{ws_default_id}/ingest/records",
             headers=hdr("ws-admin-a1"),
             json={
                 "source_dataset": "rbac_test",
@@ -572,18 +591,18 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
         assert ing.json()["records_valid"] == 1
 
         # Viewer: allowed read-only graph/sources/summarize/query WITHOUT persisting conversations; blocked from all mutations
-        assert client.get(f"/api/workspaces/{ws_a1_id}/graph", headers=hdr("viewer-a1")).status_code == 200
-        assert client.get(f"/api/workspaces/{ws_a1_id}/sources", headers=hdr("viewer-a1")).status_code == 200
-        assert client.get(f"/api/workspaces/{ws_a1_id}/timeline", headers=hdr("viewer-a1")).status_code == 200
-        assert client.get(f"/api/workspaces/{ws_a1_id}/analytics", headers=hdr("viewer-a1")).status_code == 200
+        assert client.get(f"/api/workspaces/{ws_default_id}/graph", headers=hdr("viewer-a1")).status_code == 200
+        assert client.get(f"/api/workspaces/{ws_default_id}/sources", headers=hdr("viewer-a1")).status_code == 200
+        assert client.get(f"/api/workspaces/{ws_default_id}/timeline", headers=hdr("viewer-a1")).status_code == 200
+        assert client.get(f"/api/workspaces/{ws_default_id}/analytics", headers=hdr("viewer-a1")).status_code == 200
         assert client.post(
-            f"/api/workspaces/{ws_a1_id}/summarize",
+            f"/api/workspaces/{ws_default_id}/summarize",
             headers=hdr("viewer-a1"),
             json={"target_type": "technology", "target_name": "GCP"},
         ).status_code == 200
 
         vq = client.post(
-            f"/api/workspaces/{ws_a1_id}/query",
+            f"/api/workspaces/{ws_default_id}/query",
             headers=hdr("viewer-a1"),
             json={"question": "Who proposed GCP?"},
         )
@@ -592,7 +611,7 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
         assert services.conversations.list_sessions() == []
 
         v_stream = client.post(
-            f"/api/workspaces/{ws_a1_id}/query/stream",
+            f"/api/workspaces/{ws_default_id}/query/stream",
             headers=hdr("viewer-a1"),
             json={"question": "Who proposed GCP?"},
         )
@@ -601,19 +620,20 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
 
         # Viewer mutating attempts all denied (403)
         for method, path, kwargs in (
-            ("POST", f"/api/workspaces/{ws_a1_id}/ingest/records", {"json": {"records": [{"id": "x"}], "use_llm_extraction": False}}),
-            ("POST", f"/api/workspaces/{ws_a1_id}/conversations", {}),
-            ("PATCH", f"/api/workspaces/{ws_a1_id}/settings", {"json": {"extraction_mode": "heuristic"}}),
-            ("POST", f"/api/workspaces/{ws_a1_id}/connectors/github/sync", {"json": {}}),
-            ("POST", f"/api/workspaces/{ws_a1_id}/query", {"json": {"question": "Who proposed GCP?", "session_id": "chat-forced"}}),
-            ("POST", f"/api/v1/workspaces/{ws_a1_id}/memberships", {"json": {"user_id": u_member["user_id"], "ws_role": ROLE_ANALYST}}),
+            ("POST", f"/api/workspaces/{ws_default_id}/ingest/records", {"json": {"records": [{"id": "x"}], "use_llm_extraction": False}}),
+            ("POST", f"/api/workspaces/{ws_default_id}/conversations", {}),
+            ("PATCH", f"/api/workspaces/{ws_default_id}/settings", {"json": {"extraction_mode": "heuristic"}}),
+            ("POST", f"/api/workspaces/{ws_default_id}/connectors/github/sync", {"json": {}}),
+            ("POST", f"/api/workspaces/{ws_default_id}/query", {"json": {"question": "Who proposed GCP?", "session_id": "chat-forced"}}),
+            ("POST", f"/api/workspaces/{ws_default_id}/query/stream", {"json": {"question": "Who proposed GCP?", "session_id": "chat-forced"}}),
+            ("POST", f"/api/v1/workspaces/{ws_default_id}/memberships", {"json": {"user_id": u_member["user_id"], "ws_role": ROLE_ANALYST}}),
         ):
             r_deny = client.request(method, path, headers=hdr("viewer-a1"), **kwargs)
             assert r_deny.status_code == 403, f"Expected 403 for Viewer {method} {path}, got {r_deny.status_code}"
 
         # Analyst: can execute persisted queries + manage conversations, CANNOT administer/ingest/sync
         aq = client.post(
-            f"/api/workspaces/{ws_a1_id}/query",
+            f"/api/workspaces/{ws_default_id}/query",
             headers=hdr("analyst-a1"),
             json={"question": "Who proposed GCP?"},
         )
@@ -622,11 +642,11 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
         assert saved_sid is not None
         assert len(services.conversations.list_sessions()) == 1
 
-        assert client.post(f"/api/workspaces/{ws_a1_id}/ingest/sample?extraction_mode=heuristic", headers=hdr("analyst-a1")).status_code == 403
-        assert client.post(f"/api/v1/workspaces/{ws_a1_id}/memberships", headers=hdr("analyst-a1"), json={"user_id": u_member["user_id"], "ws_role": ROLE_WS_ADMIN}).status_code == 403
+        assert client.post(f"/api/workspaces/{ws_default_id}/ingest/sample?extraction_mode=heuristic", headers=hdr("analyst-a1")).status_code == 403
+        assert client.post(f"/api/v1/workspaces/{ws_default_id}/memberships", headers=hdr("analyst-a1"), json={"user_id": u_member["user_id"], "ws_role": ROLE_WS_ADMIN}).status_code == 403
 
         # Member (no workspace membership): cannot enter workspace OR grant admin privileges
-        assert client.get(f"/api/workspaces/{ws_a1_id}/graph", headers=hdr("plain-member")).status_code == 403
+        assert client.get(f"/api/workspaces/{ws_default_id}/graph", headers=hdr("plain-member")).status_code == 403
         assert client.post(
             f"/api/v1/orgs/{org_a['org_id']}/memberships",
             headers=hdr("plain-member"),
@@ -657,7 +677,8 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
             headers=hdr("org-admin"),
             json={"user_id": u_member["user_id"], "org_role": ROLE_ORG_OWNER},
         ).status_code == 403
-        # 3. Control-plane vs data-plane: Org Admin without workspace membership in ws_a2 cannot read ws_a2 sources/queries
+        # 3. Control-plane vs data-plane: Org Admin without workspace membership cannot read default-workspace or ws_a2 sources
+        assert client.get(f"/api/workspaces/{ws_default_id}/sources", headers=hdr("org-admin")).status_code == 403
         assert client.get(f"/api/workspaces/{ws_a2_id}/sources", headers=hdr("org-admin")).status_code == 403
 
         # Security Auditor: read-only org workspace inventory, zero mutation / workspace data plane
@@ -667,7 +688,7 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
             headers=hdr("sec-auditor"),
             json={"slug": "nope", "name": "Nope"},
         ).status_code == 403
-        assert client.get(f"/api/workspaces/{ws_a1_id}/sources", headers=hdr("sec-auditor")).status_code == 403
+        assert client.get(f"/api/workspaces/{ws_default_id}/sources", headers=hdr("sec-auditor")).status_code == 403
 
         # Platform Support: audited access to control-plane health summary & metrics ONLY; blocked from org provisioning & customer data
         caplog.set_level(logging.INFO, logger="chronograph.audit")
@@ -680,9 +701,9 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
             headers=hdr("plat-supp"),
             json={"slug": "rogue", "name": "Rogue"},
         ).status_code == 403
-        assert client.get(f"/api/workspaces/{ws_a1_id}/sources", headers=hdr("plat-supp")).status_code == 403
+        assert client.get(f"/api/workspaces/{ws_default_id}/sources", headers=hdr("plat-supp")).status_code == 403
         assert client.post(
-            f"/api/workspaces/{ws_a1_id}/query",
+            f"/api/workspaces/{ws_default_id}/query",
             headers=hdr("plat-supp"),
             json={"question": "Who proposed GCP?"},
         ).status_code == 403
@@ -695,31 +716,50 @@ def test_end_to_end_oidc_membership_rbac_and_tenant_isolation(tmp_path, caplog):
             json={"slug": "acme-c", "name": "Acme C"},
         )
         assert pa_prov.status_code == 200
-        assert client.get(f"/api/workspaces/{ws_a1_id}/sources", headers=hdr("plat-admin")).status_code == 403
+        assert client.get(f"/api/workspaces/{ws_default_id}/sources", headers=hdr("plat-admin")).status_code == 403
 
-        # Archived workspace permits reads and blocks mutations
-        arch = client.patch(
+        # Archived workspace permits reads and blocks mutations (verified on default-workspace + audit log on ws_a1)
+        arch_ws_a1 = client.patch(
             f"/api/v1/orgs/{org_a['org_id']}/workspaces/{ws_a1_id}/status",
             headers=hdr("org-admin"),
             json={"status": "archived"},
         )
-        assert arch.status_code == 200
-        assert client.get(f"/api/workspaces/{ws_a1_id}/sources", headers=hdr("ws-admin-a1")).status_code == 200
+        assert arch_ws_a1.status_code == 200
+        assert any(r.name == "chronograph.audit" and "workspace_status_updated" in r.message for r in caplog.records)
+
+        arch_def = client.patch(
+            f"/api/v1/orgs/default-org/workspaces/{ws_default_id}/status",
+            headers=hdr("org-admin"),
+            json={"status": "archived"},
+        )
+        assert arch_def.status_code == 200
+        assert client.get(f"/api/workspaces/{ws_default_id}/sources", headers=hdr("ws-admin-a1")).status_code == 200
         assert client.post(
-            f"/api/workspaces/{ws_a1_id}/ingest/records",
+            f"/api/workspaces/{ws_default_id}/ingest/records",
             headers=hdr("ws-admin-a1"),
             json={"records": [{"id": "blocked"}], "use_llm_extraction": False},
         ).status_code == 403
 
         # Organization suspension blocks all members immediately
         susp = client.patch(
-            f"/api/v1/platform/orgs/{org_a['org_id']}/status",
+            "/api/v1/platform/orgs/default-org/status",
             headers=hdr("plat-admin"),
             json={"status": "suspended"},
         )
         assert susp.status_code == 200
-        assert client.get(f"/api/workspaces/{ws_a1_id}/sources", headers=hdr("ws-admin-a1")).status_code == 403
+        assert client.get(f"/api/workspaces/{ws_default_id}/sources", headers=hdr("ws-admin-a1")).status_code == 403
         assert client.get("/api/workspaces/does-not-exist/sources", headers=hdr("ws-admin-a1")).status_code == 403
+
+        # HTTP token self-revocation immediately rejects subsequent replay of that JWT
+        rev_hdr = hdr("plat-admin", jti="self-revoke-1")
+        assert client.get("/api/metrics", headers=rev_hdr).status_code == 200
+        rev_res = client.post(
+            "/api/v1/auth/tokens/revoke",
+            headers=rev_hdr,
+            json={"jti": "plat-admin-self-revoke-1", "exp": time.time() + 300},
+        )
+        assert rev_res.status_code == 200
+        assert client.get("/api/metrics", headers=rev_hdr).status_code == 401
 
 
 def test_tenant_context_propagation_background_jobs_legacy_key_and_prod_dev_bypass_guard(tmp_path):
@@ -817,5 +857,577 @@ def test_tenant_context_propagation_background_jobs_legacy_key_and_prod_dev_bypa
         settings.app_env = orig_env
         settings.auth_mode = orig_mode
         settings.chronograph_api_key = orig_key
+        settings.neo4j_password = orig_pw
+        settings.storage_dir = orig_storage
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase 3.2A Security Remediation Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_non_default_workspace_data_plane_routes_and_services_fail_closed(tmp_path):
+    from app.models import QueryRequest, SummarizeRequest
+    from app.services.ingestion_service import ingest_records_batch
+    from app.services.investigation_service import run_query, stream_query
+    from app.summarization.summarizer import summarize_graph_scope
+
+    priv, jwk = _generate_rsa_keypair()
+    issuer = "https://idp.chronograph.local/realms/chronograph"
+    client, services, _ = _make_isolated_oidc_client(
+        tmp_path,
+        issuer=issuer,
+        jwks_by_kid={"k1": jwk},
+        jwks_uri=f"{issuer}/protocol/openid-connect/certs",
+    )
+    orig_ext_mode = settings.extraction_mode
+
+    def hdr(sub: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {_mint_jwt(priv, kid='k1', iss=issuer, sub=sub)}"}
+
+    try:
+        with client:
+            istore: IdentityStore = services.identity_store
+            org_b = istore.create_organization(slug="org-beta", name="Org Beta")
+            ws_b = istore.create_workspace(org_id=org_b["org_id"], slug="ws-beta", name="WS Beta")
+
+            admin_def = istore.create_user(oidc_issuer=issuer, oidc_sub="def-admin")
+            istore.upsert_org_membership(org_id="default-org", user_id=admin_def["user_id"], org_role=ROLE_ORG_OWNER)
+            istore.upsert_workspace_membership(
+                org_id="default-org",
+                workspace_id="default-workspace",
+                user_id=admin_def["user_id"],
+                ws_role=ROLE_WS_ADMIN,
+            )
+
+            admin_b = istore.create_user(oidc_issuer=issuer, oidc_sub="beta-admin")
+            istore.upsert_org_membership(org_id=org_b["org_id"], user_id=admin_b["user_id"], org_role=ROLE_ORG_OWNER)
+            istore.upsert_workspace_membership(
+                org_id=org_b["org_id"],
+                workspace_id=ws_b["workspace_id"],
+                user_id=admin_b["user_id"],
+                ws_role=ROLE_WS_ADMIN,
+            )
+
+            # Populate default-workspace with graph records and a conversation
+            ing_ok = client.post(
+                "/api/workspaces/default-workspace/ingest/records",
+                headers=hdr("def-admin"),
+                json={
+                    "source_dataset": "default_seed",
+                    "use_llm_extraction": False,
+                    "records": [
+                        {
+                            "id": "def-rec-1",
+                            "source": "slack",
+                            "timestamp": "2023-06-01T10:00:00Z",
+                            "user": "Alice",
+                            "channel": "#arch",
+                            "text": "Alice proposed migrating billing workloads to GCP.",
+                        }
+                    ],
+                },
+            )
+            assert ing_ok.status_code == 200
+            q_def = client.post(
+                "/api/workspaces/default-workspace/query",
+                headers=hdr("def-admin"),
+                json={"question": "Who proposed GCP?"},
+            )
+            assert q_def.status_code == 200
+            sid = q_def.json()["session_id"]
+
+            ws_b_id = ws_b["workspace_id"]
+            blocked_calls = [
+                ("GET", f"/api/workspaces/{ws_b_id}/graph", {}),
+                ("GET", f"/api/workspaces/{ws_b_id}/graph/node/Technology:gcp", {}),
+                ("GET", f"/api/workspaces/{ws_b_id}/timeline", {}),
+                ("GET", f"/api/workspaces/{ws_b_id}/sources", {}),
+                ("GET", f"/api/workspaces/{ws_b_id}/sources/def-rec-1", {}),
+                ("GET", f"/api/workspaces/{ws_b_id}/analytics", {}),
+                ("POST", f"/api/workspaces/{ws_b_id}/query", {"json": {"question": "Who proposed GCP?"}}),
+                ("POST", f"/api/workspaces/{ws_b_id}/query/stream", {"json": {"question": "Who proposed GCP?"}}),
+                ("POST", f"/api/workspaces/{ws_b_id}/summarize", {"json": {"target_type": "technology", "target_name": "GCP"}}),
+                ("GET", f"/api/workspaces/{ws_b_id}/conversations", {}),
+                ("POST", f"/api/workspaces/{ws_b_id}/conversations", {}),
+                ("GET", f"/api/workspaces/{ws_b_id}/conversations/{sid}", {}),
+                ("DELETE", f"/api/workspaces/{ws_b_id}/conversations/{sid}", {}),
+                ("POST", f"/api/workspaces/{ws_b_id}/ingest/sample?extraction_mode=heuristic", {}),
+                ("POST", f"/api/workspaces/{ws_b_id}/ingest/records", {"json": {"records": [{"id": "leak-rec"}], "use_llm_extraction": False}}),
+                ("POST", f"/api/workspaces/{ws_b_id}/ingest/upload", {"files": {"file": ("batch.json", b"[]", "application/json")}}),
+                ("GET", f"/api/workspaces/{ws_b_id}/ingest/history", {}),
+                ("GET", f"/api/workspaces/{ws_b_id}/settings", {}),
+                ("PATCH", f"/api/workspaces/{ws_b_id}/settings", {"json": {"extraction_mode": "heuristic"}}),
+                ("POST", f"/api/workspaces/{ws_b_id}/settings/test-connection", {}),
+                ("GET", f"/api/workspaces/{ws_b_id}/connectors", {}),
+                ("POST", f"/api/workspaces/{ws_b_id}/connectors/github/test", {}),
+                ("POST", f"/api/workspaces/{ws_b_id}/connectors/github/sync", {"json": {"use_llm_extraction": False}}),
+            ]
+            for method, path, kwargs in blocked_calls:
+                res = client.request(method, path, headers=hdr("beta-admin"), **kwargs)
+                assert res.status_code == 501, f"Expected 501 fail-closed for {method} {path}, got {res.status_code}"
+                assert "def-rec-1" not in res.text
+                assert "billing workloads" not in res.text
+
+            # Verify default data and settings were untouched
+            assert settings.extraction_mode == orig_ext_mode
+            assert len(services.conversations.list_sessions()) == 1
+            assert services.graph_store.get_source_by_id("def-rec-1") is not None
+
+            # Verify direct service, SSE, connector, and background ingestion paths fail closed cleanly too
+            non_def_ctx = RBACService.build_tenant_context(
+                org_id=org_b["org_id"],
+                workspace_id=ws_b_id,
+                principal_id=admin_b["user_id"],
+                principal_type="user",
+                org_role=ROLE_ORG_OWNER,
+                ws_role=ROLE_WS_ADMIN,
+            )
+            with pytest.raises(WorkspaceNotPartitionedError):
+                run_query(
+                    QueryRequest(question="Who proposed GCP?"),
+                    graph_store=services.graph_store,
+                    conversations=services.conversations,
+                    ollama_manager=services.ollama_manager,
+                    tenant_context=non_def_ctx,
+                )
+            with pytest.raises(WorkspaceNotPartitionedError):
+                stream_query(
+                    QueryRequest(question="Who proposed GCP?"),
+                    graph_store=services.graph_store,
+                    conversations=services.conversations,
+                    ollama_manager=services.ollama_manager,
+                    tenant_context=non_def_ctx,
+                )
+            with pytest.raises(WorkspaceNotPartitionedError):
+                summarize_graph_scope(
+                    SummarizeRequest(target_type="technology", target_name="GCP"),
+                    services.graph_store,
+                    ollama_manager=services.ollama_manager,
+                    tenant_context=non_def_ctx,
+                )
+            with pytest.raises(WorkspaceNotPartitionedError):
+                ingest_records_batch(
+                    [{"id": "blocked-bg-1", "source": "slack", "timestamp": "2023-06-02T10:00:00Z", "text": "no bypass"}],
+                    graph_store=services.graph_store,
+                    extraction_mode="heuristic",
+                    tenant_context=non_def_ctx,
+                )
+            with pytest.raises(WorkspaceNotPartitionedError):
+                services.connector_manager.sync_connector(
+                    "github",
+                    graph_store=services.graph_store,
+                    tenant_context=non_def_ctx,
+                )
+            with pytest.raises(WorkspaceNotPartitionedError):
+                services.task_manager.spawn(
+                    "blocked-ingest",
+                    lambda _stop: None,
+                    task_type="ingestion",
+                    tenant_context=non_def_ctx,
+                    require_tenant_context=True,
+                )
+    finally:
+        settings.extraction_mode = orig_ext_mode
+
+
+def test_workspace_onboarding_lifecycle_and_cross_org_isolation(tmp_path):
+    priv, jwk = _generate_rsa_keypair()
+    issuer = "https://idp.chronograph.local/realms/chronograph"
+    client, services, _ = _make_isolated_oidc_client(
+        tmp_path,
+        issuer=issuer,
+        jwks_by_kid={"k1": jwk},
+        jwks_uri=f"{issuer}/protocol/openid-connect/certs",
+    )
+
+    def hdr(sub: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {_mint_jwt(priv, kid='k1', iss=issuer, sub=sub)}"}
+
+    with client:
+        istore: IdentityStore = services.identity_store
+        org_a = istore.create_organization(slug="onboard-a", name="Onboard A")
+        org_b = istore.create_organization(slug="onboard-b", name="Onboard B")
+        ws_b = istore.create_workspace(org_id=org_b["org_id"], slug="ws-b", name="Workspace B")
+
+        owner_a = istore.create_user(oidc_issuer=issuer, oidc_sub="owner-a")
+        org_admin_a = istore.create_user(oidc_issuer=issuer, oidc_sub="org-admin-a")
+        member_a = istore.create_user(oidc_issuer=issuer, oidc_sub="member-a")
+        analyst_cand = istore.create_user(oidc_issuer=issuer, oidc_sub="analyst-cand")
+        outsider_b = istore.create_user(oidc_issuer=issuer, oidc_sub="outsider-b")
+
+        istore.upsert_org_membership(org_id=org_a["org_id"], user_id=owner_a["user_id"], org_role=ROLE_ORG_OWNER)
+        istore.upsert_org_membership(org_id=org_a["org_id"], user_id=org_admin_a["user_id"], org_role=ROLE_ORG_ADMIN)
+        istore.upsert_org_membership(org_id=org_a["org_id"], user_id=member_a["user_id"], org_role=ROLE_ORG_MEMBER)
+        istore.upsert_org_membership(org_id=org_a["org_id"], user_id=analyst_cand["user_id"], org_role=ROLE_ORG_MEMBER)
+        istore.upsert_org_membership(org_id=org_b["org_id"], user_id=outsider_b["user_id"], org_role=ROLE_ORG_OWNER)
+
+        # 1. Organization Owner creates a new workspace via HTTP and assigns the initial Workspace Administrator
+        created_ws1 = client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/workspaces",
+            headers=hdr("owner-a"),
+            json={"slug": "incident-1", "name": "Incident One"},
+        )
+        assert created_ws1.status_code == 200
+        ws1_id = created_ws1.json()["workspace_id"]
+
+        assign_owner = client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/workspaces/{ws1_id}/memberships",
+            headers=hdr("owner-a"),
+            json={"user_id": member_a["user_id"], "ws_role": ROLE_WS_ADMIN},
+        )
+        assert assign_owner.status_code == 200
+        assert assign_owner.json()["ws_role"] == ROLE_WS_ADMIN
+
+        # Newly onboarded Workspace Administrator can also manage memberships within that workspace
+        assert client.post(
+            f"/api/v1/workspaces/{ws1_id}/memberships",
+            headers=hdr("member-a"),
+            json={"user_id": analyst_cand["user_id"], "ws_role": ROLE_VIEWER},
+        ).status_code == 200
+
+        # 2. Organization Administrator creates another workspace and assigns permitted workspace roles via HTTP (both routes)
+        created_ws2 = client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/workspaces",
+            headers=hdr("org-admin-a"),
+            json={"slug": "incident-2", "name": "Incident Two"},
+        )
+        assert created_ws2.status_code == 200
+        ws2_id = created_ws2.json()["workspace_id"]
+
+        assign_via_org = client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/workspaces/{ws2_id}/memberships",
+            headers=hdr("org-admin-a"),
+            json={"user_id": analyst_cand["user_id"], "ws_role": ROLE_ANALYST},
+        )
+        assert assign_via_org.status_code == 200
+        assign_via_ws = client.post(
+            f"/api/v1/workspaces/{ws2_id}/memberships",
+            headers=hdr("org-admin-a"),
+            json={"user_id": member_a["user_id"], "ws_role": ROLE_VIEWER},
+        )
+        assert assign_via_ws.status_code == 200
+
+        # 3. Unauthorized Member cannot assign workspace or org memberships
+        assert client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/workspaces/{ws1_id}/memberships",
+            headers=hdr("analyst-cand"),
+            json={"user_id": member_a["user_id"], "ws_role": ROLE_ANALYST},
+        ).status_code == 403
+        assert client.post(
+            f"/api/v1/workspaces/{ws2_id}/memberships",
+            headers=hdr("analyst-cand"),
+            json={"user_id": member_a["user_id"], "ws_role": ROLE_WS_ADMIN},
+        ).status_code == 403
+
+        # 4. Cross-organization workspace IDs & non-org targets rejected (403)
+        assert client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/workspaces/{ws_b['workspace_id']}/memberships",
+            headers=hdr("org-admin-a"),
+            json={"user_id": member_a["user_id"], "ws_role": ROLE_ANALYST},
+        ).status_code == 403
+        assert client.post(
+            f"/api/v1/workspaces/{ws_b['workspace_id']}/memberships",
+            headers=hdr("org-admin-a"),
+            json={"user_id": member_a["user_id"], "ws_role": ROLE_ANALYST},
+        ).status_code == 403
+        assert client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/workspaces/{ws1_id}/memberships",
+            headers=hdr("org-admin-a"),
+            json={"user_id": outsider_b["user_id"], "ws_role": ROLE_VIEWER},
+        ).status_code == 403
+
+        # 5. Organization Administrator does NOT automatically gain workspace data-plane access (even on default-workspace)
+        istore.upsert_org_membership(org_id="default-org", user_id=org_admin_a["user_id"], org_role=ROLE_ORG_ADMIN)
+        assert client.get("/api/workspaces/default-workspace/sources", headers=hdr("org-admin-a")).status_code == 403
+        assert client.post(
+            "/api/workspaces/default-workspace/query",
+            headers=hdr("org-admin-a"),
+            json={"question": "test"},
+        ).status_code == 403
+
+        # 6. Last Organization Owner removal remains rejected (409)
+        assert client.delete(
+            f"/api/v1/orgs/{org_a['org_id']}/memberships/{owner_a['user_id']}",
+            headers=hdr("owner-a"),
+        ).status_code == 409
+
+
+def test_platform_role_isolation_and_owner_escalation_prevention(tmp_path):
+    priv, jwk = _generate_rsa_keypair()
+    issuer = "https://idp.chronograph.local/realms/chronograph"
+    client, services, _ = _make_isolated_oidc_client(
+        tmp_path,
+        issuer=issuer,
+        jwks_by_kid={"k1": jwk},
+        jwks_uri=f"{issuer}/protocol/openid-connect/certs",
+    )
+
+    def hdr(sub: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {_mint_jwt(priv, kid='k1', iss=issuer, sub=sub)}"}
+
+    with client:
+        istore: IdentityStore = services.identity_store
+        org_a = istore.create_organization(slug="iso-org", name="Iso Org")
+
+        # User holds BOTH Platform Administrator AND Organization Administrator
+        dual_admin = istore.create_user(
+            oidc_issuer=issuer,
+            oidc_sub="dual-plat-org-admin",
+            platform_role=ROLE_PLATFORM_ADMIN,
+        )
+        plain_org_admin = istore.create_user(oidc_issuer=issuer, oidc_sub="plain-org-admin")
+        viewer_with_plat = istore.create_user(
+            oidc_issuer=issuer,
+            oidc_sub="plat-viewer",
+            platform_role=ROLE_PLATFORM_ADMIN,
+        )
+        target_user = istore.create_user(oidc_issuer=issuer, oidc_sub="target-owner")
+
+        istore.upsert_org_membership(org_id=org_a["org_id"], user_id=dual_admin["user_id"], org_role=ROLE_ORG_ADMIN)
+        istore.upsert_org_membership(org_id=org_a["org_id"], user_id=plain_org_admin["user_id"], org_role=ROLE_ORG_ADMIN)
+        istore.upsert_org_membership(org_id="default-org", user_id=viewer_with_plat["user_id"], org_role=ROLE_ORG_MEMBER)
+        istore.upsert_workspace_membership(
+            org_id="default-org",
+            workspace_id="default-workspace",
+            user_id=viewer_with_plat["user_id"],
+            ws_role=ROLE_VIEWER,
+        )
+
+        # 1. Platform Admin + Org Admin CANNOT exploit merged permissions to assign Organization Owner via org route
+        esc1 = client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/memberships",
+            headers=hdr("dual-plat-org-admin"),
+            json={"user_id": dual_admin["user_id"], "org_role": ROLE_ORG_OWNER},
+        )
+        assert esc1.status_code == 403
+
+        # 2. Organization Administrator alone cannot grant Organization Owner
+        assert client.post(
+            f"/api/v1/orgs/{org_a['org_id']}/memberships",
+            headers=hdr("plain-org-admin"),
+            json={"user_id": target_user["user_id"], "org_role": ROLE_ORG_OWNER},
+        ).status_code == 403
+
+        # 3. Platform permissions NEVER appear in workspace TenantContext and acl_scope_hash stays workspace-scoped
+        ctx_with_plat = RBACService.build_tenant_context(
+            org_id="default-org",
+            workspace_id="default-workspace",
+            principal_id=viewer_with_plat["user_id"],
+            principal_type="user",
+            platform_role=ROLE_PLATFORM_ADMIN,
+            org_role=ROLE_ORG_OWNER,
+            ws_role=ROLE_VIEWER,
+        )
+        ctx_ws_only = RBACService.build_tenant_context(
+            org_id="default-org",
+            workspace_id="default-workspace",
+            principal_id=viewer_with_plat["user_id"],
+            principal_type="user",
+            org_role=ROLE_ORG_OWNER,
+            ws_role=ROLE_VIEWER,
+        )
+        assert not any(p.startswith("platform:") or p.startswith("org:") for p in ctx_with_plat.permissions)
+        assert ctx_with_plat.permissions == ctx_ws_only.permissions
+        assert ctx_with_plat.acl_scope_hash == ctx_ws_only.acl_scope_hash
+        assert PERM_PLATFORM_ROLE_ASSIGN not in RBACService.evaluate_effective_permissions(
+            platform_role=ROLE_PLATFORM_ADMIN,
+            org_role=ROLE_ORG_ADMIN,
+        )
+        assert client.post(
+            "/api/workspaces/default-workspace/ingest/records",
+            headers=hdr("plat-viewer"),
+            json={"records": [{"id": "nope"}], "use_llm_extraction": False},
+        ).status_code == 403
+
+        # 4. Authorized platform owner bootstrapping + platform role assignment work strictly through dedicated platform routes
+        boot_ok = client.post(
+            f"/api/v1/platform/orgs/{org_a['org_id']}/owners",
+            headers=hdr("dual-plat-org-admin"),
+            json={"user_id": target_user["user_id"]},
+        )
+        assert boot_ok.status_code == 200
+        assert boot_ok.json()["org_role"] == ROLE_ORG_OWNER
+
+        # Plain Org Admin CANNOT invoke platform control-plane routes
+        assert client.post(
+            f"/api/v1/platform/orgs/{org_a['org_id']}/owners",
+            headers=hdr("plain-org-admin"),
+            json={"user_id": target_user["user_id"]},
+        ).status_code == 403
+
+        plat_role_ok = client.patch(
+            f"/api/v1/platform/users/{target_user['user_id']}/platform-role",
+            headers=hdr("dual-plat-org-admin"),
+            json={"platform_role": ROLE_PLATFORM_SUPPORT},
+        )
+        assert plat_role_ok.status_code == 200
+        assert plat_role_ok.json()["platform_role"] == ROLE_PLATFORM_SUPPORT
+
+
+def test_auth_mode_enforcement_https_discovery_and_oidc_health_metrics(tmp_path):
+    priv, jwk = _generate_rsa_keypair()
+    issuer = "https://idp.chronograph.local/realms/chronograph"
+    orig_env = settings.app_env
+    orig_mode = settings.auth_mode
+    orig_key = settings.chronograph_api_key
+    orig_mig = settings.legacy_api_key_migration
+    orig_iss = settings.oidc_issuer_url
+    orig_jwks = settings.oidc_jwks_url
+    orig_pw = settings.neo4j_password
+    orig_storage = settings.storage_dir
+    legacy_test_key = "testkey-" + ("z" * 12)
+    try:
+        # 1. Production security rejects non-HTTPS OIDC issuer/jwks and mismatched AUTH_MODE=oidc config
+        settings.storage_dir = str(tmp_path)
+        settings.app_env = "production"
+        settings.neo4j_password = "testpw-" + ("q" * 12)
+        settings.auth_mode = "oidc"
+        settings.chronograph_api_key = legacy_test_key
+        settings.oidc_issuer_url = ""
+        with pytest.raises(RuntimeError, match="OIDC_ISSUER_URL"):
+            validate_runtime_security()
+
+        settings.oidc_issuer_url = "http://insecure-idp.local/realms/main"
+        with pytest.raises(RuntimeError, match="HTTPS"):
+            validate_runtime_security()
+
+        settings.oidc_issuer_url = issuer
+        settings.oidc_jwks_url = "http://insecure-idp.local/certs"
+        with pytest.raises(RuntimeError, match="HTTPS"):
+            validate_runtime_security()
+
+        settings.oidc_jwks_url = ""
+        settings.auth_mode = "legacy_api_key"
+        settings.legacy_api_key_migration = False
+        with pytest.raises(RuntimeError, match="LEGACY_API_KEY_MIGRATION"):
+            validate_runtime_security()
+
+        # 2. Unconfigured production /api/metrics returns HTTP 503 cleanly (not 500)
+        settings.app_env = "development"
+        settings.auth_mode = "auto"
+        settings.chronograph_api_key = ""
+        settings.oidc_issuer_url = ""
+        unconf_app = create_app()
+        with TestClient(unconf_app) as unconf_client:
+            settings.app_env = "production"
+            m_503 = unconf_client.get("/api/metrics")
+            assert m_503.status_code == 503
+
+        # 3. AUTH_MODE=oidc rejects legacy X-API-Key & Bearer static key, masks /api/health & /api/ready, and verifies metrics once
+        settings.app_env = "development"
+        settings.legacy_api_key_migration = True
+        settings.oidc_issuer_url = ""
+        client, services, _ = _make_isolated_oidc_client(
+            tmp_path / "oidc_strict",
+            issuer=issuer,
+            jwks_by_kid={"k1": jwk},
+            jwks_uri=f"{issuer}/protocol/openid-connect/certs",
+        )
+        with client:
+            istore: IdentityStore = services.identity_store
+            istore.create_user(
+                oidc_issuer=issuer,
+                oidc_sub="plat-ops",
+                platform_role=ROLE_PLATFORM_SUPPORT,
+            )
+            ws_u = istore.create_user(oidc_issuer=issuer, oidc_sub="ws-viewer")
+            istore.upsert_org_membership(org_id="default-org", user_id=ws_u["user_id"], org_role=ROLE_ORG_MEMBER)
+            istore.upsert_workspace_membership(
+                org_id="default-org",
+                workspace_id="default-workspace",
+                user_id=ws_u["user_id"],
+                ws_role=ROLE_VIEWER,
+            )
+
+            settings.app_env = "production"
+            settings.auth_mode = "oidc"
+            settings.chronograph_api_key = legacy_test_key
+            # Without OIDC_ISSUER_URL configured in AUTH_MODE=oidc production, fail closed 503
+            assert client.get("/api/workspaces/default-workspace/graph").status_code == 503
+
+            settings.oidc_issuer_url = issuer
+
+            # Legacy key rejected completely under AUTH_MODE=oidc
+            assert client.get("/api/workspaces/default-workspace/graph", headers={"X-API-Key": legacy_test_key}).status_code == 401
+            assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {legacy_test_key}"}).status_code == 401
+
+            # OIDC JWT accepted cleanly
+            ws_jwt = _mint_jwt(priv, kid="k1", iss=issuer, sub="ws-viewer")
+            assert client.get(
+                "/api/workspaces/default-workspace/graph",
+                headers={"Authorization": f"Bearer {ws_jwt}"},
+            ).status_code == 200
+
+            # OIDC-only /api/health & /api/ready mask public connectors & internal errors
+            settings.chronograph_api_key = ""
+            h_res = client.get("/api/health")
+            assert h_res.status_code == 200
+            h_json = h_res.json()
+            assert h_json["backend"]["api_auth_enabled"] is True
+            assert h_json["connectors"] == []
+            assert h_json["neo4j_error"] is None
+            assert h_json["ollama_error"] is None
+
+            r_res = client.get("/api/ready?allow_demo=true")
+            assert r_res.status_code == 200
+            assert r_res.json()["connectors"] == []
+
+            # /api/metrics calls OIDC verification once per request and authorizes Platform Support
+            verify_calls = {"count": 0}
+            orig_verify = services.oidc_authenticator.verify_token
+
+            def _counting_verify(tok: str):
+                verify_calls["count"] += 1
+                return orig_verify(tok)
+
+            services.oidc_authenticator.verify_token = _counting_verify  # type: ignore[method-assign]
+            plat_jwt = _mint_jwt(priv, kid="k1", iss=issuer, sub="plat-ops")
+            m_ok = client.get("/api/metrics", headers={"Authorization": f"Bearer {plat_jwt}"})
+            assert m_ok.status_code == 200
+            assert verify_calls["count"] == 1
+            assert client.get("/api/metrics", headers={"Authorization": f"Bearer {ws_jwt}"}).status_code == 403
+
+            # AUTH_MODE=legacy_api_key rejects OIDC JWTs and respects LEGACY_API_KEY_MIGRATION=false
+            settings.auth_mode = "legacy_api_key"
+            settings.chronograph_api_key = legacy_test_key
+            assert client.get("/api/workspaces/default-workspace/graph", headers={"Authorization": f"Bearer {ws_jwt}"}).status_code == 401
+            assert client.get("/api/workspaces/default-workspace/graph", headers={"X-API-Key": legacy_test_key}).status_code == 200
+
+            settings.auth_mode = "hybrid"
+            settings.legacy_api_key_migration = False
+            assert client.get("/api/v1/auth/me", headers={"X-API-Key": legacy_test_key}).status_code == 401
+            assert client.get("/api/graph", headers={"X-API-Key": legacy_test_key}).status_code == 401
+
+        # 4. JWKSCache HTTPS requirement, discovery issuer check, and disabled HTTP redirects
+        https_cache = JWKSCache(require_https=True)
+        with pytest.raises(OIDCConfigurationError):
+            https_cache._validate_endpoint_url("http://idp.example/certs", require_https=True)
+
+        redirect_cache = JWKSCache(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(302, headers={"Location": "https://evil.example/meta"})
+            )
+        )
+        with pytest.raises(OIDCConfigurationError):
+            redirect_cache._resolve_jwks_uri(OIDCProviderConfig(issuer=issuer, audience="chronograph-api"))
+
+        mismatch_cache = JWKSCache(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={"issuer": "https://other-issuer.example", "jwks_uri": f"{issuer}/certs"},
+                )
+            )
+        )
+        with pytest.raises(OIDCConfigurationError, match="issuer mismatch"):
+            mismatch_cache._resolve_jwks_uri(OIDCProviderConfig(issuer=issuer, audience="chronograph-api"))
+    finally:
+        settings.app_env = orig_env
+        settings.auth_mode = orig_mode
+        settings.chronograph_api_key = orig_key
+        settings.legacy_api_key_migration = orig_mig
+        settings.oidc_issuer_url = orig_iss
+        settings.oidc_jwks_url = orig_jwks
         settings.neo4j_password = orig_pw
         settings.storage_dir = orig_storage

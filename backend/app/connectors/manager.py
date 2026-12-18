@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from functools import reduce
 from typing import Any, Iterator
 
-from app.auth import TenantContext, get_current_tenant_context, tenant_context_scope
+from app.auth import TenantContext, enforce_default_workspace_data_plane, get_current_tenant_context, tenant_context_scope
 from app.config import settings
 from app.connectors.base import (
     BaseConnector,
@@ -227,6 +227,7 @@ class ConnectorManager:
         conn = self.get_connector(provider_key)
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         ctx = tenant_context or get_current_tenant_context()
+        enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
 
         with tenant_context_scope(ctx), self._sync_coordinator.acquire(provider_key, targets) as scoped_targets:
             saved_state = self.state_store.get(provider_key)

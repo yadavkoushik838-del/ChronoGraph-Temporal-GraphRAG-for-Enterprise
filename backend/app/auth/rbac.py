@@ -183,9 +183,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
 }
 
 # Legacy API key transition bundle (restricted strictly to default-workspace; zero org/platform rights)
-LEGACY_API_KEY_PERMISSIONS: frozenset[str] = _WS_ADMIN_PERMISSIONS | frozenset(
-    {PERM_PLATFORM_METRICS_READ}
-)
+LEGACY_API_KEY_PERMISSIONS: frozenset[str] = _WS_ADMIN_PERMISSIONS
 
 
 def log_authz_event(
@@ -236,6 +234,44 @@ class RBACService:
         return role
 
     @classmethod
+    def evaluate_platform_permissions(cls, platform_role: str | None) -> frozenset[str]:
+        """Evaluate strictly platform-plane permissions for a user's platform role."""
+        if not platform_role:
+            return frozenset()
+        cls.validate_role_name(platform_role, allowed_set=PLATFORM_ROLES)
+        return ROLE_PERMISSIONS[platform_role]
+
+    @classmethod
+    def evaluate_org_permissions(
+        cls,
+        org_role: str | None,
+        *,
+        org_status: str = "active",
+    ) -> frozenset[str]:
+        """Evaluate strictly organization-plane permissions (never mixing platform roles)."""
+        if org_status != "active" or not org_role:
+            return frozenset()
+        cls.validate_role_name(org_role, allowed_set=ORG_ROLES)
+        return ROLE_PERMISSIONS[org_role]
+
+    @classmethod
+    def evaluate_workspace_permissions(
+        cls,
+        ws_role: str | None,
+        *,
+        org_status: str = "active",
+        workspace_status: str = "active",
+    ) -> frozenset[str]:
+        """Evaluate strictly workspace-plane permissions (enforcing archived read-only restrictions)."""
+        if org_status != "active" or not ws_role or workspace_status not in {"active", "archived"}:
+            return frozenset()
+        cls.validate_role_name(ws_role, allowed_set=WORKSPACE_ROLES)
+        ws_perms = set(ROLE_PERMISSIONS[ws_role])
+        if workspace_status == "archived":
+            ws_perms -= MUTATING_WORKSPACE_PERMISSIONS
+        return frozenset(ws_perms)
+
+    @classmethod
     def evaluate_effective_permissions(
         cls,
         *,
@@ -246,25 +282,26 @@ class RBACService:
         workspace_status: str = "active",
         extra_permissions: Iterable[str] = (),
     ) -> frozenset[str]:
-        """Combine scoped role bundles while enforcing lifecycle restrictions and separation of duties."""
+        """Evaluate permissions strictly within the target control/data scope without leaking platform rights."""
         granted: set[str] = set()
 
-        if platform_role:
-            cls.validate_role_name(platform_role, allowed_set=PLATFORM_ROLES)
-            granted.update(ROLE_PERMISSIONS[platform_role])
-
-        # Organization & Workspace rights only exist while organization is active
-        if org_status == "active" and org_role:
-            cls.validate_role_name(org_role, allowed_set=ORG_ROLES)
-            granted.update(ROLE_PERMISSIONS[org_role])
-
-            # Workspace data-plane permissions require active Workspace AND explicit Workspace role
-            if ws_role and workspace_status in {"active", "archived"}:
-                cls.validate_role_name(ws_role, allowed_set=WORKSPACE_ROLES)
-                ws_perms = set(ROLE_PERMISSIONS[ws_role])
-                if workspace_status == "archived":
-                    ws_perms -= MUTATING_WORKSPACE_PERMISSIONS
-                granted.update(ws_perms)
+        if ws_role:
+            granted.update(
+                cls.evaluate_workspace_permissions(
+                    ws_role,
+                    org_status=org_status,
+                    workspace_status=workspace_status,
+                )
+            )
+        elif org_role:
+            granted.update(
+                cls.evaluate_org_permissions(
+                    org_role,
+                    org_status=org_status,
+                )
+            )
+        elif platform_role:
+            granted.update(cls.evaluate_platform_permissions(platform_role))
 
         granted.update(extra_permissions)
         return frozenset(granted)
@@ -277,7 +314,7 @@ class RBACService:
         workspace_id: str,
         principal_id: str,
         principal_type: str,
-        platform_role: str | None = None,
+        platform_role: str | None = None,  # ignored for tenant scope isolation
         org_role: str | None = None,
         ws_role: str | None = None,
         org_status: str = "active",
@@ -285,13 +322,12 @@ class RBACService:
         correlation_id: str = "req-unknown",
         explicit_permissions: frozenset[str] | None = None,
     ) -> TenantContext:
+        del platform_role  # platform capabilities never belong in workspace TenantContext
         perms = (
             explicit_permissions
             if explicit_permissions is not None
-            else cls.evaluate_effective_permissions(
-                platform_role=platform_role,
-                org_role=org_role,
-                ws_role=ws_role,
+            else cls.evaluate_workspace_permissions(
+                ws_role,
                 org_status=org_status,
                 workspace_status=workspace_status,
             )
@@ -317,6 +353,16 @@ class RBACService:
         )
 
     @classmethod
+    def authorize_platform_org_owner_assignment(
+        cls,
+        *,
+        actor_permissions: frozenset[str],
+    ) -> None:
+        """Authorize bootstrapping/assigning an Organization Owner strictly from platform scope."""
+        if PERM_PLATFORM_ROLE_ASSIGN not in actor_permissions:
+            raise PermissionError("Platform role assignment permission is required.")
+
+    @classmethod
     def authorize_org_role_assignment(
         cls,
         *,
@@ -326,24 +372,20 @@ class RBACService:
         target_role: str,
     ) -> None:
         cls.validate_role_name(target_role, allowed_set=ORG_ROLES)
-        if actor_org_id != target_org_id and PERM_PLATFORM_ROLE_ASSIGN not in actor_permissions:
+        if actor_org_id != target_org_id:
             raise PermissionError("Cannot assign organization roles outside your authorized organization.")
         if target_role == ROLE_ORG_OWNER:
-            if (
-                PERM_ORG_MEMBER_MANAGE_OWNER not in actor_permissions
-                and PERM_PLATFORM_ROLE_ASSIGN not in actor_permissions
-            ):
-                raise PermissionError("Only Organization Owner or Platform Administrator may grant Organization Owner.")
+            if PERM_ORG_MEMBER_MANAGE_OWNER not in actor_permissions:
+                raise PermissionError("Only Organization Owner may grant Organization Owner via organization routes.")
         elif (
             PERM_ORG_MEMBER_MANAGE_NON_OWNER not in actor_permissions
             and PERM_ORG_MEMBER_MANAGE_OWNER not in actor_permissions
-            and PERM_PLATFORM_ROLE_ASSIGN not in actor_permissions
         ):
             raise PermissionError("Insufficient organization membership management permissions.")
 
         target_perms = ROLE_PERMISSIONS[target_role]
-        # Prevent non-platform caller from granting permissions outside their own Org permission envelope
-        if PERM_PLATFORM_ROLE_ASSIGN not in actor_permissions and not target_perms.issubset(actor_permissions):
+        # Prevent non-owner callers from granting permissions outside their own Org permission envelope
+        if not target_perms.issubset(actor_permissions):
             raise PermissionError("Privilege escalation denied: target role exceeds caller permissions.")
 
     @classmethod

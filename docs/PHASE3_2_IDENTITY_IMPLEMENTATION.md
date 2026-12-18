@@ -1,6 +1,6 @@
 # ChronoGraph Phase 3.2 — Identity Foundation & RBAC Implementation
 
-> **Status**: Phase 3.2 Backend Identity Foundation & RBAC Implemented and Test-Verified (Mocked Asymmetric OIDC/JWKS + SQLite/PostgreSQL SQLAlchemy Repository; Live Keycloak Runtime & Phase 3.3 Neo4j Tenant Partitioning Not Yet Executed)
+> **Status**: Phase 3.2 Backend Identity Foundation & RBAC Remediated (Phase 3.2A — Non-default workspace data-plane endpoints fail closed `HTTP 501` pending Phase 3.3 partitioning; OIDC/JWKS verified with real RSA/EC signatures and `httpx.MockTransport`; Live Keycloak & Phase 3.3 Neo4j/Postgres migration remain future work). See [PHASE3_2A_SECURITY_REMEDIATION.md](PHASE3_2A_SECURITY_REMEDIATION.md).
 >
 > **Baseline Commit Prior to Phase 3.2**: `dfbf4e6cfc1d27cb323de5e77351334906ddf6bc`
 >

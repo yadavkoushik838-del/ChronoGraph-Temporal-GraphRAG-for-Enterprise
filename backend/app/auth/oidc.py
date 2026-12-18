@@ -138,12 +138,14 @@ class JWKSCache:
         timeout_seconds: float = 3.0,
         transport: httpx.BaseTransport | None = None,
         clock_fn=time.monotonic,
+        require_https: bool = False,
     ) -> None:
         self.ttl_seconds = max(10, int(ttl_seconds))
         self.refresh_cooldown_seconds = max(0.0, float(refresh_cooldown_seconds))
         self.timeout_seconds = max(0.5, float(timeout_seconds))
         self.transport = transport
         self._clock = clock_fn
+        self.require_https = bool(require_https)
         self._guard = threading.Lock()
         self._issuer_locks: dict[str, threading.Lock] = {}
         self._jwks_uris: dict[str, str] = {}
@@ -159,24 +161,33 @@ class JWKSCache:
             return lock
 
     @staticmethod
-    def _validate_endpoint_url(url: str) -> str:
+    def _validate_endpoint_url(url: str, *, require_https: bool = False) -> str:
         parsed = urlparse(url)
-        if parsed.scheme not in {"https", "http"} or not parsed.netloc:
-            raise OIDCConfigurationError(f"Invalid OIDC metadata/JWKS URL: {url!r}")
+        allowed_schemes = {"https"} if require_https else {"https", "http"}
+        if parsed.scheme not in allowed_schemes or not parsed.netloc or parsed.username or parsed.password:
+            raise OIDCConfigurationError(f"Invalid or insecure OIDC metadata/JWKS URL: {url!r}")
         return url
 
     def _resolve_jwks_uri(self, cfg: OIDCProviderConfig) -> str:
         norm_iss = cfg.normalized_issuer()
+        must_use_https = self.require_https or norm_iss.startswith("https://")
         if cfg.jwks_uri:
-            return self._validate_endpoint_url(cfg.jwks_uri.strip())
+            return self._validate_endpoint_url(cfg.jwks_uri.strip(), require_https=must_use_https)
         with self._guard:
             cached_uri = self._jwks_uris.get(norm_iss)
         if cached_uri:
             return cached_uri
 
-        discovery_url = self._validate_endpoint_url(f"{norm_iss}/.well-known/openid-configuration")
+        discovery_url = self._validate_endpoint_url(
+            f"{norm_iss}/.well-known/openid-configuration",
+            require_https=self.require_https,
+        )
         try:
-            with httpx.Client(timeout=self.timeout_seconds, transport=self.transport) as client:
+            with httpx.Client(
+                timeout=self.timeout_seconds,
+                transport=self.transport,
+                follow_redirects=False,
+            ) as client:
                 resp = client.get(discovery_url)
                 resp.raise_for_status()
                 meta = resp.json()
@@ -185,10 +196,16 @@ class JWKSCache:
                 f"Failed to fetch OIDC discovery document for {norm_iss}: {type(exc).__name__}"
             ) from exc
 
-        jwks_uri = meta.get("jwks_uri") if isinstance(meta, dict) else None
+        if not isinstance(meta, dict):
+            raise OIDCConfigurationError(f"OIDC discovery document must be a JSON object for {norm_iss}.")
+        meta_issuer = meta.get("issuer")
+        if not isinstance(meta_issuer, str) or meta_issuer.strip().rstrip("/") != norm_iss:
+            raise OIDCConfigurationError(f"OIDC discovery issuer mismatch for {norm_iss}.")
+
+        jwks_uri = meta.get("jwks_uri")
         if not isinstance(jwks_uri, str) or not jwks_uri.strip():
             raise OIDCConfigurationError(f"OIDC discovery metadata missing jwks_uri for {norm_iss}.")
-        validated = self._validate_endpoint_url(jwks_uri.strip())
+        validated = self._validate_endpoint_url(jwks_uri.strip(), require_https=must_use_https)
         with self._guard:
             self._jwks_uris[norm_iss] = validated
         return validated
@@ -196,7 +213,11 @@ class JWKSCache:
     def _fetch_jwks(self, cfg: OIDCProviderConfig) -> dict[str, PyJWK]:
         jwks_url = self._resolve_jwks_uri(cfg)
         try:
-            with httpx.Client(timeout=self.timeout_seconds, transport=self.transport) as client:
+            with httpx.Client(
+                timeout=self.timeout_seconds,
+                transport=self.transport,
+                follow_redirects=False,
+            ) as client:
                 resp = client.get(jwks_url)
                 resp.raise_for_status()
                 payload = resp.json()

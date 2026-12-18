@@ -62,6 +62,10 @@ class TenantContext:
             raise PermissionError(f"Missing required permission: {permission}")
 
 
+class WorkspaceNotPartitionedError(RuntimeError):
+    """Raised fail-closed when a non-default workspace hits unpartitioned data-plane storage."""
+
+
 _TENANT_CONTEXT_VAR: ContextVar[TenantContext | None] = ContextVar(
     "chronograph_tenant_context",
     default=None,
@@ -94,3 +98,17 @@ def tenant_context_scope(ctx: TenantContext | None) -> Iterator[TenantContext | 
         yield ctx
     finally:
         _TENANT_CONTEXT_VAR.reset(token)
+
+
+def enforce_default_workspace_data_plane(
+    ctx: TenantContext | None,
+    *,
+    default_workspace_id: str,
+) -> None:
+    """Fail closed if a non-default workspace reaches unpartitioned single-tenant data-plane storage."""
+    if ctx is None:
+        return
+    if ctx.workspace_id != default_workspace_id:
+        raise WorkspaceNotPartitionedError(
+            "Workspace-isolated data-plane storage is not yet enabled for non-default workspaces."
+        )

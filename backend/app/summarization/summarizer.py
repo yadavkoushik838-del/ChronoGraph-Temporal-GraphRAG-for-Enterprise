@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.auth import TenantContext, get_current_tenant_context, tenant_context_scope
+from app.auth import TenantContext, enforce_default_workspace_data_plane, get_current_tenant_context, tenant_context_scope
+from app.config import settings
 from app.extraction.ollama_client import OllamaClientManager
 from app.ingestion.normalizer import normalize_bound_timestamp
 from app.models import SummarizeRequest, SummarizeResponse
@@ -20,6 +21,7 @@ def summarize_graph_scope(
 ) -> SummarizeResponse:
     """Summarize a person, technology, project, period, or connected community with citations."""
     ctx = tenant_context or get_current_tenant_context()
+    enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
     with tenant_context_scope(ctx):
         return _summarize_graph_scope_impl(req, graph_store, ollama_manager=ollama_manager)
 

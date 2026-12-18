@@ -199,6 +199,7 @@ def _build_oidc_authenticator(revocation_store: TokenRevocationStore) -> OIDCAut
     jwks_cache = JWKSCache(
         ttl_seconds=settings.oidc_jwks_cache_ttl_seconds,
         refresh_cooldown_seconds=settings.oidc_jwks_refresh_cooldown_seconds,
+        require_https=is_production_env(),
     )
     providers: list[OIDCProviderConfig] = []
     if settings.oidc_issuer_url.strip():
@@ -224,18 +225,38 @@ def validate_runtime_security() -> None:
     if not is_production_env():
         return
 
-    if (settings.auth_mode or "auto").strip().lower() == "dev_bypass":
+    auth_mode = (settings.auth_mode or "auto").strip().lower()
+    if auth_mode == "dev_bypass":
         raise RuntimeError(
             "AUTH_MODE=dev_bypass is strictly prohibited when APP_ENV=production."
         )
 
     api_key = (settings.chronograph_api_key or "").strip()
+    legacy_enabled = bool(api_key and settings.legacy_api_key_migration)
     oidc_issuer = (settings.oidc_issuer_url or "").strip()
-    if not api_key and not oidc_issuer:
+    oidc_jwks = (settings.oidc_jwks_url or "").strip()
+
+    if oidc_issuer and not oidc_issuer.lower().startswith("https://"):
+        raise RuntimeError("OIDC_ISSUER_URL must use HTTPS when APP_ENV=production.")
+    if oidc_jwks and not oidc_jwks.lower().startswith("https://"):
+        raise RuntimeError("OIDC_JWKS_URL must use HTTPS when APP_ENV=production.")
+
+    if auth_mode == "oidc":
+        if not oidc_issuer:
+            raise RuntimeError("OIDC_ISSUER_URL authentication must be configured when AUTH_MODE=oidc in production.")
+    elif auth_mode == "legacy_api_key":
+        if not legacy_enabled:
+            raise RuntimeError(
+                "CHRONOGRAPH_API_KEY and LEGACY_API_KEY_MIGRATION=true must be configured when AUTH_MODE=legacy_api_key in production."
+            )
+    elif not legacy_enabled and not oidc_issuer:
         raise RuntimeError(
             "CHRONOGRAPH_API_KEY or OIDC_ISSUER_URL authentication must be configured when APP_ENV=production."
         )
-    if api_key and (len(api_key) < 12 or api_key.lower() in _WEAK_API_KEY_PLACEHOLDERS):
+
+    if auth_mode in {"auto", "hybrid", "legacy_api_key"} and api_key and (
+        len(api_key) < 12 or api_key.lower() in _WEAK_API_KEY_PLACEHOLDERS
+    ):
         raise RuntimeError(
             "CHRONOGRAPH_API_KEY must be a non-placeholder secret of at least 12 characters in production."
         )

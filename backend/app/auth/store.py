@@ -349,6 +349,22 @@ class IdentityStore:
                 conn.execute(update(users).where(users.c.user_id == user_id).values(**values))
         return self.get_user(user_id)
 
+    def set_user_platform_role(self, user_id: str, platform_role: str | None) -> dict[str, Any] | None:
+        if platform_role is not None and platform_role not in PLATFORM_ROLES:
+            raise ValueError(f"Unsupported platform_role: {platform_role!r}")
+        users = self.tables["users"]
+        with self._lock:
+            existing = self.get_user(user_id)
+            if existing is None or existing.get("status") == "deleted":
+                return None
+            with self.engine.begin() as conn:
+                conn.execute(
+                    update(users)
+                    .where(users.c.user_id == user_id)
+                    .values(platform_role=platform_role, updated_at=_now_iso())
+                )
+        return self.get_user(user_id)
+
     def bump_tokens_valid_after(self, user_id: str, *, cutoff: float | None = None) -> dict[str, Any] | None:
         users = self.tables["users"]
         with self._lock:

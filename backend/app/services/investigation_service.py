@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from app.auth import (
     PERM_WS_INVESTIGATION_CREATE,
     TenantContext,
+    enforce_default_workspace_data_plane,
     get_current_tenant_context,
     set_current_tenant_context,
     tenant_context_scope,
@@ -75,13 +76,24 @@ def build_health_report(
     shutting_down: bool = False,
     metrics: MetricsRegistry | None = None,
     force_neo4j_probe: bool | None = None,
+    oidc_configured: bool | None = None,
 ) -> dict[str, Any]:
     """Build separated, timeout-bounded, credential-sanitized liveness or readiness telemetry."""
     probe = probe_dependencies if force_neo4j_probe is None else force_neo4j_probe
     timeout_budget = max(0.1, float(probe_timeout or settings.readiness_probe_timeout_seconds))
 
     with settings_lock:
-        auth_enabled = bool(settings.chronograph_api_key.strip())
+        auth_mode = (settings.auth_mode or "auto").strip().lower()
+        legacy_key_active = bool(
+            settings.chronograph_api_key.strip()
+            and settings.legacy_api_key_migration
+            and auth_mode in {"auto", "legacy_api_key", "hybrid"}
+        )
+        oidc_active = (
+            (oidc_configured if oidc_configured is not None else bool(settings.oidc_issuer_url.strip()))
+            and auth_mode in {"auto", "oidc", "hybrid"}
+        )
+        auth_enabled = bool(legacy_key_active or oidc_active)
         extraction_mode = settings.extraction_mode
         synthesis_mode = settings.synthesis_mode
         rate_limit_rpm = settings.rate_limit_requests_per_minute
@@ -354,6 +366,7 @@ def run_query(
     mode_label = "unknown"
     evidence_count = 0
     ctx = tenant_context or get_current_tenant_context()
+    enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
     can_persist = ctx is None or ctx.has_permission(PERM_WS_INVESTIGATION_CREATE)
     if request.session_id is not None and not can_persist:
         raise PermissionError("Current role cannot modify or persist conversation sessions.")
@@ -482,6 +495,7 @@ def stream_query(
 ) -> StreamingResponse:
     started_perf = time.monotonic()
     ctx = tenant_context or get_current_tenant_context()
+    enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
     can_persist = ctx is None or ctx.has_permission(PERM_WS_INVESTIGATION_CREATE)
     if request.session_id is not None and not can_persist:
         raise PermissionError("Current role cannot modify or persist conversation sessions.")
@@ -497,6 +511,7 @@ def stream_query(
     def event_generator():
         mode_label = "unknown"
         failed = False
+        enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
         set_current_tenant_context(ctx)
         try:
             meta_event = {

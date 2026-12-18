@@ -103,27 +103,36 @@ def authenticate_request(request: Request, services: Any) -> ResolvedPrincipal:
     configured_key = (settings.chronograph_api_key or "").strip()
     oidc_auth = getattr(services, "oidc_authenticator", None)
     oidc_enabled = bool(oidc_auth is not None and oidc_auth.is_configured())
+    auth_mode = (settings.auth_mode or "auto").strip().lower()
+
+    allow_legacy_key = bool(
+        configured_key
+        and settings.legacy_api_key_migration
+        and auth_mode in {"auto", "legacy_api_key", "hybrid"}
+    )
+    allow_oidc = bool(oidc_enabled and auth_mode in {"auto", "oidc", "hybrid"})
 
     # 1. Explicit X-API-Key check
     if x_api_key:
-        if not configured_key or not hmac.compare_digest(x_api_key, configured_key):
+        if not allow_legacy_key or not hmac.compare_digest(x_api_key, configured_key):
+            reason = "legacy_api_key_disabled" if (configured_key and not allow_legacy_key) else "invalid_api_key"
             log_authz_event(
                 action="authenticate",
                 decision="deny",
                 principal_id="legacy-api-key",
                 principal_type="api_key",
-                reason="invalid_api_key",
+                reason=reason,
                 correlation_id=cid,
             )
-            raise HTTPException(status_code=401, detail="Invalid or missing ChronoGraph API key.")
+            raise HTTPException(status_code=401, detail="Invalid or disabled ChronoGraph API key.")
         return ResolvedPrincipal(principal_id="legacy-api-key", principal_type="api_key")
 
-    # 2. Explicit Bearer credential (legacy key match first if configured, else OIDC JWT)
+    # 2. Explicit Bearer credential (strictly honor auth_mode and legacy_api_key_migration)
     if bearer_token:
-        if configured_key and hmac.compare_digest(bearer_token, configured_key):
+        if allow_legacy_key and hmac.compare_digest(bearer_token, configured_key):
             return ResolvedPrincipal(principal_id="legacy-api-key", principal_type="api_key")
 
-        if oidc_enabled and oidc_auth is not None:
+        if allow_oidc and oidc_auth is not None:
             try:
                 claims = oidc_auth.verify_token(bearer_token)
             except OIDCAuthError as exc:
@@ -203,21 +212,20 @@ def authenticate_request(request: Request, services: Any) -> ResolvedPrincipal:
         raise HTTPException(status_code=401, detail="Invalid or missing ChronoGraph credentials.")
 
     # 3. No credentials supplied
-    auth_mode = (settings.auth_mode or "auto").strip().lower()
     if is_production_env():
         if auth_mode == "dev_bypass":
             raise HTTPException(
                 status_code=503,
                 detail="AUTH_MODE=dev_bypass is strictly prohibited in production mode.",
             )
-        if not configured_key and not oidc_enabled:
+        if not allow_legacy_key and not allow_oidc:
             raise HTTPException(
                 status_code=503,
                 detail="API authentication is not configured for production mode.",
             )
         raise HTTPException(status_code=401, detail="Authentication credentials are required.")
 
-    if configured_key or oidc_enabled or auth_mode in {"oidc", "legacy_api_key", "hybrid"}:
+    if allow_legacy_key or allow_oidc or auth_mode in {"oidc", "legacy_api_key", "hybrid"}:
         raise HTTPException(status_code=401, detail="Authentication credentials are required.")
 
     if auth_mode in {"auto", "dev_bypass"}:

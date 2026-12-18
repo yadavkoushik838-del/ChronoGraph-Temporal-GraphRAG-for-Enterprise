@@ -7,14 +7,17 @@ from fastapi import Depends, HTTPException, Request
 
 from app.auth import (
     LEGACY_API_KEY_PERMISSIONS,
+    PERM_ORG_MEMBER_MANAGE_NON_OWNER,
+    PERM_ORG_MEMBER_MANAGE_OWNER,
+    PERM_WS_MEMBER_MANAGE,
     ROLE_ORG_OWNER,
-    ROLE_PLATFORM_ADMIN,
     ROLE_WS_ADMIN,
     IdentityStore,
     OIDCAuthenticator,
     RBACService,
     TenantContext,
     TokenRevocationStore,
+    enforce_default_workspace_data_plane,
     log_authz_event,
     set_current_tenant_context,
 )
@@ -89,20 +92,30 @@ def get_revocation_store(
 
 def _ensure_production_auth_configured(request: Request) -> ServiceContainer:
     """Resolve ServiceContainer for protected routes, failing with HTTP 503 if prod auth is unconfigured."""
-    existing_services = getattr(request.app.state, "services", None)
-    oidc_configured = bool(
-        (settings.oidc_issuer_url or "").strip()
-        or (
-            existing_services is not None
-            and getattr(existing_services, "oidc_authenticator", None) is not None
-            and existing_services.oidc_authenticator.is_configured()
-        )
-    )
-    if is_production_env() and not (settings.chronograph_api_key or "").strip() and not oidc_configured:
-        raise HTTPException(
-            status_code=503,
-            detail="API authentication is not configured for production mode.",
-        )
+    oidc_configured = bool((settings.oidc_issuer_url or "").strip())
+    api_key_ready = bool((settings.chronograph_api_key or "").strip() and settings.legacy_api_key_migration)
+    auth_mode = (settings.auth_mode or "auto").strip().lower()
+    if is_production_env():
+        if auth_mode == "dev_bypass":
+            raise HTTPException(
+                status_code=503,
+                detail="AUTH_MODE=dev_bypass is strictly prohibited in production mode.",
+            )
+        if auth_mode == "oidc" and not oidc_configured:
+            raise HTTPException(
+                status_code=503,
+                detail="OIDC authentication is required when AUTH_MODE=oidc in production mode.",
+            )
+        if auth_mode == "legacy_api_key" and not api_key_ready:
+            raise HTTPException(
+                status_code=503,
+                detail="Legacy API key authentication is not configured for production mode.",
+            )
+        if not api_key_ready and not oidc_configured:
+            raise HTTPException(
+                status_code=503,
+                detail="API authentication is not configured for production mode.",
+            )
     return get_services(request)
 
 
@@ -118,6 +131,7 @@ def _resolve_workspace_tenant_context(
     services: ServiceContainer,
     *,
     required_permission: str | None = None,
+    enforce_data_plane: bool = True,
 ) -> TenantContext:
     principal = authenticate_request(request, services)
     identity_store = services.identity_store
@@ -184,7 +198,6 @@ def _resolve_workspace_tenant_context(
             workspace_id=ws["workspace_id"],
             principal_id="dev-bypass",
             principal_type="dev_bypass",
-            platform_role=ROLE_PLATFORM_ADMIN,
             org_role=ROLE_ORG_OWNER,
             ws_role=ROLE_WS_ADMIN,
             org_status=org["status"],
@@ -268,7 +281,6 @@ def _resolve_workspace_tenant_context(
             workspace_id=ws["workspace_id"],
             principal_id=user["user_id"],
             principal_type="user",
-            platform_role=user.get("platform_role"),
             org_role=org_mem["org_role"],
             ws_role=ws_mem["ws_role"],
             org_status=org["status"],
@@ -293,10 +305,133 @@ def _resolve_workspace_tenant_context(
             detail=f"Permission denied: missing {required_permission}.",
         )
 
+    if enforce_data_plane and ctx.workspace_id != settings.default_workspace_id:
+        log_authz_event(
+            action="data_plane_guard",
+            decision="deny",
+            principal_id=ctx.principal_id,
+            principal_type=ctx.principal_type,
+            org_id=ctx.org_id,
+            workspace_id=ctx.workspace_id,
+            permission=required_permission,
+            reason="non_default_workspace_not_partitioned",
+            correlation_id=cid,
+        )
+        enforce_default_workspace_data_plane(
+            ctx,
+            default_workspace_id=settings.default_workspace_id,
+        )
+
     return ctx
 
 
-def require_permission(permission: str) -> Callable[..., Coroutine[Any, Any, TenantContext]]:
+def _resolve_workspace_membership_manager_context(
+    request: Request,
+    services: ServiceContainer,
+) -> TenantContext:
+    """Resolve control-plane authorization for workspace membership management (Org Admin/Owner OR WS Admin)."""
+    principal = authenticate_request(request, services)
+    if principal.principal_type in {"api_key", "dev_bypass"}:
+        return _resolve_workspace_tenant_context(
+            request,
+            services,
+            required_permission=PERM_WS_MEMBER_MANAGE,
+            enforce_data_plane=False,
+        )
+
+    identity_store = services.identity_store
+    assert identity_store is not None
+    cid = get_correlation_id() or "req-unknown"
+    workspace_id = (request.path_params.get("workspace_id") or settings.default_workspace_id).strip()
+    user = principal.user
+    assert user is not None
+
+    bundle = identity_store.resolve_user_workspace_bundle(user["user_id"], workspace_id)
+    ws = bundle["workspace"]
+    org = bundle["organization"]
+    org_mem = bundle["org_membership"]
+    ws_mem = bundle["ws_membership"]
+
+    if ws is None or ws.get("status") != "active" or org is None or org.get("status") != "active":
+        raise HTTPException(status_code=403, detail="Workspace membership management denied.")
+
+    if org.get("allowed_oidc_issuer") and user["oidc_issuer"] != org["allowed_oidc_issuer"]:
+        raise HTTPException(status_code=403, detail="OIDC issuer is not permitted for this organization.")
+
+    if (
+        org.get("allowed_entra_tid")
+        and principal.token_claims is not None
+        and principal.token_claims.tid != org["allowed_entra_tid"]
+    ):
+        raise HTTPException(status_code=403, detail="External tenant ID does not match organization policy.")
+
+    if org_mem is None or org_mem.get("status") != "active":
+        raise HTTPException(status_code=403, detail="Workspace membership management denied.")
+
+    org_perms = RBACService.evaluate_org_permissions(
+        org_mem["org_role"],
+        org_status=org["status"],
+    )
+    active_ws_role = ws_mem["ws_role"] if ws_mem is not None and ws_mem.get("status") == "active" else None
+    ws_perms = RBACService.evaluate_workspace_permissions(
+        active_ws_role,
+        org_status=org["status"],
+        workspace_status=ws["status"],
+    )
+    combined_tenant_perms = org_perms | ws_perms
+    can_manage = (
+        PERM_WS_MEMBER_MANAGE in ws_perms
+        or PERM_ORG_MEMBER_MANAGE_NON_OWNER in org_perms
+        or PERM_ORG_MEMBER_MANAGE_OWNER in org_perms
+    )
+    if not can_manage:
+        log_authz_event(
+            action="ws_membership_manage_auth",
+            decision="deny",
+            principal_id=user["user_id"],
+            principal_type="user",
+            org_id=org["org_id"],
+            workspace_id=workspace_id,
+            permission=PERM_WS_MEMBER_MANAGE,
+            reason="insufficient_org_or_ws_permissions",
+            correlation_id=cid,
+        )
+        raise HTTPException(status_code=403, detail="Permission denied: missing workspace membership management rights.")
+
+    return RBACService.build_tenant_context(
+        org_id=org["org_id"],
+        workspace_id=ws["workspace_id"],
+        principal_id=user["user_id"],
+        principal_type="user",
+        org_role=org_mem["org_role"],
+        ws_role=active_ws_role or "none",
+        org_status=org["status"],
+        workspace_status=ws["status"],
+        correlation_id=cid,
+        explicit_permissions=combined_tenant_perms,
+    )
+
+
+def require_workspace_membership_manager() -> Callable[..., Coroutine[Any, Any, TenantContext]]:
+    """Dependency authorizing Workspace Admins OR parent Org Owners/Admins on workspace membership routes."""
+
+    async def _dependency(request: Request) -> TenantContext:
+        services = await anyio.to_thread.run_sync(lambda: _ensure_production_auth_configured(request))
+        ctx = await anyio.to_thread.run_sync(
+            lambda: _resolve_workspace_membership_manager_context(request, services)
+        )
+        request.state.tenant_context = ctx
+        set_current_tenant_context(ctx)
+        return ctx
+
+    return _dependency
+
+
+def require_permission(
+    permission: str,
+    *,
+    enforce_data_plane: bool = True,
+) -> Callable[..., Coroutine[Any, Any, TenantContext]]:
     """FastAPI dependency enforcing authenticated TenantContext + specific RBAC permission."""
 
     async def _dependency(request: Request) -> TenantContext:
@@ -306,6 +441,7 @@ def require_permission(permission: str) -> Callable[..., Coroutine[Any, Any, Ten
                 request,
                 services,
                 required_permission=permission,
+                enforce_data_plane=enforce_data_plane,
             )
         )
         request.state.tenant_context = ctx
@@ -350,9 +486,7 @@ def require_platform_permission(permission: str) -> Callable[..., ResolvedPrinci
 
         user = principal.user
         assert user is not None
-        perms = RBACService.evaluate_effective_permissions(
-            platform_role=user.get("platform_role"),
-        )
+        perms = RBACService.evaluate_platform_permissions(user.get("platform_role"))
         if permission not in perms:
             log_authz_event(
                 action="platform_access",
@@ -404,7 +538,7 @@ def require_org_permission(permission: str) -> Callable[..., dict[str, object]]:
                 "principal": principal,
                 "organization": org,
                 "org_role": ROLE_ORG_OWNER,
-                "permissions": RBACService.evaluate_effective_permissions(org_role=ROLE_ORG_OWNER),
+                "permissions": RBACService.evaluate_org_permissions(ROLE_ORG_OWNER),
             }
 
         user = principal.user
@@ -424,9 +558,8 @@ def require_org_permission(permission: str) -> Callable[..., dict[str, object]]:
             )
             raise HTTPException(status_code=403, detail="Access denied for requested organization.")
 
-        perms = RBACService.evaluate_effective_permissions(
-            platform_role=user.get("platform_role"),
-            org_role=org_mem["org_role"],
+        perms = RBACService.evaluate_org_permissions(
+            org_mem["org_role"],
             org_status=org["status"],
         )
         if permission not in perms:
