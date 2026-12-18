@@ -3,7 +3,11 @@ from __future__ import annotations
 import calendar
 import re
 
-from app.ingestion.normalizer import normalize_timestamp
+from app.ingestion.normalizer import (
+    format_utc_timestamp,
+    normalize_bound_timestamp,
+    parse_utc_datetime,
+)
 from app.models import ChatTurn, QueryPlanSummary
 
 
@@ -248,15 +252,37 @@ def extract_subject_constraints(question: str) -> tuple[list[str], list[str]]:
 
 
 def _normalize_bound(raw_value: str | None, *, end_of_day: bool = True) -> str | None:
-    if raw_value is None:
-        return None
-    stripped = raw_value.strip()
-    if not stripped:
-        return None
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", stripped):
-        suffix = "T23:59:59Z" if end_of_day else "T00:00:00Z"
-        return f"{stripped}{suffix}"
-    return normalize_timestamp(stripped)
+    return normalize_bound_timestamp(raw_value, end_of_day=end_of_day)
+
+
+def min_utc_bound(a: str | None, b: str | None) -> str | None:
+    """Return the earlier of two UTC timestamp strings using datetime comparison."""
+    if not a:
+        return b
+    if not b:
+        return a
+    dt_a = parse_utc_datetime(a)
+    dt_b = parse_utc_datetime(b)
+    return format_utc_timestamp(dt_a) if dt_a <= dt_b else format_utc_timestamp(dt_b)
+
+
+def max_utc_bound(a: str | None, b: str | None) -> str | None:
+    """Return the later of two UTC timestamp strings using datetime comparison."""
+    if not a:
+        return b
+    if not b:
+        return a
+    dt_a = parse_utc_datetime(a)
+    dt_b = parse_utc_datetime(b)
+    return format_utc_timestamp(dt_a) if dt_a >= dt_b else format_utc_timestamp(dt_b)
+
+
+def validate_time_range(start_date: str | None, end_date: str | None) -> None:
+    """Reject contradictory temporal windows where start_date is strictly after end_date."""
+    if start_date and end_date and parse_utc_datetime(start_date) > parse_utc_datetime(end_date):
+        raise ValueError(
+            f"Contradictory temporal parameters: start_date ({start_date}) cannot be after end_date/as_of ({end_date})."
+        )
 
 
 def plan_temporal_query(
@@ -266,7 +292,19 @@ def plan_temporal_query(
     explicit_end_date: str | None = None,
     explicit_as_of: str | None = None,
 ) -> tuple[QueryPlanSummary, list[str]]:
-    """Analyze a natural-language question for entities, temporal range, intents, and follow-up context."""
+    """Analyze a natural-language question for entities, temporal range, intents, and follow-up context.
+
+    Precedence & Validation Rules:
+    1. Explicit API bounds (`explicit_start_date`, `explicit_end_date`, `explicit_as_of`) are parsed
+       with UTC/offset/fractional-second precision; invalid strings or `start > end` / `start > as_of`
+       raise ValueError (HTTP 400).
+    2. Question-inferred bounds (`parsed_start`, `parsed_end`) fill missing start/end when explicit
+       parameters are absent. If a question specifies a future period starting strictly after
+       `explicit_as_of`, raise ValueError.
+    3. `explicit_as_of` caps upper visibility (`end_date = min(end_date, as_of)`) without silently
+       destroying unresolved relative anchor intent (`before`, `after`, `before_and_after`). Only when
+       the query has no relative anchor focus does `explicit_as_of` set `temporal_focus = "point_in_time"`.
+    """
     rewritten = question.strip()
     entities = _extract_entities_from_text(rewritten)
 
@@ -294,16 +332,34 @@ def plan_temporal_query(
         if prior_entities:
             rewritten = f"{rewritten} (context: {', '.join(list(dict.fromkeys(prior_entities))[:4])})"
 
-    parsed_start, parsed_end, temporal_focus = _parse_temporal_bounds(question)
+    parsed_start, parsed_end, parsed_focus = _parse_temporal_bounds(question)
     norm_start = _normalize_bound(explicit_start_date, end_of_day=False)
     norm_end = _normalize_bound(explicit_end_date, end_of_day=True)
     norm_as_of = _normalize_bound(explicit_as_of, end_of_day=True)
 
-    start_date = norm_start or parsed_start
-    end_date = norm_end or parsed_end
+    validate_time_range(norm_start, norm_end)
+    validate_time_range(norm_start, norm_as_of)
+
+    start_date = norm_start if norm_start is not None else parsed_start
+    end_date = norm_end if norm_end is not None else parsed_end
+
+    # Ensure question-parsed ranges (like "in February 2024") are validated cleanly when inverted
+    validate_time_range(start_date, end_date)
+
+    temporal_focus = parsed_focus
     if norm_as_of:
-        end_date = min(end_date, norm_as_of) if end_date else norm_as_of
-        temporal_focus = "point_in_time"
+        validate_time_range(start_date, norm_as_of)
+        end_date = min_utc_bound(end_date, norm_as_of)
+        has_unresolved_relative_anchor = (
+            parsed_focus in {"before", "after", "before_and_after"}
+            and parsed_start is None
+            and parsed_end is None
+            and norm_start is None
+            and norm_end is None
+        )
+        if not has_unresolved_relative_anchor:
+            temporal_focus = "point_in_time"
+
     relation_intents = _infer_relation_intents(question)
 
     raw_tokens = re.findall(r"[A-Za-z0-9_-]+", rewritten)
@@ -321,6 +377,7 @@ def plan_temporal_query(
         relation_intents=relation_intents,
         start_date=start_date,
         end_date=end_date,
+        as_of=norm_as_of,
         temporal_focus=temporal_focus,
     )
     return plan, list(dict.fromkeys(search_terms))

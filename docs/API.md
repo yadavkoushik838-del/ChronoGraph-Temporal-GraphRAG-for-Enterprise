@@ -23,14 +23,14 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 - `GET /api/ingest/history` — Lists recent ingestion runs and extraction statistics.
 
 ## Temporal GraphRAG & Chat
-- `POST /api/query` — Executes query planning (entities, relation intent, explicit `as_of` cutoff date/timestamp or inferred `as of`/range/before-after anchors), strict chronological graph/subgraph filtering (`<= as_of`), LLM/grounded synthesis, citation verification, and session logging. Returns `no_evidence` with zero citations for unsupported questions.
-- `POST /api/query/stream` — Server-Sent Events (`text/event-stream`) emitting `metadata`, incremental `token`, and `final` verified payloads; supports optional `as_of` and `X-API-Key` / `Authorization: Bearer` headers.
+- `POST /api/query` — Executes query planning (entities, relation intent, explicit `as_of` cutoff date/timestamp with UTC offset/fractional-second precision, `start_date`/`end_date`, or inferred ranges and relative `before`/`after` decision anchors), strict chronological graph/subgraph filtering (removing future-only disconnected nodes while preserving supported isolated entities), LLM/grounded synthesis, citation verification, and session logging. Combining `as_of` with `before`/`after` preserves relative anchor resolution strictly capped at `<= as_of`; contradictory bounds (`start_date > end_date`, `start_date > as_of`) return HTTP `400`, and unsupported or pre-anchor questions return `no_evidence` with zero citations.
+- `POST /api/query/stream` — Server-Sent Events (`text/event-stream`) emitting `metadata`, incremental `token`, and `final` verified payloads using the identical retrieval, `as_of`/anchor precedence, and citation verification pipeline as `POST /api/query`; supports `X-API-Key` / `Authorization: Bearer` headers.
 - `GET /api/conversations` / `POST /api/conversations` / `GET /api/conversations/{session_id}` / `DELETE /api/conversations/{session_id}` — Multi-turn forensic session management.
 
 ## Graph, Timeline, Sources & Summarization
-- `GET /api/graph` — Returns nodes & edges (`entity_types`, `relation_types`, `search`, `start_date`, `end_date`, `limit`) with community IDs.
-- `GET /api/graph/node/{node_id}` — Returns entity profile, chronological `relationships`, adjacent `neighbors` (`id`, `label`, `type`, `degree`), `supporting_records`, and `graph_available`.
-- `GET /api/timeline` — Chronological event stream filterable by `start_date`, `end_date`, `person`, `technology`, `event_type`, `source_type`, `search`.
-- `GET /api/sources` & `GET /api/sources/{source_id}` — Browse and inspect original ingested records.
+- `GET /api/graph` — Returns filtered nodes & edges (`entity_types`, `relation_types`, `search`, `start_date`, `end_date`, `as_of`, `limit`) with community IDs; filters both nodes and edges consistently against time bounds (pruning future-only disconnected nodes while keeping in-window isolated entities) and returns HTTP `400` on invalid/contradictory dates.
+- `GET /api/graph/node/{node_id}` — Returns `node`, filtered chronological `relationships`, adjacent `neighbors`, and `sources`; accepts optional `start_date`, `end_date`, `as_of`, and `hops` (`1..3`) for temporally bounded multi-hop expansion.
+- `GET /api/timeline` — Chronological event stream filterable by `start_date`, `end_date`, `as_of`, `person`, `technology`, `event_type`, `source_type`, `search`.
+- `GET /api/sources` & `GET /api/sources/{source_id}` — Browse and inspect original ingested records (with optional `start_date`, `end_date`, `as_of`).
 - `GET /api/analytics` — Live computed totals (including `synthetic_records`), distributions, monthly histogram, communities, ingestion runs, and latest investigations.
-- `POST /api/summarize` — Generates a citation-backed forensic summary for a `person`, `technology`, `project`, `period`, or `community`.
+- `POST /api/summarize` — Generates a citation-backed forensic summary for a `person`, `technology`, `project`, `period`, or `community` (`SummarizeRequest`, including optional `start_date`, `end_date`, and `as_of` cutoff enforced consistently across all target types).

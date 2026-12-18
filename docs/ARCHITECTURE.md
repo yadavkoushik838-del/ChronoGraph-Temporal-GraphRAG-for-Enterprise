@@ -32,11 +32,12 @@ Live Enterprise SaaS Connectors (Slack / GitHub / Jira) + Synthetic Sample Datas
         │
         ▼
 [Module 4 & 9: Temporal GraphRAG & Summarization Engine]
-  - Query Planner (entities, relation intents, explicit `as_of`/date bounds, before/after anchors, follow-up coreference)
-  - Chronological Graph Retrieval + Subgraph Path Extraction
+  - Query Planner (entities, relation intents, explicit `as_of`/date bounds with UTC offset/microsecond precision, `start <= end` validation, non-destructive `as_of` + `before`/`after` anchor precedence, follow-up coreference)
+  - Chronological Graph Retrieval & Subgraph Filtering (UTC `datetime` window checks failing closed on missing/invalid timestamps, prunes future-only disconnected nodes while preserving supported isolated entities, optional bounded multi-hop BFS)
+  - Backend Temporal Parity (consistent `datetime()` Cypher and Python `LocalGraphStore` filtering across query, graph view, neighborhood, timeline, and community/scope summarization)
   - Ollama Synthesis (Confirmed Facts / Evidence-Supported Interpretations / Unknown Information)
-  - Strict Citation Verifier (normalizes `[source_id=...]` and strips fabricated IDs)
-  - SSE Token Streaming & Community Summarization
+  - Strict Citation Verifier (normalizes `[source_id=...]` and strips fabricated IDs across hyphenated IDs & uppercase ticket prefixes)
+  - SSE Token Streaming & Summarization (shared retrieval & post-filter citation safety with synchronous queries)
         │
         ▼
 [FastAPI Application Services & Modular Routers]

@@ -858,3 +858,435 @@ def test_ingest_api_failure_safety_and_startup_recovery(tmp_path, monkeypatch):
         st3 = restarted_services.graph_store.get_ingestion_state("api-startup-recover-3")
         assert st3 is not None
         assert st3["status"] == "completed"
+
+
+def test_temporal_before_after_as_of_precedence_and_validation(tmp_path):
+    # 1. With sample data ingested, relative before/after combined with as_of preserves anchor intent
+    client = _isolated_client(tmp_path)
+    ingest = client.post("/api/ingest/sample?extraction_mode=heuristic")
+    assert ingest.status_code == 200
+
+    # Decision anchor is 2023-08-28T09:00:00Z; before + as_of=2023-10-01 must NOT overwrite focus to point_in_time
+    before_with_as_of = client.post(
+        "/api/query",
+        json={
+            "question": "What concerns were raised before the decision?",
+            "as_of": "2023-10-01",
+        },
+    )
+    assert before_with_as_of.status_code == 200
+    b_plan = before_with_as_of.json()["query_plan"]
+    assert b_plan["temporal_focus"] == "before"
+    assert b_plan["as_of"] == "2023-10-01T23:59:59Z"
+    assert b_plan["anchor_timestamp"] == "2023-08-28T09:00:00Z"
+    assert b_plan["end_date"] == "2023-08-28T09:00:00Z"
+    assert len(before_with_as_of.json()["evidence"]) >= 1
+    assert all(e["timestamp"] <= "2023-08-28T09:00:00Z" for e in before_with_as_of.json()["evidence"])
+
+    # After decision + as_of=2023-10-01 constrains strictly to [anchor_ts, as_of]
+    after_with_as_of = client.post(
+        "/api/query",
+        json={
+            "question": "What happened after the migration decision?",
+            "as_of": "2023-10-01",
+        },
+    )
+    assert after_with_as_of.status_code == 200
+    a_plan = after_with_as_of.json()["query_plan"]
+    assert a_plan["temporal_focus"] == "after"
+    assert a_plan["start_date"] == "2023-08-28T09:00:00Z"
+    assert a_plan["end_date"] == "2023-10-01T23:59:59Z"
+    assert len(after_with_as_of.json()["evidence"]) >= 1
+    assert all(
+        "2023-08-28T09:00:00Z" <= e["timestamp"] <= "2023-10-01T23:59:59Z"
+        for e in after_with_as_of.json()["evidence"]
+    )
+    assert not any(e["source_id"] == "slack-001" for e in after_with_as_of.json()["evidence"])
+
+    # Before/after queried at as_of BEFORE decision occurred (2023-06-01) must NOT leak future 2023-08-28 anchor
+    pre_anchor_as_of = client.post(
+        "/api/query",
+        json={
+            "question": "What happened after the migration decision?",
+            "as_of": "2023-06-01",
+        },
+    )
+    assert pre_anchor_as_of.status_code == 200
+    assert pre_anchor_as_of.json()["evidence"] == []
+    assert pre_anchor_as_of.json()["citations"] == []
+    assert pre_anchor_as_of.json()["synthesis_mode"] == "no_evidence"
+
+    # 2. Missing anchor in a graph without DECIDED/Decision records returns honest no_evidence
+    empty_dir = tmp_path / "no_anchor"
+    no_anchor_client = _isolated_client(empty_dir)
+    no_anchor_client.post(
+        "/api/ingest/records",
+        json={
+            "records": [
+                {
+                    "id": "slack-chat-only",
+                    "source": "slack",
+                    "channel": "#general",
+                    "user": "Alice",
+                    "ts": "2023-03-01T10:00:00Z",
+                    "text": "Alice discussed Kubernetes cluster monitoring with Prometheus.",
+                }
+            ],
+            "use_llm_extraction": False,
+        },
+    )
+    missing_after = no_anchor_client.post(
+        "/api/query",
+        json={"question": "What happened after the decision?"},
+    )
+    assert missing_after.status_code == 200
+    assert missing_after.json()["evidence"] == []
+    assert missing_after.json()["synthesis_mode"] == "no_evidence"
+
+    # 3. Contradictory or invalid temporal parameters return HTTP 400 consistently across endpoints
+    bad_calls = [
+        ("POST", "/api/query", {"json": {"question": "What happened with GCP?", "start_date": "2023-09-01", "end_date": "2023-01-01"}}),
+        ("POST", "/api/query", {"json": {"question": "What happened with GCP?", "start_date": "2023-09-01", "as_of": "2023-07-01"}}),
+        ("POST", "/api/query", {"json": {"question": "What happened in October 2023?", "as_of": "2023-07-01"}}),
+        ("POST", "/api/query/stream", {"json": {"question": "What happened with GCP?", "start_date": "2023-09-01", "as_of": "2023-07-01"}}),
+        ("POST", "/api/query/stream", {"json": {"question": "What happened with GCP?", "as_of": "not-a-date"}}),
+        ("GET", "/api/graph?start_date=2023-09-01&end_date=2023-01-01", {}),
+        ("GET", "/api/graph/node/Technology:gcp?as_of=bad-date", {}),
+        ("GET", "/api/timeline?start_date=2023-09-01&as_of=2023-07-01", {}),
+        ("GET", "/api/sources?end_date=bad-date", {}),
+        ("POST", "/api/summarize", {"json": {"target_type": "period", "start_date": "2023-09-01", "as_of": "2023-07-01"}}),
+    ]
+    for method, path, kwargs in bad_calls:
+        res = client.request(method, path, **kwargs)
+        assert res.status_code == 400, f"Expected 400 for {method} {path}, got {res.status_code}"
+
+
+def test_temporal_subgraph_filtering_mixed_future_isolated_and_multihop(tmp_path):
+    from app.retrieval.temporal import _build_filtered_subgraph
+
+    # 1. Unit test proving _build_filtered_subgraph drops future-only disconnected nodes while keeping valid isolated historical nodes
+    evidence_sample = [
+        {
+            "source_id": "src-hist",
+            "source_type": "slack",
+            "timestamp": "2023-03-01T10:00:00Z",
+            "text": "Alice evaluated Kubernetes and SoloTech.",
+            "entities": ["Alice", "Kubernetes", "SoloTech"],
+            "relationships": [
+                {
+                    "source": "Alice",
+                    "relation": "EVALUATED",
+                    "target": "Kubernetes",
+                    "timestamp": "2023-03-01T10:00:00Z",
+                    "source_id": "src-hist",
+                },
+                {
+                    "source": "Alice",
+                    "relation": "ADOPTED",
+                    "target": "FutureOnlyTech",
+                    "timestamp": "2024-02-01T10:00:00Z",
+                    "source_id": "src-future",
+                },
+            ],
+        },
+        {
+            "source_id": "src-future",
+            "source_type": "slack",
+            "timestamp": "2024-02-01T10:00:00Z",
+            "text": "Future event.",
+            "entities": ["FutureOnlyTech"],
+            "relationships": [],
+        },
+    ]
+    subgraph_sample = {
+        "nodes": [
+            {"id": "Person:alice", "label": "Alice", "type": "Person"},
+            {"id": "Technology:kubernetes", "label": "Kubernetes", "type": "Technology"},
+            {"id": "Technology:solotech", "label": "SoloTech", "type": "Technology"},
+            {"id": "Technology:futureonlytech", "label": "FutureOnlyTech", "type": "Technology", "properties": {"first_seen": "2024-02-01T10:00:00Z"}},
+            {"id": "Technology:leakednode", "label": "LeakedNode", "type": "Technology"},
+        ],
+        "edges": [
+            {
+                "id": "e1",
+                "source": "Person:alice",
+                "target": "Technology:kubernetes",
+                "relation": "EVALUATED",
+                "timestamp": "2023-03-01T10:00:00Z",
+                "source_id": "src-hist",
+            },
+            {
+                "id": "e2",
+                "source": "Person:alice",
+                "target": "Technology:leakednode",
+                "relation": "ADOPTED",
+                "timestamp": "2024-02-01T10:00:00Z",
+                "source_id": "src-future",
+            },
+        ],
+    }
+    filtered_ev, cleaned_sg = _build_filtered_subgraph(
+        subgraph_sample,
+        evidence_sample,
+        start_date=None,
+        end_date="2023-07-01T23:59:59Z",
+    )
+    assert [e["source_id"] for e in filtered_ev] == ["src-hist"]
+    assert all(r["timestamp"] <= "2023-07-01T23:59:59Z" for r in filtered_ev[0]["relationships"])
+    assert [e["id"] for e in cleaned_sg["edges"]] == ["e1"]
+    node_ids = {n["id"] for n in cleaned_sg["nodes"]}
+    assert node_ids == {"Person:alice", "Technology:kubernetes", "Technology:solotech"}
+    assert "Technology:futureonlytech" not in node_ids
+    assert "Technology:leakednode" not in node_ids
+
+    # 2. End-to-end mixed historical + future neighborhood, multi-hop BFS, isolated historical entity, and empty cutoff
+    client = _isolated_client(tmp_path / "e2e_sg")
+    from app.extraction.models import ExtractedEntity, ExtractedRelationship, ExtractionResult
+
+    store = client.app.state.services.graph_store
+    # Hop 1 historical: Alice -> Kubernetes (2023-03-01)
+    store.write_extraction(
+        ExtractionResult(
+            source_id="hist-1",
+            source_type="slack",
+            timestamp="2023-03-01T10:00:00Z",
+            text="Alice proposed Kubernetes.",
+            summary="Alice proposed Kubernetes.",
+            entities=[
+                ExtractedEntity(name="Alice", canonical_name="Alice", type="Person"),
+                ExtractedEntity(name="Kubernetes", canonical_name="Kubernetes", type="Technology"),
+            ],
+            relationships=[
+                ExtractedRelationship(
+                    source="Alice",
+                    source_type="Person",
+                    relation="PROPOSED",
+                    target="Kubernetes",
+                    target_type="Technology",
+                    source_id="hist-1",
+                    timestamp="2023-03-01T10:00:00Z",
+                    evidence="Alice proposed Kubernetes.",
+                )
+            ],
+        ),
+        source_record={"id": "hist-1", "source": "slack", "timestamp": "2023-03-01T10:00:00Z", "text": "Alice proposed Kubernetes.", "content_hash": "h1"},
+    )
+    # Hop 2 historical: Kubernetes -> Prometheus (2023-04-01)
+    store.write_extraction(
+        ExtractionResult(
+            source_id="hist-2",
+            source_type="github",
+            timestamp="2023-04-01T10:00:00Z",
+            text="Kubernetes depends on Prometheus metrics.",
+            summary="Kubernetes depends on Prometheus.",
+            entities=[
+                ExtractedEntity(name="Kubernetes", canonical_name="Kubernetes", type="Technology"),
+                ExtractedEntity(name="Prometheus", canonical_name="Prometheus", type="Technology"),
+            ],
+            relationships=[
+                ExtractedRelationship(
+                    source="Kubernetes",
+                    source_type="Technology",
+                    relation="DEPENDS_ON",
+                    target="Prometheus",
+                    target_type="Technology",
+                    source_id="hist-2",
+                    timestamp="2023-04-01T10:00:00Z",
+                    evidence="Kubernetes depends on Prometheus.",
+                )
+            ],
+        ),
+        source_record={"id": "hist-2", "source": "github", "timestamp": "2023-04-01T10:00:00Z", "text": "Kubernetes depends on Prometheus metrics.", "content_hash": "h2"},
+    )
+    # Isolated historical entity (no edges): SoloTech (2023-05-01)
+    store.write_extraction(
+        ExtractionResult(
+            source_id="hist-solo",
+            source_type="slack",
+            timestamp="2023-05-01T10:00:00Z",
+            text="OpenTelemetry benchmark noted.",
+            summary="OpenTelemetry benchmark.",
+            entities=[ExtractedEntity(name="OpenTelemetry", canonical_name="OpenTelemetry", type="Technology")],
+            relationships=[],
+        ),
+        source_record={"id": "hist-solo", "source": "slack", "timestamp": "2023-05-01T10:00:00Z", "text": "OpenTelemetry benchmark noted.", "content_hash": "hsolo"},
+    )
+    # Future hop 2 edge + future node: Prometheus -> CloudSQLFuture (2024-03-01)
+    store.write_extraction(
+        ExtractionResult(
+            source_id="fut-1",
+            source_type="jira",
+            timestamp="2024-03-01T10:00:00Z",
+            text="Prometheus replaced by CloudSQLFuture.",
+            summary="Future migration.",
+            entities=[
+                ExtractedEntity(name="Prometheus", canonical_name="Prometheus", type="Technology"),
+                ExtractedEntity(name="CloudSQLFuture", canonical_name="CloudSQLFuture", type="Technology"),
+            ],
+            relationships=[
+                ExtractedRelationship(
+                    source="Prometheus",
+                    source_type="Technology",
+                    relation="REPLACED",
+                    target="CloudSQLFuture",
+                    target_type="Technology",
+                    source_id="fut-1",
+                    timestamp="2024-03-01T10:00:00Z",
+                    evidence="Prometheus replaced by CloudSQLFuture.",
+                )
+            ],
+        ),
+        source_record={"id": "fut-1", "source": "jira", "timestamp": "2024-03-01T10:00:00Z", "text": "Prometheus replaced by CloudSQLFuture.", "content_hash": "hf1"},
+    )
+
+    # /api/graph?end_date=2023-07-01 must include Alice, Kubernetes, Prometheus, isolated OpenTelemetry, and EXCLUDE CloudSQLFuture
+    g_hist = client.get("/api/graph?end_date=2023-07-01").json()
+    g_node_ids = {n["id"] for n in g_hist["nodes"]}
+    assert "Technology:cloudsqlfuture" not in g_node_ids
+    assert {"Person:alice", "Technology:kubernetes", "Technology:prometheus", "Technology:opentelemetry"}.issubset(g_node_ids)
+    assert all(e["timestamp"] <= "2023-07-01T23:59:59Z" for e in g_hist["edges"])
+
+    # /api/graph/node/Person:alice with hops=3 & as_of=2023-07-01 traverses Alice -> Kubernetes -> Prometheus, stops before 2024-03-01 CloudSQLFuture
+    nh_hist = client.get("/api/graph/node/Person:alice?hops=3&as_of=2023-07-01").json()
+    nh_ids = {n["id"] for n in nh_hist["neighbors"]}
+    assert {"Person:alice", "Technology:kubernetes", "Technology:prometheus"}.issubset(nh_ids)
+    assert "Technology:cloudsqlfuture" not in nh_ids
+    assert all(r["timestamp"] <= "2023-07-01T23:59:59Z" for r in nh_hist["relationships"])
+
+    # Empty historical cutoff yields empty subgraph
+    g_empty = client.get("/api/graph?end_date=2022-01-01").json()
+    assert g_empty["nodes"] == []
+    assert g_empty["edges"] == []
+
+
+def test_timestamp_normalization_offsets_fractional_and_missing_safety(tmp_path):
+    from datetime import datetime, timezone
+    from app.ingestion.normalizer import (
+        is_within_time_window,
+        normalize_bound_timestamp,
+        parse_utc_datetime,
+        try_parse_utc_datetime,
+        utc_sort_key,
+    )
+
+    # Offsets and fractional precision must convert cleanly to UTC datetime without truncation
+    dt_ist = parse_utc_datetime("2023-07-01T20:00:00.500+05:30")  # 14:30:00.500Z
+    dt_edt = parse_utc_datetime("2023-07-01T10:30:00-04:00")  # 14:30:00.000Z
+    dt_utc = parse_utc_datetime("2023-07-01T14:30:00Z")
+    assert dt_edt == dt_utc
+    assert dt_ist > dt_utc
+    assert normalize_bound_timestamp("2023-07-01T20:00:00.500+05:30") == "2023-07-01T14:30:00.500000Z"
+
+    # Sort order respects fractional seconds & timezone offsets (not lexicographical '.500' < 'Z')
+    unsorted = [
+        "2023-07-01T20:00:00.500+05:30",  # 14:30:00.500Z
+        "2023-07-01T14:30:00Z",          # 14:30:00.000Z
+        "2023-07-01T14:30:00.250Z",      # 14:30:00.250Z
+    ]
+    assert sorted(unsorted, key=utc_sort_key) == [
+        "2023-07-01T14:30:00Z",
+        "2023-07-01T14:30:00.250Z",
+        "2023-07-01T20:00:00.500+05:30",
+    ]
+
+    # Missing/malformed timestamps fail closed inside bounded windows and do NOT invent epoch dates
+    cutoff = datetime(2023, 7, 1, 14, 30, 0, tzinfo=timezone.utc)
+    assert try_parse_utc_datetime(None) is None
+    assert try_parse_utc_datetime("") is None
+    assert try_parse_utc_datetime("not-a-timestamp") is None
+    assert is_within_time_window(None, None, cutoff) is False
+    assert is_within_time_window("", None, cutoff) is False
+    assert is_within_time_window("bad-date", None, cutoff) is False
+    assert is_within_time_window("2023-07-01T14:30:00.250Z", None, cutoff) is False
+    assert is_within_time_window("2023-07-01T10:30:00-04:00", None, cutoff) is True
+
+    # LocalGraphStore bounded retrieval excludes records carrying missing/invalid timestamps
+    client = _isolated_client(tmp_path)
+    store = client.app.state.services.graph_store
+    store.write_source_metadata({"id": "missing-ts-rec", "source": "slack", "timestamp": "", "text": "Alice noted Kubernetes."})
+    store.write_source_metadata({"id": "valid-ts-rec", "source": "slack", "timestamp": "2023-05-01T10:00:00Z", "text": "Alice noted Kubernetes early."})
+    tl = client.get("/api/timeline?as_of=2023-07-01").json()
+    tl_ids = {ev["source_id"] for ev in tl["events"]}
+    assert "valid-ts-rec" in tl_ids
+    assert "missing-ts-rec" not in tl_ids
+
+
+def test_rag_api_streaming_and_summarize_temporal_parity_and_citations(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    client = _isolated_client(tmp_path)
+    assert client.post("/api/ingest/sample?extraction_mode=heuristic").status_code == 200
+
+    # 1. API /api/query and SSE /api/query/stream produce matching historical evidence, citations, and subgraph
+    q_payload = {"question": "Why did the company migrate from AWS to GCP?", "as_of": "2023-04-01"}
+    sync_resp = client.post("/api/query", json=q_payload)
+    assert sync_resp.status_code == 200
+    sync_data = sync_resp.json()
+
+    stream_resp = client.post("/api/query/stream", json=q_payload)
+    assert stream_resp.status_code == 200
+    sse_events = [
+        json.loads(line[len("data: "):])
+        for line in stream_resp.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    meta_evt = next(e for e in sse_events if e["type"] == "metadata")
+    final_evt = next(e for e in sse_events if e["type"] == "final")
+
+    assert [e["source_id"] for e in sync_data["evidence"]] == [e["source_id"] for e in meta_evt["evidence"]]
+    assert [c["source_id"] for c in sync_data["citations"]] == [c["source_id"] for c in final_evt["citations"]]
+    assert sync_data["subgraph"]["edges"] == meta_evt["subgraph"]["edges"]
+    assert all(c["timestamp"] <= "2023-04-01T23:59:59Z" for c in final_evt["citations"])
+    assert "jira-270" not in {c["source_id"] for c in final_evt["citations"]}
+
+    # 2. Fabricated future citations (including arbitrary prefixes like [PLAT-999] or [jira-270]) are scrubbed
+    cleaned, removed = verify_and_sanitize_citations(
+        "Alice proposed GCP [slack-002], whereas decision [jira-270] and [PLAT-999] were unretrieved.",
+        valid_source_ids={"slack-002"},
+    )
+    assert "[slack-002]" in cleaned
+    assert "[jira-270]" not in cleaned
+    assert "[PLAT-999]" not in cleaned
+    assert set(removed) == {"jira-270", "PLAT-999"}
+
+    # Even if mocked LLM hallucinates a citation to future source [jira-270] during as_of=2023-04-01 synthesis, it is stripped
+    from app.temporal_rag.answer import synthesize_answer
+
+    class _LeakMockLLM:
+        def chat(self, _msgs):
+            return SimpleNamespace(
+                message=SimpleNamespace(content="### Confirmed Facts\n- Early step [slack-002] led to later [jira-270].")
+            )
+
+    class _LeakMockMgr:
+        def resolve_active_model(self):
+            return True, "llama3.2:3b", ["llama3.2:3b"], None
+
+        def get_llama_index_llm(self, **_kw):
+            return _LeakMockLLM()
+
+    res_llm = synthesize_answer(
+        question="What happened?",
+        evidence=[sync_data["evidence"][0]],
+        mode="ollama",
+        ollama_manager=_LeakMockMgr(),  # type: ignore[arg-type]
+    )
+    assert "[jira-270]" not in res_llm["answer"]
+    assert "jira-270" in res_llm["removed_citations"]
+
+    # 3. /api/summarize respects as_of across both technology and community targets
+    sum_tech = client.post(
+        "/api/summarize",
+        json={"target_type": "technology", "target_name": "GCP", "as_of": "2023-04-01"},
+    )
+    assert sum_tech.status_code == 200
+    assert all(c["timestamp"] <= "2023-04-01T23:59:59Z" for c in sum_tech.json()["citations"])
+    assert "jira-270" not in {c["source_id"] for c in sum_tech.json()["citations"]}
+
+    sum_comm = client.post(
+        "/api/summarize",
+        json={"target_type": "community", "community_id": 0, "as_of": "2023-04-01"},
+    )
+    assert sum_comm.status_code == 200
+    assert all(c["timestamp"] <= "2023-04-01T23:59:59Z" for c in sum_comm.json()["citations"])

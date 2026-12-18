@@ -23,6 +23,7 @@ def get_graph(
     search: str | None = Query(default=None),
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
+    as_of: str | None = Query(default=None),
     limit: int = Query(default=120, ge=1, le=500),
     graph_store: GraphStore = Depends(get_graph_store),
 ) -> dict[str, Any]:
@@ -36,6 +37,7 @@ def get_graph(
             start_date=start_date,
             end_date=end_date,
             limit=limit,
+            as_of=as_of,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -49,10 +51,24 @@ def get_graph(
 @router.get("/graph/node/{node_id}")
 def get_graph_node(
     node_id: str,
+    start_date: str | None = Query(default=None),
+    end_date: str | None = Query(default=None),
+    as_of: str | None = Query(default=None),
+    hops: int = Query(default=1, ge=1, le=3),
     limit: int = Query(default=40, ge=1, le=200),
     graph_store: GraphStore = Depends(get_graph_store),
 ) -> dict[str, Any]:
-    details = graph_store.get_node_neighborhood(node_id=node_id, limit=limit)
+    try:
+        details = graph_store.get_node_neighborhood(
+            node_id=node_id,
+            limit=limit,
+            start_date=start_date,
+            end_date=end_date,
+            as_of=as_of,
+            hops=hops,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not details:
         raise HTTPException(status_code=404, detail=f"Node {node_id!r} not found.")
     return details
@@ -62,6 +78,7 @@ def get_graph_node(
 def get_timeline(
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
+    as_of: str | None = Query(default=None),
     person: str | None = Query(default=None),
     technology: str | None = Query(default=None),
     event_type: str | None = Query(default=None),
@@ -70,16 +87,20 @@ def get_timeline(
     limit: int = Query(default=100, ge=1, le=500),
     graph_store: GraphStore = Depends(get_graph_store),
 ) -> dict[str, Any]:
-    events = graph_store.get_timeline(
-        start_date=start_date,
-        end_date=end_date,
-        person=person,
-        technology=technology,
-        event_type=event_type,
-        source_type=source_type,
-        search=search,
-        limit=limit,
-    )
+    try:
+        events = graph_store.get_timeline(
+            start_date=start_date,
+            end_date=end_date,
+            as_of=as_of,
+            person=person,
+            technology=technology,
+            event_type=event_type,
+            source_type=source_type,
+            search=search,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "events": events,
         "total": len(events),
@@ -93,16 +114,21 @@ def list_sources(
     search: str | None = Query(default=None),
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
+    as_of: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     graph_store: GraphStore = Depends(get_graph_store),
 ) -> dict[str, Any]:
-    records = graph_store.get_sources(
-        source_type=source_type,
-        search=search,
-        start_date=start_date,
-        end_date=end_date,
-        limit=limit,
-    )
+    try:
+        records = graph_store.get_sources(
+            source_type=source_type,
+            search=search,
+            start_date=start_date,
+            end_date=end_date,
+            as_of=as_of,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"sources": records, "total": len(records)}
 
 

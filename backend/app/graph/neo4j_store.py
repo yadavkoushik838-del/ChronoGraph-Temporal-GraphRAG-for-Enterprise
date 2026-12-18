@@ -19,6 +19,13 @@ from app.graph.schema import (
     validate_entity_label,
     validate_relation_type,
 )
+from app.ingestion.normalizer import (
+    is_within_time_window,
+    normalize_bound_timestamp,
+    normalize_timestamp,
+    try_parse_utc_datetime,
+    utc_sort_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -633,6 +640,8 @@ class GraphStore:
         if not self.available:
             self.local_store.write_source_metadata(record)
             return
+        raw_ts = record.get("timestamp")
+        norm_ts = normalize_timestamp(raw_ts, preserve_precision=True) if raw_ts not in (None, "") else None
         ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         query = """
         MERGE (s:Source {id: $id})
@@ -640,7 +649,7 @@ class GraphStore:
             s.source_name = $source_name,
             s.original_ref = $original_ref,
             s.synthetic = $synthetic,
-            s.timestamp = datetime($timestamp),
+            s.timestamp = CASE WHEN $timestamp IS NOT NULL THEN datetime($timestamp) ELSE null END,
             s.timestamp_str = $timestamp,
             s.text = $text,
             s.author = $author,
@@ -650,8 +659,10 @@ class GraphStore:
             s.ingestion_status = coalesce($ingestion_status, 'completed'),
             s.ingested_at = $ingested_at,
             s.metadata_json = $metadata_json
-        MERGE (t:Timestamp {iso_date: substring($timestamp, 0, 10)})
-        MERGE (s)-[:OCCURRED_AT]->(t)
+        FOREACH (_ IN CASE WHEN $timestamp IS NOT NULL THEN [1] ELSE [] END |
+            MERGE (t:Timestamp {iso_date: substring($timestamp, 0, 10)})
+            MERGE (s)-[:OCCURRED_AT]->(t)
+        )
         """
         params = {
             "id": record["id"],
@@ -659,7 +670,7 @@ class GraphStore:
             "source_name": record.get("source_name", str(record.get("source", "document")).upper()),
             "original_ref": record.get("original_ref", record["id"]),
             "synthetic": bool(record.get("synthetic", False)),
-            "timestamp": record.get("timestamp", "1970-01-01T00:00:00Z"),
+            "timestamp": norm_ts,
             "text": record.get("text", ""),
             "author": record.get("author"),
             "team": record.get("team"),
@@ -770,11 +781,11 @@ class GraphStore:
                     e.name = row.name,
                     e.entity_type = row.entity_type,
                     e.first_seen = CASE
-                        WHEN e.first_seen IS NULL OR $timestamp < e.first_seen THEN $timestamp
+                        WHEN e.first_seen IS NULL OR datetime($timestamp) < datetime(e.first_seen) THEN $timestamp
                         ELSE e.first_seen
                     END,
                     e.last_seen = CASE
-                        WHEN e.last_seen IS NULL OR $timestamp > e.last_seen THEN $timestamp
+                        WHEN e.last_seen IS NULL OR datetime($timestamp) > datetime(e.last_seen) THEN $timestamp
                         ELSE e.last_seen
                     END,
                     e.confidence = CASE
@@ -897,10 +908,13 @@ class GraphStore:
             self.local_store.write_legacy_fact(fact)
             return False
 
+        raw_ts = fact.get("timestamp")
+        norm_ts = normalize_timestamp(raw_ts, preserve_precision=True) if raw_ts not in (None, "") else None
+        payload = {**fact, "timestamp": norm_ts}
         query = """
         MERGE (s:Source {id: $source_id})
         SET s.type = $source_type,
-            s.timestamp = datetime($timestamp),
+            s.timestamp = CASE WHEN $timestamp IS NOT NULL THEN datetime($timestamp) ELSE null END,
             s.timestamp_str = $timestamp,
             s.text = $text
         WITH s
@@ -910,25 +924,44 @@ class GraphStore:
         MERGE (s)-[:MENTIONS]->(e)
         """
         with self.driver.session() as session:
-            self._execute_write(session, lambda tx: tx.run(query, **fact))
+            self._execute_write(session, lambda tx: tx.run(query, **payload))
         return True
 
-    def get_decision_anchors(self) -> list[dict[str, str]]:
+    def get_decision_anchors(self, *, as_of: str | None = None) -> list[dict[str, str]]:
         if not self.available:
-            return self.local_store.get_decision_anchors()
+            return self.local_store.get_decision_anchors(as_of=as_of)
+        eff_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
         with self.driver.session() as session:
             rows = [
                 dict(r)
                 for r in session.run(
                     """
                     MATCH (a:Entity)-[r:DECIDED]->(b:Entity)
+                    WHERE $as_of IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($as_of)
                     RETURN b.name AS label,
                            coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
                            r.source_id AS source_id
                     ORDER BY r.timestamp ASC
-                    """
+                    """,
+                    as_of=eff_as_of,
                 )
             ]
+            if not rows:
+                rows = [
+                    dict(r)
+                    for r in session.run(
+                        """
+                        MATCH (s:Source)-[:MENTIONS]->(d:Entity {entity_type: 'Decision'})
+                        WHERE $as_of IS NULL OR s.timestamp <= datetime($as_of)
+                        RETURN d.name AS label,
+                               coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
+                               s.id AS source_id
+                        ORDER BY s.timestamp ASC
+                        """,
+                        as_of=eff_as_of,
+                    )
+                ]
+        rows.sort(key=lambda item: utc_sort_key(item.get("timestamp")))
         return rows
 
     def search_sources(self, terms: list[str], limit: int = 10) -> list[dict[str, Any]]:
@@ -980,6 +1013,9 @@ class GraphStore:
                 limit=limit,
             )
 
+        start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date)
+        has_time_filter = start_dt is not None or end_dt is not None
+
         valid_rels = [validate_relation_type(r) for r in (relation_types or []) if r]
         ent_terms = [e.lower() for e in (entities or []) if e]
         kw_terms = [t.lower() for t in (terms or []) if t]
@@ -995,7 +1031,11 @@ class GraphStore:
         OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
         WITH s, collect(DISTINCT e) AS mentioned
         OPTIONAL MATCH (:Entity)-[rel]->(:Entity)
-        WHERE rel.source_id = s.id AND size($valid_rels) > 0 AND type(rel) IN $valid_rels
+        WHERE rel.source_id = s.id
+          AND size($valid_rels) > 0 AND type(rel) IN $valid_rels
+          AND ($start_date IS NULL OR coalesce(rel.valid_from, rel.timestamp) >= datetime($start_date))
+          AND ($end_date IS NULL OR coalesce(rel.valid_from, rel.timestamp) <= datetime($end_date))
+          AND ($start_date IS NULL OR rel.valid_to IS NULL OR rel.valid_to >= datetime($start_date))
         WITH s, mentioned, count(DISTINCT rel) AS rel_hits,
              toLower(coalesce(s.id, '') + ' ' + coalesce(s.type, '') + ' ' + coalesce(s.source_name, '') + ' ' + coalesce(s.original_ref, '') + ' ' + coalesce(s.text, '') + ' ' + coalesce(s.metadata_json, '')) AS search_blob
         WITH s, mentioned, rel_hits,
@@ -1024,6 +1064,7 @@ class GraphStore:
                s.team AS team,
                s.metadata_json AS metadata_json,
                [m IN mentioned WHERE m.entity_type <> 'Date' | m.name] AS entities,
+               [m IN mentioned WHERE m.entity_type <> 'Date' | {id: m.canonical_key, label: m.name, type: m.entity_type, first_seen: m.first_seen, last_seen: m.last_seen}] AS mentioned_nodes,
                ent_hits AS ent_hits,
                topic_hits AS topic_hits,
                score AS score
@@ -1033,8 +1074,8 @@ class GraphStore:
                 dict(r)
                 for r in session.run(
                     cypher,
-                    start_date=start_date,
-                    end_date=end_date,
+                    start_date=eff_start,
+                    end_date=eff_end,
                     src_types=src_types,
                     valid_rels=valid_rels,
                     ent_terms=ent_terms,
@@ -1048,6 +1089,13 @@ class GraphStore:
                 (r.get("ent_hits", 0) > 0 or r.get("topic_hits", 0) > 0) for r in src_rows
             ):
                 src_rows = []
+            if has_time_filter:
+                src_rows = [
+                    r for r in src_rows if is_within_time_window(r.get("timestamp"), start_dt, end_dt)
+                ]
+            src_rows.sort(
+                key=lambda item: (utc_sort_key(item.get("timestamp")), str(item.get("source_id") or ""))
+            )
             source_ids = [r["source_id"] for r in src_rows]
             rel_rows: list[dict[str, Any]] = []
             if source_ids:
@@ -1056,6 +1104,9 @@ class GraphStore:
                 WHERE r.source_id IN $source_ids
                   AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
                   AND (size($valid_rels) = 0 OR type(r) IN $valid_rels)
+                  AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
+                  AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
+                  AND ($start_date IS NULL OR r.valid_to IS NULL OR r.valid_to >= datetime($start_date))
                 RETURN a.canonical_key AS source_key,
                        a.name AS source,
                        a.entity_type AS source_type,
@@ -1064,6 +1115,7 @@ class GraphStore:
                        b.name AS target,
                        b.entity_type AS target_type,
                        coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
+                       coalesce(r.valid_to_str, toString(r.valid_to)) AS valid_to,
                        r.source_id AS source_id,
                        coalesce(r.evidence, '') AS evidence,
                        coalesce(r.confidence, 0.8) AS confidence,
@@ -1072,8 +1124,23 @@ class GraphStore:
                 """
                 rel_rows = [
                     dict(r)
-                    for r in session.run(rel_query, source_ids=source_ids, valid_rels=valid_rels)
+                    for r in session.run(
+                        rel_query,
+                        source_ids=source_ids,
+                        valid_rels=valid_rels,
+                        start_date=eff_start,
+                        end_date=eff_end,
+                    )
                 ]
+                if has_time_filter:
+                    rel_rows = [
+                        r
+                        for r in rel_rows
+                        if is_within_time_window(
+                            r.get("timestamp"), start_dt, end_dt, valid_to=r.get("valid_to")
+                        )
+                    ]
+                rel_rows.sort(key=lambda r: utc_sort_key(r.get("timestamp")))
 
         rels_by_sid: dict[str, list[dict[str, Any]]] = {}
         nodes_map: dict[str, dict[str, Any]] = {}
@@ -1120,6 +1187,27 @@ class GraphStore:
                 }
             )
 
+        # Preserve valid isolated entities mentioned directly by surviving in-window Sources
+        for row in src_rows:
+            for mn in row.get("mentioned_nodes") or []:
+                nid = mn.get("id")
+                if not nid or nid in nodes_map:
+                    continue
+                if end_dt is not None:
+                    fs = try_parse_utc_datetime(mn.get("first_seen"))
+                    if fs is not None and fs > end_dt:
+                        continue
+                nodes_map[nid] = {
+                    "id": nid,
+                    "label": mn.get("label") or nid,
+                    "type": mn.get("type") or "Entity",
+                    "properties": {
+                        "first_seen": mn.get("first_seen"),
+                        "last_seen": mn.get("last_seen"),
+                    },
+                    "highlighted": True,
+                }
+
         evidence_rows = []
         for row in src_rows:
             meta = {}
@@ -1163,6 +1251,7 @@ class GraphStore:
         start_date: str | None = None,
         end_date: str | None = None,
         limit: int = 120,
+        as_of: str | None = None,
     ) -> dict[str, Any]:
         if not self.available:
             return self.local_store.get_graph_view(
@@ -1172,7 +1261,11 @@ class GraphStore:
                 start_date=start_date,
                 end_date=end_date,
                 limit=limit,
+                as_of=as_of,
             )
+
+        start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
+        has_time_filter = start_dt is not None or end_dt is not None
 
         valid_types = [validate_entity_label(t) for t in (entity_types or []) if t]
         valid_rels = [validate_relation_type(r) for r in (relation_types or []) if r]
@@ -1187,6 +1280,8 @@ class GraphStore:
                     WHERE ((size($valid_types) = 0 AND e.entity_type <> 'Date') OR e.entity_type IN $valid_types)
                       AND ($search IS NULL OR toLower(coalesce(e.name, '')) CONTAINS $search)
                     OPTIONAL MATCH (s:Source)-[:MENTIONS]->(e)
+                    WHERE ($start_date IS NULL OR s.timestamp >= datetime($start_date))
+                      AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
                     WITH e, count(DISTINCT s) AS src_cnt,
                          min(coalesce(s.timestamp_str, toString(s.timestamp))) AS first_seen,
                          max(coalesce(s.timestamp_str, toString(s.timestamp))) AS last_seen
@@ -1201,6 +1296,8 @@ class GraphStore:
                     """,
                     valid_types=valid_types,
                     search=search_str,
+                    start_date=eff_start,
+                    end_date=eff_end,
                     limit=limit,
                 )
             ]
@@ -1214,8 +1311,9 @@ class GraphStore:
                         MATCH (a:Entity)-[r]->(b:Entity)
                         WHERE a.canonical_key IN $node_ids AND b.canonical_key IN $node_ids
                           AND (size($valid_rels) = 0 OR type(r) IN $valid_rels)
-                          AND ($start_date IS NULL OR r.timestamp >= datetime($start_date))
-                          AND ($end_date IS NULL OR r.timestamp <= datetime($end_date))
+                          AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
+                          AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
+                          AND ($start_date IS NULL OR r.valid_to IS NULL OR r.valid_to >= datetime($start_date))
                         RETURN a.canonical_key AS source,
                                b.canonical_key AS target,
                                type(r) AS relation,
@@ -1228,13 +1326,25 @@ class GraphStore:
                         """,
                         node_ids=node_ids,
                         valid_rels=valid_rels,
-                        start_date=start_date,
-                        end_date=end_date,
+                        start_date=eff_start,
+                        end_date=eff_end,
                     )
                 ]
 
+        edge_endpoints = {nid for e in edge_rows for nid in (e.get("source"), e.get("target")) if nid}
+        if has_time_filter or valid_rels:
+            filtered_nodes = [
+                n
+                for n in node_rows
+                if n["id"] in edge_endpoints or (not valid_rels and has_time_filter and (n.get("source_count") or 0) > 0)
+            ]
+        else:
+            filtered_nodes = node_rows
+        kept_ids = {n["id"] for n in filtered_nodes}
+        edge_rows = [e for e in edge_rows if e["source"] in kept_ids and e["target"] in kept_ids]
+
         g = nx.Graph()
-        for n in node_rows:
+        for n in filtered_nodes:
             g.add_node(n["id"])
         for e in edge_rows:
             if e["source"] != e["target"]:
@@ -1263,7 +1373,7 @@ class GraphStore:
                 "community": communities.get(n["id"], 0),
                 "degree": g.degree(n["id"]) if n["id"] in g else 0,
             }
-            for n in node_rows
+            for n in filtered_nodes
         ]
         edges = [
             {
@@ -1282,9 +1392,29 @@ class GraphStore:
         ]
         return {"nodes": nodes, "edges": edges}
 
-    def get_node_neighborhood(self, node_id: str, limit: int = 40) -> dict[str, Any] | None:
+    def get_node_neighborhood(
+        self,
+        node_id: str,
+        limit: int = 40,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        as_of: str | None = None,
+        hops: int = 1,
+    ) -> dict[str, Any] | None:
         if not self.available:
-            return self.local_store.get_node_neighborhood(node_id=node_id, limit=limit)
+            return self.local_store.get_node_neighborhood(
+                node_id=node_id,
+                limit=limit,
+                start_date=start_date,
+                end_date=end_date,
+                as_of=as_of,
+                hops=hops,
+            )
+
+        start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
+        has_time_filter = start_dt is not None or end_dt is not None
+        max_hops = max(1, min(3, int(hops)))
 
         with self.driver.session() as session:
             node_rec = session.run(
@@ -1302,31 +1432,85 @@ class GraphStore:
                 return None
             node_dict = dict(node_rec)
             resolved_id = node_dict["id"]
-            rels = [
-                dict(r)
-                for r in session.run(
-                    """
-                    MATCH (a:Entity)-[r]->(b:Entity)
-                    WHERE (a.canonical_key = $id OR b.canonical_key = $id)
-                      AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
-                    RETURN a.canonical_key AS source, a.name AS source_name, a.entity_type AS source_type,
-                           type(r) AS relation,
-                           b.canonical_key AS target, b.name AS target_name, b.entity_type AS target_type,
-                           coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
-                           r.source_id AS source_id, r.evidence AS evidence,
-                           coalesce(r.confidence, 0.8) AS confidence, coalesce(r.uncertain, false) AS uncertain
-                    ORDER BY r.timestamp ASC
-                    LIMIT $limit
-                    """,
-                    id=resolved_id,
-                    limit=limit,
-                )
-            ]
+
+            if max_hops == 1 and not has_time_filter:
+                rels = [
+                    dict(r)
+                    for r in session.run(
+                        """
+                        MATCH (a:Entity)-[r]->(b:Entity)
+                        WHERE (a.canonical_key = $id OR b.canonical_key = $id)
+                          AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
+                        RETURN a.canonical_key AS source, a.name AS source_name, a.entity_type AS source_type,
+                               type(r) AS relation,
+                               b.canonical_key AS target, b.name AS target_name, b.entity_type AS target_type,
+                               coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
+                               r.source_id AS source_id, r.evidence AS evidence,
+                               coalesce(r.confidence, 0.8) AS confidence, coalesce(r.uncertain, false) AS uncertain
+                        ORDER BY r.timestamp ASC
+                        LIMIT $limit
+                        """,
+                        id=resolved_id,
+                        limit=limit,
+                    )
+                ]
+            else:
+                # Temporal-safe multi-hop BFS across edges strictly within [eff_start, eff_end]
+                frontier = [resolved_id]
+                visited = {resolved_id}
+                seen_rel_ids: set[str] = set()
+                rels = []
+                for _depth in range(max_hops):
+                    if not frontier:
+                        break
+                    hop_rows = [
+                        dict(r)
+                        for r in session.run(
+                            """
+                            MATCH (a:Entity)-[r]->(b:Entity)
+                            WHERE (a.canonical_key IN $frontier OR b.canonical_key IN $frontier)
+                              AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
+                              AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
+                              AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
+                              AND ($start_date IS NULL OR r.valid_to IS NULL OR r.valid_to >= datetime($start_date))
+                            RETURN a.canonical_key AS source, a.name AS source_name, a.entity_type AS source_type,
+                                   type(r) AS relation,
+                                   b.canonical_key AS target, b.name AS target_name, b.entity_type AS target_type,
+                                   coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
+                                   r.source_id AS source_id, r.evidence AS evidence,
+                                   coalesce(r.confidence, 0.8) AS confidence, coalesce(r.uncertain, false) AS uncertain
+                            ORDER BY r.timestamp ASC
+                            LIMIT $limit
+                            """,
+                            frontier=frontier,
+                            start_date=eff_start,
+                            end_date=eff_end,
+                            limit=limit,
+                        )
+                    ]
+                    next_frontier: list[str] = []
+                    for rel in hop_rows:
+                        if has_time_filter and not is_within_time_window(rel.get("timestamp"), start_dt, end_dt):
+                            continue
+                        rk = f"{rel['source']}|{rel['relation']}|{rel['target']}|{rel.get('source_id')}"
+                        if rk not in seen_rel_ids:
+                            seen_rel_ids.add(rk)
+                            rels.append(rel)
+                        for endp in (rel.get("source"), rel.get("target")):
+                            if endp and endp not in visited:
+                                visited.add(endp)
+                                next_frontier.append(endp)
+                    frontier = next_frontier
+                rels.sort(key=lambda r: utc_sort_key(r.get("timestamp")))
+                rels = rels[:limit]
+
             sources = [
                 dict(r)
                 for r in session.run(
                     """
                     MATCH (s:Source)-[:MENTIONS]->(e:Entity {canonical_key: $id})
+                    WHERE ($start_date IS NULL OR s.timestamp >= datetime($start_date))
+                      AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
                     RETURN s.id AS source_id, s.type AS source_type,
                            coalesce(s.source_name, s.type) AS source_name,
                            coalesce(s.original_ref, s.id) AS original_ref,
@@ -1335,8 +1519,13 @@ class GraphStore:
                     ORDER BY s.timestamp ASC
                     """,
                     id=resolved_id,
+                    start_date=eff_start,
+                    end_date=eff_end,
                 )
             ]
+            if has_time_filter:
+                sources = [s for s in sources if is_within_time_window(s.get("timestamp"), start_dt, end_dt)]
+
             neighbor_ids = sorted(
                 {
                     nid
@@ -1345,25 +1534,27 @@ class GraphStore:
                     if nid
                 }
             )
-            if resolved_id not in neighbor_ids:
+            if (not has_time_filter or sources) and resolved_id not in neighbor_ids:
                 neighbor_ids.insert(0, resolved_id)
-            neighbors = [
-                dict(r)
-                for r in session.run(
-                    """
-                    MATCH (e:Entity)
-                    WHERE e.canonical_key IN $neighbor_ids AND e.entity_type <> 'Date'
-                    RETURN e.canonical_key AS id,
-                           e.name AS name,
-                           e.entity_type AS type,
-                           coalesce(e.confidence, 0.85) AS confidence,
-                           e.first_seen AS first_seen,
-                           e.last_seen AS last_seen
-                    ORDER BY e.name ASC
-                    """,
-                    neighbor_ids=neighbor_ids,
-                )
-            ]
+            neighbors: list[dict[str, Any]] = []
+            if neighbor_ids:
+                neighbors = [
+                    dict(r)
+                    for r in session.run(
+                        """
+                        MATCH (e:Entity)
+                        WHERE e.canonical_key IN $neighbor_ids AND e.entity_type <> 'Date'
+                        RETURN e.canonical_key AS id,
+                               e.name AS name,
+                               e.entity_type AS type,
+                               coalesce(e.confidence, 0.85) AS confidence,
+                               e.first_seen AS first_seen,
+                               e.last_seen AS last_seen
+                        ORDER BY e.name ASC
+                        """,
+                        neighbor_ids=neighbor_ids,
+                    )
+                ]
         return {
             "node": node_dict,
             "relationships": rels,
@@ -1381,6 +1572,7 @@ class GraphStore:
         source_type: str | None = None,
         search: str | None = None,
         limit: int = 100,
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
         if not self.available:
             return self.local_store.get_timeline(
@@ -1392,7 +1584,11 @@ class GraphStore:
                 source_type=source_type,
                 search=search,
                 limit=limit,
+                as_of=as_of,
             )
+
+        start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
+        has_time_filter = start_dt is not None or end_dt is not None
 
         with self.driver.session() as session:
             rows = [
@@ -1417,13 +1613,15 @@ class GraphStore:
                     ORDER BY s.timestamp ASC
                     LIMIT $limit
                     """,
-                    start_date=start_date,
-                    end_date=end_date,
+                    start_date=eff_start,
+                    end_date=eff_end,
                     source_type=source_type,
                     search=search,
                     limit=limit * 2,
                 )
             ]
+            if has_time_filter:
+                rows = [r for r in rows if is_within_time_window(r.get("timestamp"), start_dt, end_dt)]
             sids = [r["source_id"] for r in rows]
             rel_map: dict[str, list[dict[str, Any]]] = {}
             if sids:
@@ -1431,6 +1629,9 @@ class GraphStore:
                     """
                     MATCH (a:Entity)-[r]->(b:Entity)
                     WHERE r.source_id IN $sids AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
+                      AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
+                      AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
+                      AND ($start_date IS NULL OR r.valid_to IS NULL OR r.valid_to >= datetime($start_date))
                     RETURN a.name AS source_name, a.entity_type AS source_type, type(r) AS relation,
                            b.name AS target_name, b.entity_type AS target_type,
                            coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
@@ -1438,6 +1639,8 @@ class GraphStore:
                            coalesce(r.confidence, 0.8) AS confidence, coalesce(r.uncertain, false) AS uncertain
                     """,
                     sids=sids,
+                    start_date=eff_start,
+                    end_date=eff_end,
                 ):
                     d = dict(rr)
                     rel_map.setdefault(d["source_id"], []).append(d)
@@ -1487,6 +1690,7 @@ class GraphStore:
                     "metadata": json.loads(row["metadata_json"]) if row.get("metadata_json") else {},
                 }
             )
+        timeline.sort(key=lambda item: (utc_sort_key(item.get("timestamp")), str(item.get("source_id") or "")))
         return timeline[:limit]
 
     def get_sources(
@@ -1496,10 +1700,12 @@ class GraphStore:
         start_date: str | None = None,
         end_date: str | None = None,
         limit: int = 100,
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
         return self.get_timeline(
             start_date=start_date,
             end_date=end_date,
+            as_of=as_of,
             source_type=source_type,
             search=search,
             limit=limit,

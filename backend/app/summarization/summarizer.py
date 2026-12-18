@@ -3,7 +3,10 @@ from __future__ import annotations
 from typing import Any
 
 from app.extraction.ollama_client import OllamaClientManager
+from app.ingestion.normalizer import normalize_bound_timestamp
 from app.models import SummarizeRequest, SummarizeResponse
+from app.retrieval.query_planner import min_utc_bound, validate_time_range
+from app.retrieval.temporal import _build_filtered_subgraph
 from app.temporal_rag.answer import build_citations, synthesize_answer
 
 
@@ -13,6 +16,13 @@ def summarize_graph_scope(
     ollama_manager: OllamaClientManager | None = None,
 ) -> SummarizeResponse:
     """Summarize a person, technology, project, period, or connected community with citations."""
+    norm_start = normalize_bound_timestamp(req.start_date, end_of_day=False)
+    norm_end = normalize_bound_timestamp(req.end_date, end_of_day=True)
+    norm_as_of = normalize_bound_timestamp(getattr(req, "as_of", None), end_of_day=True)
+    effective_end = min_utc_bound(norm_end, norm_as_of)
+    validate_time_range(norm_start, norm_end)
+    validate_time_range(norm_start, effective_end)
+
     target_label = req.target_name or (
         f"Community #{req.community_id}" if req.community_id is not None else "Selected Period"
     )
@@ -21,13 +31,13 @@ def summarize_graph_scope(
 
     if req.target_type == "period":
         res = graph_store.query_temporal(
-            start_date=req.start_date,
-            end_date=req.end_date,
+            start_date=norm_start,
+            end_date=effective_end,
             limit=25,
         )
         evidence = res.get("evidence", [])
         subgraph = res.get("subgraph", subgraph)
-        target_label = f"{req.start_date or 'Start'} → {req.end_date or 'Present'}"
+        target_label = f"{norm_start or req.start_date or 'Start'} → {effective_end or req.end_date or 'Present'}"
         prompt_q = f"Summarize the engineering discussions, decisions, and events during {target_label}."
     elif req.target_type == "community":
         analytics = graph_store.get_analytics()
@@ -43,7 +53,16 @@ def summarize_graph_scope(
 
         members = chosen["members"] if chosen else []
         target_label = f"Community #{chosen['community_id']} ({', '.join(members[:4])})" if chosen else "Empty Community"
-        res = graph_store.query_temporal(entities=members, limit=25) if members else {"evidence": [], "subgraph": subgraph}
+        res = (
+            graph_store.query_temporal(
+                entities=members,
+                start_date=norm_start,
+                end_date=effective_end,
+                limit=25,
+            )
+            if members
+            else {"evidence": [], "subgraph": subgraph}
+        )
         evidence = res.get("evidence", [])
         subgraph = res.get("subgraph", subgraph)
         prompt_q = f"Summarize the shared history and relationships of graph community: {', '.join(members)}."
@@ -51,8 +70,8 @@ def summarize_graph_scope(
         entity_name = req.target_name or ""
         res = graph_store.query_temporal(
             entities=[entity_name] if entity_name else None,
-            start_date=req.start_date,
-            end_date=req.end_date,
+            start_date=norm_start,
+            end_date=effective_end,
             limit=25,
         )
         evidence = res.get("evidence", [])
@@ -61,6 +80,8 @@ def summarize_graph_scope(
             f"Provide a chronological forensic summary for {req.target_type} '{entity_name}', "
             f"covering key actions, decisions, relationships, and outcomes."
         )
+
+    evidence, subgraph = _build_filtered_subgraph(subgraph, evidence, norm_start, effective_end)
 
     synthesis = synthesize_answer(
         question=prompt_q,

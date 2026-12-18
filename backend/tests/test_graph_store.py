@@ -472,3 +472,126 @@ def test_neo4j_staged_lifecycle_single_tx_and_completed_filter(tmp_path):
     assert driver.state_store["states"]["neo4j-stage-1"]["status"] == "completed"
     assert driver.state_store["states"]["neo4j-stage-1"]["payload_json"] is None
     store.close()
+
+
+def test_neo4j_temporal_queries_node_pruning_and_multihop_params(tmp_path):
+    class _TemporalParitySession(_FakeSession):
+        def run(self, query, **params):
+            self.calls_log.append((query, params))
+            if "RETURN b.name AS label" in query and "DECIDED" in query:
+                # Simulate as_of filtering in Cypher on DECIDED anchors
+                cutoff = params.get("as_of")
+                all_anchors = [
+                    {"label": "Adopt GCP", "timestamp": "2023-08-28T09:00:00Z", "source_id": "jira-270"}
+                ]
+                if cutoff:
+                    all_anchors = [a for a in all_anchors if a["timestamp"] <= cutoff]
+                return _FakeResult(all_anchors)
+            if "RETURN s.id AS source_id" in query:
+                return _FakeResult(
+                    [
+                        {
+                            "source_id": "src-hist",
+                            "source_type": "slack",
+                            "source_name": "Slack",
+                            "original_ref": "src-hist",
+                            "timestamp": "2023-03-01T10:00:00Z",
+                            "text": "Alice discussed SoloTech.",
+                            "author": "Alice",
+                            "team": None,
+                            "metadata_json": "{}",
+                            "entities": ["Alice", "SoloTech"],
+                            "mentioned_nodes": [
+                                {"id": "Person:alice", "label": "Alice", "type": "Person", "first_seen": "2023-03-01T10:00:00Z", "last_seen": "2023-03-01T10:00:00Z"},
+                                {"id": "Technology:solotech", "label": "SoloTech", "type": "Technology", "first_seen": "2023-03-01T10:00:00Z", "last_seen": "2023-03-01T10:00:00Z"},
+                                {"id": "Technology:futuretech", "label": "FutureTech", "type": "Technology", "first_seen": "2024-02-01T10:00:00Z", "last_seen": "2024-02-01T10:00:00Z"},
+                            ],
+                            "ent_hits": 1,
+                            "topic_hits": 0,
+                            "score": 5,
+                        }
+                    ]
+                )
+            if "MATCH (a:Entity)-[r]->(b:Entity)" in query and "r.source_id IN $source_ids" in query:
+                return _FakeResult([])
+            if "MATCH (e:Entity)" in query and "WHERE e.canonical_key = $node_id" in query:
+                return _FakeResult([{"id": "Person:alice", "name": "Alice", "type": "Person", "confidence": 0.9, "first_seen": "2023-03-01T10:00:00Z", "last_seen": "2023-03-01T10:00:00Z"}])
+            if "MATCH (a:Entity)-[r]->(b:Entity)" in query and "a.canonical_key IN $frontier" in query:
+                frontier = params.get("frontier") or []
+                if "Person:alice" in frontier:
+                    return _FakeResult(
+                        [
+                            {
+                                "source": "Person:alice",
+                                "source_name": "Alice",
+                                "source_type": "Person",
+                                "relation": "PROPOSED",
+                                "target": "Technology:kubernetes",
+                                "target_name": "Kubernetes",
+                                "target_type": "Technology",
+                                "timestamp": "2023-03-01T10:00:00Z",
+                                "source_id": "src-1",
+                                "evidence": "proposed",
+                                "confidence": 0.9,
+                                "uncertain": False,
+                            }
+                        ]
+                    )
+                if "Technology:kubernetes" in frontier:
+                    return _FakeResult(
+                        [
+                            {
+                                "source": "Technology:kubernetes",
+                                "source_name": "Kubernetes",
+                                "source_type": "Technology",
+                                "relation": "DEPENDS_ON",
+                                "target": "Technology:prometheus",
+                                "target_name": "Prometheus",
+                                "target_type": "Technology",
+                                "timestamp": "2023-04-01T10:00:00Z",
+                                "source_id": "src-2",
+                                "evidence": "depends on",
+                                "confidence": 0.9,
+                                "uncertain": False,
+                            }
+                        ]
+                    )
+                return _FakeResult([])
+            if "MATCH (s:Source)-[:MENTIONS]->(e:Entity {canonical_key: $id})" in query:
+                return _FakeResult([{"source_id": "src-hist", "source_type": "slack", "source_name": "Slack", "original_ref": "src-hist", "timestamp": "2023-03-01T10:00:00Z", "text": "Alice discussed Kubernetes.", "author": "Alice", "team": None}])
+            if "WHERE e.canonical_key IN $neighbor_ids" in query:
+                return _FakeResult(
+                    [
+                        {"id": nid, "name": nid.split(":", 1)[-1].title(), "type": "Entity", "confidence": 0.9, "first_seen": "2023-03-01T10:00:00Z", "last_seen": "2023-04-01T10:00:00Z"}
+                        for nid in params["neighbor_ids"]
+                    ]
+                )
+            return _FakeResult([])
+
+    class _TemporalParityDriver(_FakeDriver):
+        def session(self):
+            return _TemporalParitySession(self.calls)
+
+    driver = _TemporalParityDriver()
+    store = GraphStore(storage_dir=str(tmp_path), driver=driver)
+
+    # 1. Decision anchors respect as_of
+    assert store.get_decision_anchors(as_of="2023-06-01") == []
+    assert len(store.get_decision_anchors(as_of="2023-09-01")) == 1
+
+    # 2. Isolated historical SoloTech preserved while future-first-seen FutureTech pruned cleanly
+    qt = store.query_temporal(entities=["Alice"], end_date="2023-07-01")
+    node_ids = {n["id"] for n in qt["subgraph"]["nodes"]}
+    assert {"Person:alice", "Technology:solotech"}.issubset(node_ids)
+    assert "Technology:futuretech" not in node_ids
+
+    # 3. Bounded multi-hop neighborhood enforces as_of across hops
+    nh = store.get_node_neighborhood("Person:alice", as_of="2023-07-01", hops=2)
+    assert nh is not None
+    assert {n["id"] for n in nh["neighbors"]} == {"Person:alice", "Technology:kubernetes", "Technology:prometheus"}
+    assert any(p.get("end_date") == "2023-07-01T23:59:59Z" for _, p in driver.calls if p)
+
+    # 4. Contradictory range raises ValueError cleanly before querying
+    with pytest.raises(ValueError, match="Contradictory temporal"):
+        store.query_temporal(start_date="2023-09-01", end_date="2023-01-01")
+    store.close()

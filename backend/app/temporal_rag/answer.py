@@ -62,13 +62,15 @@ def verify_and_sanitize_citations(answer_text: str, valid_source_ids: set[str]) 
             token = token.split("=", 1)[1].strip()
         if token in valid_source_ids:
             return f"[{token}]"
-        # Only scrub citation-like IDs (e.g., slack-999, github-pr-999, jira-999)
-        if re.match(r"^(?:slack|github|jira|doc|run|sec|ops|arch|mig|dec)-[a-z0-9-]+$", token, re.I):
+        if token.lower() in {"unverified-ref-removed", "delimiter-escaped"}:
+            return match.group(0)
+        # Scrub any fabricated citation-like identifier (e.g., slack-999, github-pr-888, PLAT-999, OPS-42, rec-future-1)
+        if re.match(r"^(?:[a-z][a-z0-9]*(?:-[a-z0-9]+)+|[A-Z]{2,10}-\d+)$", token):
             removed.append(token)
             return "[unverified-ref-removed]"
         return match.group(0)
 
-    cleaned = re.sub(r"\[([^\[\]]{3,60})\]", _replace, answer_text)
+    cleaned = re.sub(r"\[([^\[\]]{2,80})\]", _replace, answer_text)
     return cleaned, removed
 
 
@@ -147,8 +149,9 @@ def _format_evidence_prompt(
     for item in sampled_evidence:
         ents = ", ".join(item.get("entities", [])[:4]) or "none"
         snippet = _escape_evidence_delimiter(item["text"][:180])
+        ts_label = str(item.get("timestamp") or "unknown")[:10] or "unknown"
         ev_lines.append(
-            f"- [{item['source_id']}] ({item['timestamp'][:10]} | {item['source_type']} | "
+            f"- [{item['source_id']}] ({ts_label} | {item['source_type']} | "
             f"author={item.get('author') or 'unknown'} | entities={ents}): {snippet}"
         )
 

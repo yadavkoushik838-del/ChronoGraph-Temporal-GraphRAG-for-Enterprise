@@ -183,3 +183,141 @@ def test_live_neo4j_failure_safe_lifecycle_and_recovery(tmp_path, monkeypatch):
                 ids=[sid, sid_recover],
             )
         store.close()
+
+
+@pytest.mark.skipif(
+    not NEO4J_LIVE,
+    reason="Live Neo4j 5 Bolt endpoint is not reachable in this environment.",
+)
+def test_live_neo4j_temporal_parity_point_in_time_and_multihop(tmp_path):
+    import uuid
+    from app.extraction.models import ExtractedEntity, ExtractedRelationship, ExtractionResult
+    from app.retrieval.temporal import retrieve_temporal_context
+
+    uid = uuid.uuid4().hex[:8]
+    s_h1 = f"live-temp-h1-{uid}"
+    s_h2 = f"live-temp-h2-{uid}"
+    s_f1 = f"live-temp-f1-{uid}"
+    tag = f"ParityScope{uid}"
+    fut_tech = f"FutureTech{uid}"
+
+    live_store = GraphStore(storage_dir=str(tmp_path / "live_parity"))
+    local_store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path / "local_parity"))
+    assert live_store.available is True
+    assert local_store.available is False
+
+    try:
+        items = [
+            (
+                ExtractionResult(
+                    source_id=s_h1,
+                    source_type="slack",
+                    timestamp="2023-03-01T10:00:00Z",
+                    text=f"Alice proposed Kubernetes for {tag}.",
+                    summary=f"Alice proposed Kubernetes for {tag}.",
+                    entities=[
+                        ExtractedEntity(name="Alice", canonical_name="Alice", type="Person"),
+                        ExtractedEntity(name="Kubernetes", canonical_name="Kubernetes", type="Technology"),
+                        ExtractedEntity(name=tag, canonical_name=tag, type="Project"),
+                    ],
+                    relationships=[
+                        ExtractedRelationship(
+                            source="Alice",
+                            source_type="Person",
+                            relation="PROPOSED",
+                            target="Kubernetes",
+                            target_type="Technology",
+                            source_id=s_h1,
+                            timestamp="2023-03-01T10:00:00Z",
+                            evidence=f"Alice proposed Kubernetes for {tag}.",
+                        )
+                    ],
+                ),
+                {"id": s_h1, "source": "slack", "timestamp": "2023-03-01T10:00:00Z", "text": f"Alice proposed Kubernetes for {tag}.", "content_hash": f"lh1-{uid}"},
+            ),
+            (
+                ExtractionResult(
+                    source_id=s_h2,
+                    source_type="github",
+                    timestamp="2023-04-01T10:00:00Z",
+                    text=f"Kubernetes depends on Prometheus for {tag}.",
+                    summary="Kubernetes depends on Prometheus.",
+                    entities=[
+                        ExtractedEntity(name="Kubernetes", canonical_name="Kubernetes", type="Technology"),
+                        ExtractedEntity(name="Prometheus", canonical_name="Prometheus", type="Technology"),
+                    ],
+                    relationships=[
+                        ExtractedRelationship(
+                            source="Kubernetes",
+                            source_type="Technology",
+                            relation="DEPENDS_ON",
+                            target="Prometheus",
+                            target_type="Technology",
+                            source_id=s_h2,
+                            timestamp="2023-04-01T10:00:00Z",
+                            evidence="Kubernetes depends on Prometheus.",
+                        )
+                    ],
+                ),
+                {"id": s_h2, "source": "github", "timestamp": "2023-04-01T10:00:00Z", "text": f"Kubernetes depends on Prometheus for {tag}.", "content_hash": f"lh2-{uid}"},
+            ),
+            (
+                ExtractionResult(
+                    source_id=s_f1,
+                    source_type="jira",
+                    timestamp="2024-03-01T10:00:00Z",
+                    text=f"Prometheus replaced by {fut_tech} in {tag}.",
+                    summary=f"Future migration to {fut_tech}.",
+                    entities=[
+                        ExtractedEntity(name="Prometheus", canonical_name="Prometheus", type="Technology"),
+                        ExtractedEntity(name=fut_tech, canonical_name=fut_tech, type="Technology"),
+                    ],
+                    relationships=[
+                        ExtractedRelationship(
+                            source="Prometheus",
+                            source_type="Technology",
+                            relation="REPLACED",
+                            target=fut_tech,
+                            target_type="Technology",
+                            source_id=s_f1,
+                            timestamp="2024-03-01T10:00:00Z",
+                            evidence=f"Prometheus replaced by {fut_tech}.",
+                        )
+                    ],
+                ),
+                {"id": s_f1, "source": "jira", "timestamp": "2024-03-01T10:00:00Z", "text": f"Prometheus replaced by {fut_tech} in {tag}.", "content_hash": f"lf1-{uid}"},
+            ),
+        ]
+
+        for ext, rec in items:
+            assert live_store.write_extraction(ext, source_record=rec) is True
+            assert local_store.write_extraction(ext, source_record=rec) is False
+
+        req = QueryRequest(question=f"What happened with {tag}?", as_of="2023-07-01")
+        live_res = retrieve_temporal_context(req, live_store)
+        local_res = retrieve_temporal_context(req, local_store)
+
+        assert [r["source_id"] for r in live_res["evidence"]] == [r["source_id"] for r in local_res["evidence"]]
+        assert s_f1 not in {r["source_id"] for r in live_res["evidence"]}
+        fut_key = f"Technology:{fut_tech.lower()}"
+        assert fut_key not in {n["id"] for n in live_res["subgraph"]["nodes"]}
+        assert fut_key not in {n["id"] for n in local_res["subgraph"]["nodes"]}
+
+        gv_live = live_store.get_graph_view(end_date="2023-07-01", limit=200)
+        gv_local = local_store.get_graph_view(end_date="2023-07-01", limit=200)
+        assert fut_key not in {n["id"] for n in gv_live["nodes"]}
+        assert fut_key not in {n["id"] for n in gv_local["nodes"]}
+    finally:
+        with live_store.driver.session() as session:
+            session.run("MATCH (s:Source) WHERE s.id IN $ids DETACH DELETE s", ids=[s_h1, s_h2, s_f1])
+            session.run(
+                "MATCH (e:Entity) WHERE e.name IN [$tag, $fut_tech] DETACH DELETE e",
+                tag=tag,
+                fut_tech=fut_tech,
+            )
+            session.run(
+                "MATCH ()-[r]->() WHERE r.source_id IN $ids DELETE r",
+                ids=[s_h1, s_h2, s_f1],
+            )
+        live_store.close()
+        local_store.close()

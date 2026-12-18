@@ -11,6 +11,13 @@ import networkx as nx
 
 from app.extraction.models import ExtractionResult
 from app.graph.schema import make_canonical_key
+from app.ingestion.normalizer import (
+    format_utc_timestamp,
+    is_within_time_window,
+    normalize_bound_timestamp,
+    try_parse_utc_datetime,
+    utc_sort_key,
+)
 
 
 class LocalGraphStore:
@@ -362,11 +369,11 @@ class LocalGraphStore:
                             "first_seen": extraction.timestamp,
                             "last_seen": extraction.timestamp,
                         }
-                    if extraction.timestamp:
+                    if extraction.timestamp and try_parse_utc_datetime(extraction.timestamp) is not None:
                         cur = self.entities[key]
-                        if not cur.get("first_seen") or extraction.timestamp < cur["first_seen"]:
+                        if not cur.get("first_seen") or utc_sort_key(extraction.timestamp) < utc_sort_key(cur.get("first_seen")):
                             cur["first_seen"] = extraction.timestamp
-                        if not cur.get("last_seen") or extraction.timestamp > cur["last_seen"]:
+                        if not cur.get("last_seen") or utc_sort_key(extraction.timestamp) > utc_sort_key(cur.get("last_seen")):
                             cur["last_seen"] = extraction.timestamp
 
                 for rel in extraction.relationships:
@@ -449,10 +456,39 @@ class LocalGraphStore:
         self.save_state()
         return True
 
-    def get_decision_anchors(self) -> list[dict[str, str]]:
+    @staticmethod
+    def _resolve_window(
+        start_date: str | None = None,
+        end_date: str | None = None,
+        as_of: str | None = None,
+    ) -> tuple[datetime | None, datetime | None, str | None, str | None]:
+        norm_start = normalize_bound_timestamp(start_date, end_of_day=False)
+        norm_end = normalize_bound_timestamp(end_date, end_of_day=True)
+        norm_as_of = normalize_bound_timestamp(as_of, end_of_day=True)
+        start_dt = try_parse_utc_datetime(norm_start) if norm_start else None
+        end_dt = try_parse_utc_datetime(norm_end) if norm_end else None
+        as_of_dt = try_parse_utc_datetime(norm_as_of) if norm_as_of else None
+        if as_of_dt is not None:
+            end_dt = as_of_dt if end_dt is None else min(end_dt, as_of_dt)
+        if start_dt is not None and end_dt is not None and start_dt > end_dt:
+            raise ValueError(
+                f"Contradictory temporal range: start_date ({norm_start}) is after end_date/as_of ({format_utc_timestamp(end_dt)})."
+            )
+        eff_start = format_utc_timestamp(start_dt) if start_dt else None
+        eff_end = format_utc_timestamp(end_dt) if end_dt else None
+        return start_dt, end_dt, eff_start, eff_end
+
+    def get_decision_anchors(self, *, as_of: str | None = None) -> list[dict[str, str]]:
+        norm_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
+        cutoff_dt = try_parse_utc_datetime(norm_as_of) if norm_as_of else None
         anchors: list[dict[str, str]] = []
         for rel in self.relationships.values():
-            if rel["relation"] == "DECIDED" and rel.get("timestamp"):
+            if rel["relation"] == "DECIDED":
+                ts = rel.get("valid_from") or rel.get("timestamp")
+                if try_parse_utc_datetime(ts) is None:
+                    continue
+                if cutoff_dt is not None and not is_within_time_window(ts, None, cutoff_dt):
+                    continue
                 anchors.append(
                     {
                         "label": rel["target_name"],
@@ -462,16 +498,61 @@ class LocalGraphStore:
                 )
         if not anchors:
             for ent in self.entities.values():
-                if ent["type"] == "Decision" and ent.get("first_seen"):
+                if ent["type"] == "Decision":
+                    ts = ent.get("first_seen")
+                    if try_parse_utc_datetime(ts) is None:
+                        continue
+                    if cutoff_dt is not None and not is_within_time_window(ts, None, cutoff_dt):
+                        continue
                     anchors.append(
                         {
                             "label": ent["name"],
-                            "timestamp": ent["first_seen"],
+                            "timestamp": ts,
                             "source_id": (ent.get("source_ids") or [""])[0],
                         }
                     )
-        anchors.sort(key=lambda item: item["timestamp"])
+        anchors.sort(key=lambda item: utc_sort_key(item.get("timestamp")))
         return anchors
+
+    def _in_window_entity_stats(
+        self,
+        start_dt: datetime | None,
+        end_dt: datetime | None,
+    ) -> dict[str, dict[str, Any]]:
+        """Compute entity first_seen, last_seen, and source_ids strictly within [start_dt, end_dt]."""
+        in_window_sources: dict[str, str] = {}
+        in_window_names_by_sid: dict[str, set[str]] = {}
+        for sid, src in self.sources.items():
+            src_ts = src.get("timestamp")
+            if is_within_time_window(src_ts, start_dt, end_dt):
+                in_window_sources[sid] = str(src_ts or "")
+                in_window_names_by_sid[sid] = {
+                    str(n).strip().lower() for n in (src.get("entities") or []) if n
+                }
+
+        stats: dict[str, dict[str, Any]] = {}
+        for key, ent in self.entities.items():
+            if ent.get("type") == "Date":
+                continue
+            ent_name_low = str(ent.get("name") or "").strip().lower()
+            ent_sids = set(ent.get("source_ids") or [])
+            matched_sids = {
+                sid
+                for sid in in_window_sources
+                if sid in ent_sids or (ent_name_low and ent_name_low in in_window_names_by_sid[sid])
+            }
+            if not matched_sids:
+                continue
+            ordered_ts = sorted(
+                (in_window_sources[sid] for sid in matched_sids if try_parse_utc_datetime(in_window_sources[sid]) is not None),
+                key=utc_sort_key,
+            )
+            stats[key] = {
+                "source_ids": matched_sids,
+                "first_seen": ordered_ts[0] if ordered_ts else None,
+                "last_seen": ordered_ts[-1] if ordered_ts else None,
+            }
+        return stats
 
     def build_networkx_graph(
         self,
@@ -480,26 +561,43 @@ class LocalGraphStore:
         start_date: str | None = None,
         end_date: str | None = None,
         search: str | None = None,
+        as_of: str | None = None,
     ) -> nx.MultiDiGraph:
+        start_dt, end_dt, _, _ = self._resolve_window(start_date, end_date, as_of)
+        has_time_filter = start_dt is not None or end_dt is not None
         graph = nx.MultiDiGraph()
         allowed_types = set(entity_types) if entity_types else None
         allowed_rels = set(relation_types) if relation_types else None
         search_low = search.lower().strip() if search else None
+
+        in_window_stats = self._in_window_entity_stats(start_dt, end_dt) if has_time_filter else {}
 
         for key, ent in self.entities.items():
             if ent["type"] == "Date" and (not allowed_types or "Date" not in allowed_types):
                 continue
             if allowed_types and ent["type"] not in allowed_types:
                 continue
-            graph.add_node(key, **ent)
+            node_data = dict(ent)
+            if has_time_filter:
+                st = in_window_stats.get(key)
+                if st:
+                    node_data["source_ids"] = sorted(st["source_ids"])
+                    node_data["first_seen"] = st["first_seen"]
+                    node_data["last_seen"] = st["last_seen"]
+                elif is_within_time_window(ent.get("first_seen"), start_dt, end_dt):
+                    node_data["source_ids"] = []
+                else:
+                    # Future-only or out-of-window entity: add temporarily only if edges connect, else prune below
+                    node_data["source_ids"] = []
+            graph.add_node(key, **node_data)
 
         for rel_id, rel in self.relationships.items():
             if allowed_rels and rel["relation"] not in allowed_rels:
                 continue
-            ts = rel.get("timestamp") or ""
-            if start_date and ts and ts < start_date:
-                continue
-            if end_date and ts and ts > end_date:
+            rel_ts = rel.get("valid_from") or rel.get("timestamp")
+            if has_time_filter and not is_within_time_window(
+                rel_ts, start_dt, end_dt, valid_to=rel.get("valid_to")
+            ):
                 continue
             if rel["source"] not in graph or rel["target"] not in graph:
                 continue
@@ -516,12 +614,18 @@ class LocalGraphStore:
                 to_keep.add(v)
             for key, data in list(graph.nodes(data=True)):
                 if search_low in data.get("name", "").lower():
-                    to_keep.add(key)
+                    if not has_time_filter or key in in_window_stats or key in to_keep:
+                        to_keep.add(key)
             graph = graph.subgraph(to_keep).copy()
 
-        if (start_date or end_date or allowed_rels) and graph.number_of_edges() > 0:
-            connected = {n for n, deg in graph.degree() if deg > 0}
-            graph = graph.subgraph(connected).copy()
+        if has_time_filter or allowed_rels:
+            to_keep = {n for n, deg in graph.degree() if deg > 0}
+            if not allowed_rels and has_time_filter:
+                # Preserve valid isolated entities backed by at least one in-window Source record
+                for key in list(graph.nodes()):
+                    if key in in_window_stats and in_window_stats[key]["source_ids"]:
+                        to_keep.add(key)
+            graph = graph.subgraph(to_keep).copy()
 
         return graph
 
@@ -552,8 +656,16 @@ class LocalGraphStore:
         start_date: str | None = None,
         end_date: str | None = None,
         limit: int = 120,
+        as_of: str | None = None,
     ) -> dict[str, Any]:
-        graph = self.build_networkx_graph(entity_types, relation_types, start_date, end_date, search)
+        graph = self.build_networkx_graph(
+            entity_types,
+            relation_types,
+            start_date,
+            end_date,
+            search,
+            as_of=as_of,
+        )
         communities = self.compute_communities(graph)
 
         sorted_nodes = sorted(
@@ -600,10 +712,23 @@ class LocalGraphStore:
                     }
                 )
 
-        edges.sort(key=lambda e: e.get("timestamp") or "")
+        edges.sort(key=lambda e: utc_sort_key(e.get("timestamp")))
         return {"nodes": nodes, "edges": edges}
 
-    def get_node_neighborhood(self, node_id: str, limit: int = 40) -> dict[str, Any] | None:
+    def get_node_neighborhood(
+        self,
+        node_id: str,
+        limit: int = 40,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        as_of: str | None = None,
+        hops: int = 1,
+    ) -> dict[str, Any] | None:
+        start_dt, end_dt, _, _ = self._resolve_window(start_date, end_date, as_of)
+        has_time_filter = start_dt is not None or end_dt is not None
+        max_hops = max(1, min(3, int(hops)))
+
         ent = self.entities.get(node_id)
         if not ent:
             for key, candidate in self.entities.items():
@@ -614,12 +739,38 @@ class LocalGraphStore:
         if not ent:
             return None
 
-        connected_rels = [
-            rel
-            for rel in self.relationships.values()
-            if rel["source"] == node_id or rel["target"] == node_id
-        ]
-        connected_rels.sort(key=lambda r: r.get("timestamp") or "")
+        # Multi-hop BFS expansion constrained strictly to in-window historical edges
+        frontier = {node_id}
+        visited_nodes = {node_id}
+        collected_rel_ids: set[str] = set()
+        connected_rels: list[dict[str, Any]] = []
+
+        for _depth in range(max_hops):
+            next_frontier: set[str] = set()
+            for rel in self.relationships.values():
+                if rel.get("target_type") == "Date" or rel.get("source_type") == "Date":
+                    continue
+                if rel["source"] not in frontier and rel["target"] not in frontier:
+                    continue
+                rel_ts = rel.get("valid_from") or rel.get("timestamp")
+                if has_time_filter and not is_within_time_window(
+                    rel_ts, start_dt, end_dt, valid_to=rel.get("valid_to")
+                ):
+                    continue
+                rel_id = rel["id"]
+                if rel_id not in collected_rel_ids:
+                    collected_rel_ids.add(rel_id)
+                    connected_rels.append(rel)
+                if rel["source"] in frontier and rel["target"] not in visited_nodes:
+                    next_frontier.add(rel["target"])
+                if rel["target"] in frontier and rel["source"] not in visited_nodes:
+                    next_frontier.add(rel["source"])
+            visited_nodes.update(next_frontier)
+            frontier = next_frontier
+            if not frontier:
+                break
+
+        connected_rels.sort(key=lambda r: utc_sort_key(r.get("timestamp")))
         connected_rels = connected_rels[:limit]
 
         source_ids = set(ent.get("source_ids", []))
@@ -627,15 +778,34 @@ class LocalGraphStore:
             if rel.get("source_id"):
                 source_ids.add(rel["source_id"])
 
-        sources = [self.sources[sid] for sid in source_ids if sid in self.sources]
-        sources.sort(key=lambda s: s.get("timestamp") or "")
+        sources = [
+            self.sources[sid]
+            for sid in source_ids
+            if sid in self.sources
+            and (not has_time_filter or is_within_time_window(self.sources[sid].get("timestamp"), start_dt, end_dt))
+        ]
+        sources.sort(key=lambda s: utc_sort_key(s.get("timestamp")))
 
-        neighbor_ids = {node_id}
+        neighbor_ids: set[str] = set()
         for rel in connected_rels:
             neighbor_ids.add(rel["source"])
             neighbor_ids.add(rel["target"])
+        if not has_time_filter or sources:
+            neighbor_ids.add(node_id)
 
-        neighbors = [self.entities[nid] for nid in neighbor_ids if nid in self.entities]
+        neighbors = []
+        for nid in sorted(neighbor_ids):
+            cand = self.entities.get(nid)
+            if not cand or cand.get("type") == "Date":
+                continue
+            if end_dt is not None:
+                fs = try_parse_utc_datetime(cand.get("first_seen"))
+                if fs is not None and fs > end_dt and nid not in {
+                    e_nid for rel in connected_rels for e_nid in (rel["source"], rel["target"])
+                }:
+                    continue
+            neighbors.append(cand)
+
         return {
             "node": ent,
             "relationships": connected_rels,
@@ -654,6 +824,8 @@ class LocalGraphStore:
         source_types: list[str] | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
+        start_dt, end_dt, _, _ = self._resolve_window(start_date, end_date)
+        has_time_filter = start_dt is not None or end_dt is not None
         ent_low = [e.lower() for e in (entities or []) if e]
         rel_set = set(relation_types or [])
         term_low = [t.lower() for t in (terms or []) if t]
@@ -665,13 +837,15 @@ class LocalGraphStore:
         subject_hit_sids: set[str] = set()
 
         for rel in self.relationships.values():
-            ts = rel.get("timestamp") or ""
-            if start_date and ts and ts < start_date:
-                continue
-            if end_date and ts and ts > end_date:
+            rel_ts = rel.get("valid_from") or rel.get("timestamp")
+            if has_time_filter and not is_within_time_window(
+                rel_ts, start_dt, end_dt, valid_to=rel.get("valid_to")
+            ):
                 continue
             sid = rel.get("source_id")
             src_record = self.sources.get(sid or "", {})
+            if has_time_filter and not is_within_time_window(src_record.get("timestamp"), start_dt, end_dt):
+                continue
             if src_type_set and str(src_record.get("source_type", "")).lower() not in src_type_set:
                 continue
 
@@ -690,10 +864,10 @@ class LocalGraphStore:
                 reasons.append(f"Relation intent: {rel['relation']}")
 
             # If query has NO explicit entities/subject terms (e.g. pure date-range or point-in-time query), match within window
-            if not has_subject_terms and (start_date or end_date or rel_set):
+            if not has_subject_terms and (has_time_filter or rel_set):
                 if not rel_set or rel["relation"] in rel_set:
                     score += 2
-                    reasons.append(f"Temporal match: {rel['relation']} @ {ts[:10]}")
+                    reasons.append(f"Temporal match: {rel['relation']} @ {str(rel_ts or '')[:10]}")
 
             if score > 0 and sid:
                 prev_score, prev_reasons = matched_source_scores.get(sid, (0, []))
@@ -701,9 +875,7 @@ class LocalGraphStore:
 
         for sid, src in self.sources.items():
             ts = src.get("timestamp") or ""
-            if start_date and ts and ts < start_date:
-                continue
-            if end_date and ts and ts > end_date:
+            if has_time_filter and not is_within_time_window(ts, start_dt, end_dt):
                 continue
             if src_type_set and str(src.get("source_type", "")).lower() not in src_type_set:
                 continue
@@ -739,9 +911,9 @@ class LocalGraphStore:
                     score += 1
                     reasons.append(f"Keyword match: {t}")
 
-            if not has_subject_terms and (start_date or end_date) and not rel_set:
+            if not has_subject_terms and has_time_filter and not rel_set:
                 score += 1
-                reasons.append(f"Time-window record ({ts[:10]})")
+                reasons.append(f"Time-window record ({str(ts)[:10]})")
 
             if score > 0:
                 prev_score, prev_reasons = matched_source_scores.get(sid, (0, []))
@@ -752,7 +924,7 @@ class LocalGraphStore:
 
         ranked_sids = sorted(
             matched_source_scores.keys(),
-            key=lambda sid: (-matched_source_scores[sid][0], self.sources[sid].get("timestamp", "")),
+            key=lambda sid: (-matched_source_scores[sid][0], utc_sort_key(self.sources[sid].get("timestamp"))),
         )[:limit]
 
         evidence_rows = []
@@ -760,8 +932,21 @@ class LocalGraphStore:
         for sid in ranked_sids:
             src = self.sources[sid]
             rels_for_sid = [
-                r for r in self.relationships.values() if r.get("source_id") == sid and r["target_type"] != "Date"
+                r
+                for r in self.relationships.values()
+                if r.get("source_id") == sid
+                and r["target_type"] != "Date"
+                and (
+                    not has_time_filter
+                    or is_within_time_window(
+                        r.get("valid_from") or r.get("timestamp"),
+                        start_dt,
+                        end_dt,
+                        valid_to=r.get("valid_to"),
+                    )
+                )
             ]
+            rels_for_sid.sort(key=lambda r: utc_sort_key(r.get("timestamp")))
             _, reasons = matched_source_scores[sid]
             evidence_rows.append(
                 {
@@ -780,29 +965,76 @@ class LocalGraphStore:
                 }
             )
 
-        evidence_rows.sort(key=lambda item: item.get("timestamp") or "")
+        evidence_rows.sort(
+            key=lambda item: (utc_sort_key(item.get("timestamp")), str(item.get("source_id") or ""))
+        )
 
         sub_edges = [
             r
             for r in self.relationships.values()
-            if r.get("source_id") in kept_sid_set and r["target_type"] != "Date"
+            if r.get("source_id") in kept_sid_set
+            and r["target_type"] != "Date"
+            and (
+                not has_time_filter
+                or is_within_time_window(
+                    r.get("valid_from") or r.get("timestamp"),
+                    start_dt,
+                    end_dt,
+                    valid_to=r.get("valid_to"),
+                )
+            )
         ]
+        sub_edges.sort(key=lambda r: utc_sort_key(r.get("timestamp")))
         sub_node_ids: set[str] = set()
         for r in sub_edges:
             sub_node_ids.add(r["source"])
             sub_node_ids.add(r["target"])
 
-        sub_nodes = [
-            {
-                "id": nid,
-                "label": self.entities[nid]["name"],
-                "type": self.entities[nid]["type"],
-                "properties": {"source_count": len(self.entities[nid].get("source_ids", []))},
-                "highlighted": True,
-            }
-            for nid in sub_node_ids
-            if nid in self.entities
-        ]
+        # Preserve valid isolated entities mentioned in kept evidence rows within the time window
+        mentioned_names_low = {
+            str(en).strip().lower()
+            for row in evidence_rows
+            for en in (row.get("entities") or [])
+            if en
+        }
+        for key, ent in self.entities.items():
+            if ent.get("type") == "Date":
+                continue
+            if (
+                str(ent.get("name") or "").strip().lower() in mentioned_names_low
+                and (set(ent.get("source_ids") or []) & kept_sid_set)
+            ):
+                if end_dt is None or is_within_time_window(ent.get("first_seen") or evidence_rows[0]["timestamp"], None, end_dt):
+                    sub_node_ids.add(key)
+
+        in_window_stats = self._in_window_entity_stats(start_dt, end_dt) if has_time_filter else {}
+        sub_nodes = []
+        for nid in sorted(sub_node_ids):
+            ent = self.entities.get(nid)
+            if not ent:
+                continue
+            if has_time_filter:
+                st = in_window_stats.get(nid)
+                sc_count = len(st["source_ids"]) if st else sum(1 for sid in (ent.get("source_ids") or []) if sid in kept_sid_set)
+                fs = st["first_seen"] if st else ent.get("first_seen")
+                ls = st["last_seen"] if st else ent.get("last_seen")
+            else:
+                sc_count = len(ent.get("source_ids", []))
+                fs = ent.get("first_seen")
+                ls = ent.get("last_seen")
+            sub_nodes.append(
+                {
+                    "id": nid,
+                    "label": ent["name"],
+                    "type": ent["type"],
+                    "properties": {
+                        "source_count": sc_count,
+                        "first_seen": fs,
+                        "last_seen": ls,
+                    },
+                    "highlighted": True,
+                }
+            )
         formatted_edges = [
             {
                 "id": r["id"],
@@ -839,7 +1071,10 @@ class LocalGraphStore:
         source_type: str | None = None,
         search: str | None = None,
         limit: int = 100,
+        as_of: str | None = None,
     ) -> list[dict[str, Any]]:
+        start_dt, end_dt, _, _ = self._resolve_window(start_date, end_date, as_of)
+        has_time_filter = start_dt is not None or end_dt is not None
         items: list[dict[str, Any]] = []
         person_low = person.lower().strip() if person else None
         tech_low = technology.lower().strip() if technology else None
@@ -853,14 +1088,25 @@ class LocalGraphStore:
 
         for sid, src in self.sources.items():
             ts = src.get("timestamp") or ""
-            if start_date and ts and ts < start_date:
-                continue
-            if end_date and ts and ts > end_date:
+            if has_time_filter and not is_within_time_window(ts, start_dt, end_dt):
                 continue
             if src_low and str(src.get("source_type", "")).lower() != src_low:
                 continue
 
-            src_rels = [r for r in rels_by_source.get(sid, []) if r["target_type"] != "Date"]
+            src_rels = [
+                r
+                for r in rels_by_source.get(sid, [])
+                if r["target_type"] != "Date"
+                and (
+                    not has_time_filter
+                    or is_within_time_window(
+                        r.get("valid_from") or r.get("timestamp"),
+                        start_dt,
+                        end_dt,
+                        valid_to=r.get("valid_to"),
+                    )
+                )
+            ]
             ent_names = src.get("entities", [])
             people_involved = sorted(
                 {r["source_name"] for r in src_rels if r["source_type"] == "Person"}
@@ -912,7 +1158,7 @@ class LocalGraphStore:
                 }
             )
 
-        items.sort(key=lambda item: item.get("timestamp") or "")
+        items.sort(key=lambda item: (utc_sort_key(item.get("timestamp")), str(item.get("source_id") or "")))
         return items[:limit]
 
     def get_analytics(self) -> dict[str, Any]:

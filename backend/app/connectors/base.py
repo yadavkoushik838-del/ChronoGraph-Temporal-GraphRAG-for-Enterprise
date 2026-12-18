@@ -1,67 +1,16 @@
 from __future__ import annotations
 
 import json
-import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-from dateutil import parser as dateutil_parser
 
-
-_NUMERIC_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
-
-
-def parse_utc_datetime(raw_timestamp: Any) -> datetime:
-    """Parse ISO-8601 (with offsets & fractional seconds), Slack/Unix epochs, or legacy dates to UTC."""
-    if isinstance(raw_timestamp, datetime):
-        dt = raw_timestamp
-    elif isinstance(raw_timestamp, (int, float)):
-        epoch = Decimal(str(raw_timestamp))
-        if epoch > Decimal("1e12"):
-            epoch /= Decimal("1000")
-        secs = int(epoch)
-        usec = int(((epoch - secs) * Decimal("1000000")).quantize(Decimal("1")))
-        return datetime.fromtimestamp(secs, tz=timezone.utc).replace(microsecond=max(0, min(999999, usec)))
-    elif isinstance(raw_timestamp, str):
-        candidate = raw_timestamp.strip()
-        if not candidate:
-            raise ValueError("Timestamp cannot be empty.")
-        if _NUMERIC_EPOCH_RE.fullmatch(candidate):
-            try:
-                epoch = Decimal(candidate)
-            except InvalidOperation as exc:
-                raise ValueError(f"Unparseable numeric timestamp: {raw_timestamp!r}") from exc
-            if epoch > Decimal("1e12"):
-                epoch /= Decimal("1000")
-            secs = int(epoch)
-            usec = int(((epoch - secs) * Decimal("1000000")).quantize(Decimal("1")))
-            return datetime.fromtimestamp(secs, tz=timezone.utc).replace(
-                microsecond=max(0, min(999999, usec))
-            )
-        try:
-            dt = dateutil_parser.parse(candidate)
-        except (ValueError, TypeError, OverflowError) as exc:
-            raise ValueError(f"Unparseable timestamp: {raw_timestamp!r}") from exc
-    else:
-        raise ValueError(f"Unsupported timestamp type: {type(raw_timestamp).__name__}")
-
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def format_utc_cursor(dt: datetime) -> str:
-    """Format a UTC datetime preserving seconds and microsecond precision when present."""
-    utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-    if utc_dt.microsecond:
-        return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+from app.ingestion.normalizer import format_utc_timestamp as format_utc_cursor
+from app.ingestion.normalizer import parse_utc_datetime
 
 
 def max_utc_cursor(current: str | None, candidate: str | None) -> str | None:

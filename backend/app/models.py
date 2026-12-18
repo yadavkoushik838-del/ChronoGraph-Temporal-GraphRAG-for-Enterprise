@@ -131,6 +131,8 @@ class QueryPlanSummary(BaseModel):
     relation_intents: list[str] = Field(default_factory=list)
     start_date: str | None = None
     end_date: str | None = None
+    as_of: str | None = None
+    anchor_timestamp: str | None = None
     temporal_focus: str = "chronological"
 
 
@@ -182,6 +184,7 @@ class SummarizeRequest(BaseModel):
     target_name: str | None = None
     start_date: str | None = None
     end_date: str | None = None
+    as_of: str | None = None
     community_id: int | None = None
 
 
