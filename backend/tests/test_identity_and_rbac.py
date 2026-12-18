@@ -765,10 +765,11 @@ def test_tenant_context_propagation_background_jobs_legacy_key_and_prod_dev_bypa
     settings.storage_dir = str(tmp_path)
     try:
         # AUTH_MODE=dev_bypass rejected cleanly in production
+        legacy_test_key = "testkey-" + ("x" * 12)
         settings.app_env = "production"
         settings.auth_mode = "dev_bypass"
-        settings.chronograph_api_key = "prod-key-strong-123"
-        settings.neo4j_password = "prod-neo4j-strong-pw"
+        settings.chronograph_api_key = legacy_test_key
+        settings.neo4j_password = "testpw-" + ("y" * 12)
         with pytest.raises(RuntimeError, match="dev_bypass is strictly prohibited"):
             validate_runtime_security()
 
@@ -780,25 +781,25 @@ def test_tenant_context_propagation_background_jobs_legacy_key_and_prod_dev_bypa
             other_ws = istore.create_workspace(org_id="default-org", slug="ws-secondary", name="Secondary")
 
             # Legacy key allowed on /api/v1/auth/me (explicitly marked api_key, user=None) and /api/graph
-            me_legacy = client.get("/api/v1/auth/me", headers={"X-API-Key": "prod-key-strong-123"})
+            me_legacy = client.get("/api/v1/auth/me", headers={"X-API-Key": legacy_test_key})
             assert me_legacy.status_code == 200
             assert me_legacy.json()["principal_type"] == "api_key"
             assert me_legacy.json()["user"] is None
             assert me_legacy.json()["scoped_workspace_id"] == "default-workspace"
 
-            assert client.get("/api/graph", headers={"X-API-Key": "prod-key-strong-123"}).status_code == 200
+            assert client.get("/api/graph", headers={"X-API-Key": legacy_test_key}).status_code == 200
             # Legacy key CANNOT cross into another workspace or org/platform admin routes
             assert client.get(
                 f"/api/workspaces/{other_ws['workspace_id']}/graph",
-                headers={"X-API-Key": "prod-key-strong-123"},
+                headers={"X-API-Key": legacy_test_key},
             ).status_code == 403
             assert client.get(
                 "/api/v1/orgs/default-org/workspaces",
-                headers={"X-API-Key": "prod-key-strong-123"},
+                headers={"X-API-Key": legacy_test_key},
             ).status_code == 403
             assert client.get(
                 "/api/v1/platform/health-summary",
-                headers={"X-API-Key": "prod-key-strong-123"},
+                headers={"X-API-Key": legacy_test_key},
             ).status_code == 403
 
             # Handler receives server-constructed TenantContext matching PERM_WS_GRAPH_READ
