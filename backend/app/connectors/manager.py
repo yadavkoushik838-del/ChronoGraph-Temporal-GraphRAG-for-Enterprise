@@ -8,10 +8,17 @@ from datetime import datetime, timezone
 from functools import reduce
 from typing import Any, Iterator
 
-from app.auth import TenantContext, enforce_default_workspace_data_plane, get_current_tenant_context, tenant_context_scope
+from app.auth import (
+    TenantContext,
+    enforce_default_workspace_data_plane,
+    get_current_tenant_context,
+    resolve_tenant_scope,
+    tenant_context_scope,
+)
 from app.config import settings
 from app.connectors.base import (
     BaseConnector,
+    ConnectorAuthError,
     ConnectorError,
     ConnectorFetchResult,
     ConnectorStateStore,
@@ -184,8 +191,17 @@ class ConnectorManager:
         self,
         storage_dir: str | None = None,
         connectors: dict[str, BaseConnector] | None = None,
+        *,
+        state_store: ConnectorStateStore | None = None,
+        state_engine: Any = None,
     ):
-        self.state_store = ConnectorStateStore(storage_dir or settings.storage_dir)
+        self.state_store = state_store or ConnectorStateStore(
+            storage_dir or settings.storage_dir,
+            engine=state_engine,
+            default_org_id=settings.default_org_id,
+            default_workspace_id=settings.default_workspace_id,
+        )
+        self._has_custom_connectors = connectors is not None
         self.connectors: dict[str, BaseConnector] = connectors or {
             "slack": SlackConnector(),
             "github": GitHubConnector(),
@@ -193,20 +209,66 @@ class ConnectorManager:
         }
         self._sync_coordinator = _TargetSyncCoordinator()
 
+    def close(self) -> None:
+        self.state_store.close()
+
+    def _ensure_workspace_credentials_allowed(self, provider_key: str, eff_ws: str) -> None:
+        """Prevent non-default tenants from reading or invoking global default .env SaaS credentials."""
+        if self._has_custom_connectors:
+            return
+        if eff_ws != (settings.default_workspace_id or "default-workspace").strip():
+            raise ConnectorAuthError(
+                f"{provider_key} connector credentials are not configured for workspace {eff_ws!r}."
+            )
+
     def get_connector(self, provider: str) -> BaseConnector:
         key = provider.lower().strip()
         if key not in self.connectors:
             raise ValueError(f"Unsupported connector provider: {provider!r}")
         return self.connectors[key]
 
-    def list_statuses(self) -> list[dict[str, Any]]:
+    def list_statuses(self, *, tenant_context: TenantContext | None = None) -> list[dict[str, Any]]:
+        ctx = tenant_context or get_current_tenant_context()
+        eff_org, eff_ws = resolve_tenant_scope(
+            tenant_context=ctx,
+            default_org_id=settings.default_org_id,
+            default_workspace_id=settings.default_workspace_id,
+        )
+        default_ws = (settings.default_workspace_id or "default-workspace").strip()
         statuses = []
         for name, conn in self.connectors.items():
-            statuses.append(conn.get_status(self.state_store.get(name)))
+            saved = self.state_store.get(
+                name,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+                tenant_context=ctx,
+            )
+            status = conn.get_status(saved)
+            if not self._has_custom_connectors and eff_ws != default_ws:
+                status = {
+                    **status,
+                    "configured": False,
+                    "targets": [],
+                    "credential_scope": "workspace_unconfigured",
+                }
+            statuses.append(status)
         return statuses
 
-    def test_connector(self, provider: str) -> dict[str, Any]:
-        conn = self.get_connector(provider)
+    def test_connector(
+        self,
+        provider: str,
+        *,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any]:
+        ctx = tenant_context or get_current_tenant_context()
+        _, eff_ws = resolve_tenant_scope(
+            tenant_context=ctx,
+            default_org_id=settings.default_org_id,
+            default_workspace_id=settings.default_workspace_id,
+        )
+        provider_key = provider.lower().strip()
+        conn = self.get_connector(provider_key)
+        self._ensure_workspace_credentials_allowed(provider_key, eff_ws)
         return conn.test_connection()
 
     def sync_connector(
@@ -228,9 +290,21 @@ class ConnectorManager:
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         ctx = tenant_context or get_current_tenant_context()
         enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
+        eff_org, eff_ws = resolve_tenant_scope(
+            tenant_context=ctx,
+            default_org_id=settings.default_org_id,
+            default_workspace_id=settings.default_workspace_id,
+        )
+        self._ensure_workspace_credentials_allowed(provider_key, eff_ws)
+        coord_key = f"{eff_org}::{eff_ws}::{provider_key}"
 
-        with tenant_context_scope(ctx), self._sync_coordinator.acquire(provider_key, targets) as scoped_targets:
-            saved_state = self.state_store.get(provider_key)
+        with tenant_context_scope(ctx), self._sync_coordinator.acquire(coord_key, targets) as scoped_targets:
+            saved_state = self.state_store.get(
+                provider_key,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+                tenant_context=ctx,
+            )
             saved_target_cursors: dict[str, str] = dict(saved_state.get("target_cursors") or {})
             scoped_input_cursors = {
                 k: v
@@ -285,6 +359,9 @@ class ConnectorManager:
                 self.state_store.update(
                     provider_key,
                     {"last_error": safe_err, "last_attempt_at": now_utc},
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    tenant_context=ctx,
                 )
                 if metrics:
                     metrics.record_connector_sync(
@@ -433,7 +510,13 @@ class ConnectorManager:
                     True,
                 )
 
-            persisted_state = self.state_store.apply_update(provider_key, _apply_cursor_merge)
+            persisted_state = self.state_store.apply_update(
+                provider_key,
+                _apply_cursor_merge,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+                tenant_context=ctx,
+            )
             merged_cursors = dict(persisted_state.get("target_cursors") or {})
             summary_cursor = persisted_state.get("cursor")
 

@@ -100,12 +100,52 @@ def tenant_context_scope(ctx: TenantContext | None) -> Iterator[TenantContext | 
         _TENANT_CONTEXT_VAR.reset(token)
 
 
+def resolve_tenant_scope(
+    *,
+    org_id: str | None = None,
+    workspace_id: str | None = None,
+    tenant_context: TenantContext | None = None,
+    default_org_id: str | None = None,
+    default_workspace_id: str | None = None,
+) -> tuple[str, str]:
+    """Resolve validated (org_id, workspace_id) preferring authoritative TenantContext."""
+    from app.config import settings
+
+    ctx = tenant_context or get_current_tenant_context()
+    clean_org = (org_id or "").strip() if org_id is not None else None
+    clean_ws = (workspace_id or "").strip() if workspace_id is not None else None
+
+    if ctx is not None:
+        if clean_org and clean_org != ctx.org_id:
+            raise PermissionError(
+                f"Explicit org_id {clean_org!r} violates authoritative TenantContext org {ctx.org_id!r}."
+            )
+        if clean_ws and clean_ws != ctx.workspace_id:
+            raise PermissionError(
+                f"Explicit workspace_id {clean_ws!r} violates authoritative TenantContext workspace {ctx.workspace_id!r}."
+            )
+        return ctx.org_id, ctx.workspace_id
+
+    if (clean_org is None) != (clean_ws is None) or (bool(clean_org) != bool(clean_ws)):
+        raise ValueError("Both org_id and workspace_id must be provided together when specifying tenant scope.")
+    if clean_org and clean_ws:
+        return clean_org, clean_ws
+
+    eff_org = (default_org_id or settings.default_org_id or "default-org").strip()
+    eff_ws = (default_workspace_id or settings.default_workspace_id or "default-workspace").strip()
+    return eff_org, eff_ws
+
+
 def enforce_default_workspace_data_plane(
     ctx: TenantContext | None,
     *,
     default_workspace_id: str,
 ) -> None:
-    """Fail closed if a non-default workspace reaches unpartitioned single-tenant data-plane storage."""
+    """Fail closed when multi-tenant data plane is disabled or not yet activated for non-default workspaces."""
+    from app.config import settings
+
+    if getattr(settings, "multi_tenant_data_plane_enabled", False):
+        return
     if ctx is None:
         return
     if ctx.workspace_id != default_workspace_id:

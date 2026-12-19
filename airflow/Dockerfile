@@ -10,6 +10,8 @@ COPY --chown=airflow:root airflow/requirements-airflow.txt /tmp/requirements-air
 RUN pip install --no-cache-dir --default-timeout=120 --retries 10 -r /tmp/requirements-airflow.txt
 
 COPY --chown=airflow:root backend/app /opt/chronograph/backend/app
+COPY --chown=airflow:root backend/alembic.ini /opt/chronograph/backend/alembic.ini
+COPY --chown=airflow:root backend/alembic /opt/chronograph/backend/alembic
 COPY --chown=airflow:root data /opt/chronograph/data
 COPY --chown=airflow:root airflow/dags /opt/airflow/dags
 

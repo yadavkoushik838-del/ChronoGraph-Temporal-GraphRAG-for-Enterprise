@@ -28,6 +28,7 @@ from app.auth import (
 from app.config import settings, settings_lock, update_runtime_settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
 from app.connectors.manager import ConnectorManager
+from app.db.tenant_stores import WorkspaceSettingsStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.models import ConnectorSyncRequest, SettingsUpdateRequest
@@ -180,11 +181,21 @@ def get_metrics_endpoint(
 def _build_settings_response(
     graph_store: GraphStore,
     ollama_manager: OllamaClientManager,
+    *,
+    workspace_settings: WorkspaceSettingsStore | None = None,
+    tenant_context: TenantContext | None = None,
 ) -> dict[str, Any]:
     neo4j_status = graph_store.check_health(attempt_reconnect=False)
     ollama_status = ollama_manager.check_health()
+    config_summary = settings.public_summary()
+    if workspace_settings is not None:
+        ws_cfg = workspace_settings.get(tenant_context=tenant_context)
+        config_summary["ollama_model"] = ws_cfg["ollama_model"]
+        config_summary["extraction_mode"] = ws_cfg["extraction_mode"]
+        config_summary["synthesis_mode"] = ws_cfg["synthesis_mode"]
+        config_summary["workspace_id"] = ws_cfg["workspace_id"]
     return {
-        "config": settings.public_summary(),
+        "config": config_summary,
         "status": {
             "neo4j_available": neo4j_status["available"],
             "neo4j_error": redact_secrets(str(neo4j_status["error"])) if neo4j_status["error"] else None,
@@ -203,27 +214,47 @@ def create_workspace_admin_router(prefix: str = "/api") -> APIRouter:
 
     @r.get("/settings")
     def get_settings(
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_SETTINGS_READ)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_SETTINGS_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+        services: ServiceContainer = Depends(get_services),
     ) -> dict[str, Any]:
-        return _build_settings_response(graph_store, ollama_manager)
+        return _build_settings_response(
+            graph_store,
+            ollama_manager,
+            workspace_settings=services.workspace_settings,
+            tenant_context=ctx,
+        )
 
     @r.patch("/settings")
     def update_settings(
         update: SettingsUpdateRequest,
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_SETTINGS_WRITE)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_SETTINGS_WRITE)),
         graph_store: GraphStore = Depends(get_graph_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+        services: ServiceContainer = Depends(get_services),
     ) -> dict[str, Any]:
-        update_runtime_settings(
-            ollama_model=update.ollama_model,
-            extraction_mode=update.extraction_mode,
-            synthesis_mode=update.synthesis_mode,
+        if services.workspace_settings is not None:
+            services.workspace_settings.update(
+                ollama_model=update.ollama_model,
+                extraction_mode=update.extraction_mode,
+                synthesis_mode=update.synthesis_mode,
+                tenant_context=ctx,
+            )
+        if ctx.workspace_id == (settings.default_workspace_id or "default-workspace").strip():
+            update_runtime_settings(
+                ollama_model=update.ollama_model,
+                extraction_mode=update.extraction_mode,
+                synthesis_mode=update.synthesis_mode,
+            )
+            if update.ollama_model:
+                ollama_manager.set_preferred_model(update.ollama_model)
+        return _build_settings_response(
+            graph_store,
+            ollama_manager,
+            workspace_settings=services.workspace_settings,
+            tenant_context=ctx,
         )
-        if update.ollama_model:
-            ollama_manager.set_preferred_model(update.ollama_model)
-        return _build_settings_response(graph_store, ollama_manager)
 
     @r.post("/settings/test-connection")
     def test_connections(
@@ -245,21 +276,25 @@ def create_workspace_admin_router(prefix: str = "/api") -> APIRouter:
 
     @r.get("/connectors")
     def list_connectors(
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_CONNECTOR_READ_MASKED)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_CONNECTOR_READ_MASKED)),
         connector_manager: ConnectorManager = Depends(get_connector_manager),
     ) -> dict[str, Any]:
-        return {"connectors": connector_manager.list_statuses()}
+        return {"connectors": connector_manager.list_statuses(tenant_context=ctx)}
 
     @r.post("/connectors/{provider}/test")
     def test_connector(
         provider: str,
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_CONNECTOR_WRITE)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_CONNECTOR_WRITE)),
         connector_manager: ConnectorManager = Depends(get_connector_manager),
     ) -> dict[str, Any]:
         try:
-            return connector_manager.test_connector(provider)
+            return connector_manager.test_connector(provider, tenant_context=ctx)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ConnectorAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except ConnectorError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @r.post(
         "/connectors/{provider}/sync",

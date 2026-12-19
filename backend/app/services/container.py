@@ -13,9 +13,12 @@ from app.auth import (
     OIDCProviderConfig,
     TokenRevocationStore,
 )
+from app.auth.rbac import set_audit_event_sink
 from app.config import settings
 from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
+from app.db.database import resolve_control_plane_database_url
+from app.db.tenant_stores import AuditLogStore, WorkspaceSettingsStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.observability import BackgroundTaskManager, MetricsRegistry
@@ -42,6 +45,8 @@ class ServiceContainer:
     identity_store: IdentityStore | None = None
     oidc_authenticator: OIDCAuthenticator | None = None
     revocation_store: TokenRevocationStore | None = None
+    workspace_settings: WorkspaceSettingsStore | None = None
+    audit_log_store: AuditLogStore | None = None
     metrics: MetricsRegistry = field(default_factory=MetricsRegistry)
     task_manager: BackgroundTaskManager | None = None
 
@@ -55,6 +60,21 @@ class ServiceContainer:
                 default_org_id=settings.default_org_id,
                 default_workspace_id=settings.default_workspace_id,
             )
+        if self.workspace_settings is None:
+            self.workspace_settings = WorkspaceSettingsStore(
+                storage_dir=settings.storage_dir,
+                engine=self.identity_store.engine,
+                default_org_id=settings.default_org_id,
+                default_workspace_id=settings.default_workspace_id,
+            )
+        if self.audit_log_store is None:
+            self.audit_log_store = AuditLogStore(
+                storage_dir=settings.storage_dir,
+                engine=self.identity_store.engine,
+                default_org_id=settings.default_org_id,
+                default_workspace_id=settings.default_workspace_id,
+            )
+        set_audit_event_sink(lambda payload: self.audit_log_store.record_event(**payload))
         if self.revocation_store is None:
             self.revocation_store = TokenRevocationStore(storage_dir=settings.storage_dir)
         if self.oidc_authenticator is None:
@@ -168,6 +188,15 @@ class ServiceContainer:
                     extra={"event": "shutdown.resource.error", "context": {"resource": "graph_store"}},
                 )
 
+            set_audit_event_sink(None)
+            try:
+                self.conversations.close()
+            except Exception as exc:
+                errors.append(f"conversations.close:{type(exc).__name__}")
+            try:
+                self.connector_manager.close()
+            except Exception as exc:
+                errors.append(f"connector_manager.close:{type(exc).__name__}")
             if self.identity_store is not None:
                 try:
                     self.identity_store.close()
@@ -265,6 +294,11 @@ def validate_runtime_security() -> None:
         raise RuntimeError(
             "Default or weak NEO4J_PASSWORD is not allowed when APP_ENV=production."
         )
+    resolve_control_plane_database_url(
+        database_url=settings.identity_database_url,
+        storage_dir=settings.storage_dir,
+        app_env=settings.app_env,
+    )
 
 
 def build_services(storage_dir: str | None = None) -> ServiceContainer:
@@ -277,12 +311,33 @@ def build_services(storage_dir: str | None = None) -> ServiceContainer:
         default_org_id=settings.default_org_id,
         default_workspace_id=settings.default_workspace_id,
     )
+    shared_engine = identity_store.engine
     return ServiceContainer(
         graph_store=GraphStore(storage_dir=resolved_storage),
-        conversations=ConversationStore(resolved_storage),
+        conversations=ConversationStore(
+            resolved_storage,
+            engine=shared_engine,
+            default_org_id=settings.default_org_id,
+            default_workspace_id=settings.default_workspace_id,
+        ),
         ollama_manager=OllamaClientManager(),
-        connector_manager=ConnectorManager(storage_dir=resolved_storage),
+        connector_manager=ConnectorManager(
+            storage_dir=resolved_storage,
+            state_engine=shared_engine,
+        ),
         identity_store=identity_store,
         oidc_authenticator=_build_oidc_authenticator(revocation_store),
         revocation_store=revocation_store,
+        workspace_settings=WorkspaceSettingsStore(
+            resolved_storage,
+            engine=shared_engine,
+            default_org_id=settings.default_org_id,
+            default_workspace_id=settings.default_workspace_id,
+        ),
+        audit_log_store=AuditLogStore(
+            resolved_storage,
+            engine=shared_engine,
+            default_org_id=settings.default_org_id,
+            default_workspace_id=settings.default_workspace_id,
+        ),
     )

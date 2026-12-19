@@ -5,14 +5,27 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+from sqlalchemy import and_, select, update
+from sqlalchemy.engine import Connection, Engine
 
+from app.auth.context import TenantContext, resolve_tenant_scope
+from app.config import settings
+from app.db.database import (
+    SQLITE_ALLOWED_ENVS,
+    create_control_plane_engine,
+    ensure_default_workspace_rows,
+    resolve_control_plane_database_url,
+    run_db_write_tx,
+)
+from app.db.schema import build_control_plane_metadata
 from app.ingestion.normalizer import format_utc_timestamp as format_utc_cursor
 from app.ingestion.normalizer import parse_utc_datetime
-from app.observability import redact_secrets, write_json_atomic
+from app.observability import redact_secrets
 
 
 def max_utc_cursor(current: str | None, candidate: str | None) -> str | None:
@@ -47,33 +60,225 @@ class ConnectorAuthError(ConnectorError):
 
 
 class ConnectorStateStore:
-    """Thread-safe atomic JSON persistence for connector incremental cursors (never stores secrets)."""
+    """Thread-safe SQL-backed repository for connector incremental watermarks (never stores secrets)."""
 
-    def __init__(self, storage_dir: str | Path):
+    def __init__(
+        self,
+        storage_dir: str | Path,
+        *,
+        engine: Engine | None = None,
+        database_url: str | None = None,
+        default_org_id: str | None = None,
+        default_workspace_id: str | None = None,
+        app_env: str | None = None,
+        auto_migrate: bool = True,
+    ):
         self.file_path = Path(storage_dir) / "connector_state.json"
         self._lock = threading.Lock()
-        self.state: dict[str, dict[str, Any]] = {}
-        self._load()
+        self.default_org_id = (default_org_id or settings.default_org_id or "default-org").strip()
+        self.default_workspace_id = (
+            default_workspace_id or settings.default_workspace_id or "default-workspace"
+        ).strip()
+        self._owns_engine = engine is None
+        if engine is not None:
+            self.engine = engine
+            self.database_url = str(engine.url)
+        else:
+            url = resolve_control_plane_database_url(
+                database_url=database_url,
+                storage_dir=storage_dir,
+                app_env=app_env,
+            )
+            self.database_url = url
+            self.engine = create_control_plane_engine(url)
+        self.metadata, self.tables = build_control_plane_metadata()
+        env = (app_env if app_env is not None else settings.app_env or "development").strip().lower()
+        if self._owns_engine and env in SQLITE_ALLOWED_ENVS:
+            self.metadata.create_all(self.engine)
+            ensure_default_workspace_rows(
+                self.engine,
+                default_org_id=self.default_org_id,
+                default_workspace_id=self.default_workspace_id,
+            )
+        if auto_migrate:
+            self.migrate_legacy_json()
 
-    def _load(self) -> None:
+    def close(self) -> None:
+        if self._owns_engine:
+            self.engine.dispose()
+
+    def migrate_legacy_json(self) -> int:
+        """Idempotently migrate legacy connector_state.json entries into the default workspace."""
+        if not self.file_path.exists():
+            return 0
+        try:
+            loaded = json.loads(self.file_path.read_text(encoding="utf-8"))
+        except Exception:
+            return 0
+        if not isinstance(loaded, dict) or not loaded:
+            return 0
+
+        tbl = self.tables["connector_watermarks"]
+
+        def _tx(conn: Connection) -> int:
+            count = 0
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for provider, entry in loaded.items():
+                if not isinstance(provider, str) or not isinstance(entry, dict):
+                    continue
+                prov = provider.strip().lower()
+                if not prov:
+                    continue
+                exists = conn.execute(
+                    select(tbl.c.provider).where(
+                        and_(
+                            tbl.c.org_id == self.default_org_id,
+                            tbl.c.workspace_id == self.default_workspace_id,
+                            tbl.c.provider == prov,
+                        )
+                    )
+                ).first()
+                if exists is not None:
+                    continue
+                target_cursors = entry.get("target_cursors")
+                conn.execute(
+                    tbl.insert().values(
+                        org_id=self.default_org_id,
+                        workspace_id=self.default_workspace_id,
+                        provider=prov,
+                        cursor=entry.get("cursor"),
+                        target_cursors_json=json.dumps(
+                            target_cursors if isinstance(target_cursors, dict) else {}
+                        ),
+                        last_sync_at=entry.get("last_sync_at"),
+                        last_attempt_at=entry.get("last_attempt_at"),
+                        last_error=entry.get("last_error"),
+                        last_records_valid=int(entry.get("last_records_valid") or 0),
+                        last_records_updated=int(entry.get("last_records_updated") or 0),
+                        updated_at=str(entry.get("last_sync_at") or now),
+                    )
+                )
+                count += 1
+            return count
+
         with self._lock:
-            if not self.file_path.exists():
-                return
-            try:
-                loaded = json.loads(self.file_path.read_text(encoding="utf-8"))
-                self.state = loaded if isinstance(loaded, dict) else {}
-            except Exception:
-                self.state = {}
+            return run_db_write_tx(self.engine, _tx)
 
-    def _save(self) -> None:
-        write_json_atomic(self.file_path, self.state, indent=2)
+    @staticmethod
+    def _row_to_dict(row: Any) -> dict[str, Any]:
+        if row is None:
+            return {}
+        d = dict(row._mapping)
+        try:
+            cursors = json.loads(d.get("target_cursors_json") or "{}")
+        except Exception:
+            cursors = {}
+        entry: dict[str, Any] = {
+            "org_id": d["org_id"],
+            "workspace_id": d["workspace_id"],
+            "provider": d["provider"],
+            "cursor": d.get("cursor"),
+            "target_cursors": dict(cursors) if isinstance(cursors, dict) else {},
+            "last_sync_at": d.get("last_sync_at"),
+            "last_attempt_at": d.get("last_attempt_at"),
+            "last_error": d.get("last_error"),
+            "last_records_valid": int(d.get("last_records_valid") or 0),
+            "last_records_updated": int(d.get("last_records_updated") or 0),
+        }
+        return entry
 
-    def get(self, provider: str) -> dict[str, Any]:
-        with self._lock:
-            entry = dict(self.state.get(provider, {}))
-            if "target_cursors" in entry and isinstance(entry["target_cursors"], dict):
-                entry["target_cursors"] = dict(entry["target_cursors"])
-            return entry
+    def get(
+        self,
+        provider: str,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any]:
+        eff_org, eff_ws = resolve_tenant_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+            default_org_id=self.default_org_id,
+            default_workspace_id=self.default_workspace_id,
+        )
+        tbl = self.tables["connector_watermarks"]
+        with self._lock, self.engine.connect() as conn:
+            row = conn.execute(
+                select(tbl).where(
+                    and_(
+                        tbl.c.org_id == eff_org,
+                        tbl.c.workspace_id == eff_ws,
+                        tbl.c.provider == provider.strip().lower(),
+                    )
+                )
+            ).first()
+            return self._row_to_dict(row)
+
+    def _upsert_in_tx(
+        self,
+        conn: Connection,
+        *,
+        org_id: str,
+        workspace_id: str,
+        provider: str,
+        merged_state: dict[str, Any],
+    ) -> dict[str, Any]:
+        tbl = self.tables["connector_watermarks"]
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        target_cursors = merged_state.get("target_cursors")
+        payload = {
+            "cursor": merged_state.get("cursor"),
+            "target_cursors_json": json.dumps(
+                dict(target_cursors) if isinstance(target_cursors, dict) else {}
+            ),
+            "last_sync_at": merged_state.get("last_sync_at"),
+            "last_attempt_at": merged_state.get("last_attempt_at"),
+            "last_error": merged_state.get("last_error"),
+            "last_records_valid": int(merged_state.get("last_records_valid") or 0),
+            "last_records_updated": int(merged_state.get("last_records_updated") or 0),
+            "updated_at": now,
+        }
+        existing = conn.execute(
+            select(tbl.c.provider).where(
+                and_(
+                    tbl.c.org_id == org_id,
+                    tbl.c.workspace_id == workspace_id,
+                    tbl.c.provider == provider,
+                )
+            )
+        ).first()
+        if existing is None:
+            conn.execute(
+                tbl.insert().values(
+                    org_id=org_id,
+                    workspace_id=workspace_id,
+                    provider=provider,
+                    **payload,
+                )
+            )
+        else:
+            conn.execute(
+                update(tbl)
+                .where(
+                    and_(
+                        tbl.c.org_id == org_id,
+                        tbl.c.workspace_id == workspace_id,
+                        tbl.c.provider == provider,
+                    )
+                )
+                .values(**payload)
+            )
+        saved = conn.execute(
+            select(tbl).where(
+                and_(
+                    tbl.c.org_id == org_id,
+                    tbl.c.workspace_id == workspace_id,
+                    tbl.c.provider == provider,
+                )
+            )
+        ).first()
+        return self._row_to_dict(saved)
 
     def update(
         self,
@@ -81,32 +286,50 @@ class ConnectorStateStore:
         patch: dict[str, Any],
         *,
         replace_target_cursors: bool = False,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            cur = dict(self.state.get(provider, {}))
-            if "target_cursors" in patch and isinstance(patch["target_cursors"], dict):
-                if replace_target_cursors:
-                    merged = dict(patch["target_cursors"])
-                else:
-                    merged = dict(cur.get("target_cursors") or {})
-                    merged.update(patch["target_cursors"])
-                patch = {**patch, "target_cursors": merged}
-            cur.update(patch)
-            self.state[provider] = cur
-            self._save()
-            result = dict(cur)
-            if "target_cursors" in result and isinstance(result["target_cursors"], dict):
-                result["target_cursors"] = dict(result["target_cursors"])
-            return result
+        return self.apply_update(
+            provider,
+            lambda _cur: (patch, replace_target_cursors),
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
 
     def apply_update(
         self,
         provider: str,
         updater: Callable[[dict[str, Any]], tuple[dict[str, Any], bool]],
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> dict[str, Any]:
-        """Atomically read, compute a patch via `updater`, and persist under the store lock."""
-        with self._lock:
-            cur = dict(self.state.get(provider, {}))
+        """Atomically read, compute a patch via `updater`, and persist within one transaction."""
+        eff_org, eff_ws = resolve_tenant_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+            default_org_id=self.default_org_id,
+            default_workspace_id=self.default_workspace_id,
+        )
+        prov = provider.strip().lower()
+        tbl = self.tables["connector_watermarks"]
+
+        def _tx(conn: Connection) -> dict[str, Any]:
+            stmt = select(tbl).where(
+                and_(
+                    tbl.c.org_id == eff_org,
+                    tbl.c.workspace_id == eff_ws,
+                    tbl.c.provider == prov,
+                )
+            )
+            if getattr(conn.dialect, "name", "") == "postgresql":
+                stmt = stmt.with_for_update()
+            cur_row = conn.execute(stmt).first()
+            cur = self._row_to_dict(cur_row)
             if "target_cursors" in cur and isinstance(cur["target_cursors"], dict):
                 cur["target_cursors"] = dict(cur["target_cursors"])
             patch, replace_target_cursors = updater(cur)
@@ -118,12 +341,16 @@ class ConnectorStateStore:
                     merged.update(patch["target_cursors"])
                 patch = {**patch, "target_cursors": merged}
             cur.update(patch)
-            self.state[provider] = cur
-            self._save()
-            result = dict(cur)
-            if "target_cursors" in result and isinstance(result["target_cursors"], dict):
-                result["target_cursors"] = dict(result["target_cursors"])
-            return result
+            return self._upsert_in_tx(
+                conn,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+                provider=prov,
+                merged_state=cur,
+            )
+
+        with self._lock:
+            return run_db_write_tx(self.engine, _tx)
 
 
 class BaseConnector(ABC):

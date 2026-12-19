@@ -22,6 +22,27 @@ services:
       retries: 10
       start_period: 30s
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: chronograph-postgres
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 512m
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-chronograph}
+      POSTGRES_USER: ${POSTGRES_USER:-chronograph}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chronograph_dev_password}
+    ports:
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-chronograph} -d ${POSTGRES_DB:-chronograph}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
   backend:
     build:
       context: .
@@ -34,6 +55,7 @@ services:
       - .env
     environment:
       NEO4J_URI: bolt://neo4j:7687
+      IDENTITY_DATABASE_URL: ${DOCKER_IDENTITY_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-chronograph}:${POSTGRES_PASSWORD:-chronograph_dev_password}@postgres:5432/${POSTGRES_DB:-chronograph}}
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       DATA_DIR: /app/data
       CHRONOGRAPH_STORAGE_DIR: /app/state
@@ -55,6 +77,8 @@ services:
       start_period: 15s
     depends_on:
       neo4j:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
 
   frontend:
@@ -151,6 +175,7 @@ services:
       AIRFLOW__WEBSERVER__WORKERS: "1"
       AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET:-chronograph_dev_airflow_secret}
       NEO4J_URI: bolt://neo4j:7687
+      IDENTITY_DATABASE_URL: ${DOCKER_IDENTITY_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-chronograph}:${POSTGRES_PASSWORD:-chronograph_dev_password}@postgres:5432/${POSTGRES_DB:-chronograph}}
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: ${LOG_FORMAT:-json}
@@ -193,6 +218,7 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
       NEO4J_URI: bolt://neo4j:7687
+      IDENTITY_DATABASE_URL: ${DOCKER_IDENTITY_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-chronograph}:${POSTGRES_PASSWORD:-chronograph_dev_password}@postgres:5432/${POSTGRES_DB:-chronograph}}
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: ${LOG_FORMAT:-json}
@@ -237,6 +263,7 @@ services:
 
 volumes:
   neo4j_data:
+  postgres_data:
   backend_state:
   ollama_data:
   airflow_db_data:

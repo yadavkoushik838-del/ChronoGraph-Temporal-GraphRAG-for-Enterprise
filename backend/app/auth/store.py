@@ -5,28 +5,38 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from sqlalchemy import (
-    Column,
-    Float,
-    ForeignKey,
-    ForeignKeyConstraint,
     MetaData,
-    String,
     Table,
-    UniqueConstraint,
     and_,
-    create_engine,
-    event,
+    inspect,
     select,
     update,
 )
-from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.auth.rbac import ORG_ROLES, PLATFORM_ROLES, ROLE_ORG_OWNER, WORKSPACE_ROLES
+from app.config import settings
+from app.db.database import (
+    SQLITE_ALLOWED_ENVS,
+    create_control_plane_engine,
+    resolve_control_plane_database_url,
+)
+from app.db.migrations import upgrade_database
+from app.db.schema import build_control_plane_metadata
+
+
+_T = TypeVar("_T")
+
+
+def _for_update(stmt: Any, conn: Connection) -> Any:
+    """Apply SELECT ... FOR UPDATE on dialects that support row-level locking (PostgreSQL)."""
+    if getattr(conn.dialect, "name", "") == "postgresql":
+        return stmt.with_for_update()
+    return stmt
 
 
 class IdentityConflictError(ValueError):
@@ -42,99 +52,17 @@ def _now_iso() -> str:
 
 
 def _build_metadata() -> tuple[MetaData, dict[str, Table]]:
-    md = MetaData()
-
-    organizations = Table(
-        "organizations",
-        md,
-        Column("org_id", String(64), primary_key=True),
-        Column("slug", String(64), nullable=False, unique=True),
-        Column("name", String(160), nullable=False),
-        Column("status", String(32), nullable=False, default="active"),
-        Column("allowed_oidc_issuer", String(512), nullable=True),
-        Column("allowed_entra_tid", String(128), nullable=True),
-        Column("created_at", String(40), nullable=False),
-        Column("updated_at", String(40), nullable=False),
-    )
-
-    workspaces = Table(
-        "workspaces",
-        md,
-        Column("workspace_id", String(64), primary_key=True),
-        Column("org_id", String(64), ForeignKey("organizations.org_id", ondelete="CASCADE"), nullable=False),
-        Column("slug", String(64), nullable=False),
-        Column("name", String(160), nullable=False),
-        Column("classification", String(32), nullable=False, default="standard"),
-        Column("status", String(32), nullable=False, default="active"),
-        Column("created_at", String(40), nullable=False),
-        Column("updated_at", String(40), nullable=False),
-        UniqueConstraint("org_id", "slug", name="uq_workspace_org_slug"),
-        UniqueConstraint("org_id", "workspace_id", name="uq_workspace_org_ws"),
-    )
-
-    users = Table(
-        "users",
-        md,
-        Column("user_id", String(64), primary_key=True),
-        Column("oidc_issuer", String(512), nullable=False),
-        Column("oidc_sub", String(256), nullable=False),
-        Column("email", String(320), nullable=True),
-        Column("display_name", String(200), nullable=True),
-        Column("platform_role", String(64), nullable=True),
-        Column("status", String(32), nullable=False, default="active"),
-        Column("tokens_valid_after", Float, nullable=False, default=0.0),
-        Column("created_at", String(40), nullable=False),
-        Column("updated_at", String(40), nullable=False),
-        UniqueConstraint("oidc_issuer", "oidc_sub", name="uq_user_issuer_sub"),
-    )
-
-    organization_memberships = Table(
-        "organization_memberships",
-        md,
-        Column("org_id", String(64), ForeignKey("organizations.org_id", ondelete="CASCADE"), primary_key=True),
-        Column("user_id", String(64), ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True),
-        Column("org_role", String(64), nullable=False),
-        Column("status", String(32), nullable=False, default="active"),
-        Column("invited_by", String(64), nullable=True),
-        Column("created_at", String(40), nullable=False),
-        Column("updated_at", String(40), nullable=False),
-    )
-
-    workspace_memberships = Table(
-        "workspace_memberships",
-        md,
-        Column("org_id", String(64), primary_key=True),
-        Column("workspace_id", String(64), primary_key=True),
-        Column("user_id", String(64), primary_key=True),
-        Column("ws_role", String(64), nullable=False),
-        Column("status", String(32), nullable=False, default="active"),
-        Column("created_at", String(40), nullable=False),
-        Column("updated_at", String(40), nullable=False),
-        ForeignKeyConstraint(
-            ["org_id", "user_id"],
-            ["organization_memberships.org_id", "organization_memberships.user_id"],
-            ondelete="CASCADE",
-            name="fk_ws_mem_org_mem",
-        ),
-        ForeignKeyConstraint(
-            ["org_id", "workspace_id"],
-            ["workspaces.org_id", "workspaces.workspace_id"],
-            ondelete="CASCADE",
-            name="fk_ws_mem_workspace",
-        ),
-    )
-
-    return md, {
-        "organizations": organizations,
-        "workspaces": workspaces,
-        "users": users,
-        "organization_memberships": organization_memberships,
-        "workspace_memberships": workspace_memberships,
-    }
+    return build_control_plane_metadata()
 
 
 def _row_dict(row: Any) -> dict[str, Any] | None:
     return dict(row._mapping) if row is not None else None
+
+
+def build_identity_metadata() -> MetaData:
+    """Return SQLAlchemy MetaData describing the identity & RBAC control-plane tables."""
+    metadata, _ = _build_metadata()
+    return metadata
 
 
 class IdentityStore:
@@ -147,79 +75,127 @@ class IdentityStore:
         database_url: str | None = None,
         default_org_id: str = "default-org",
         default_workspace_id: str = "default-workspace",
+        app_env: str | None = None,
+        auto_migrate: bool = False,
     ) -> None:
         self._lock = threading.RLock()
         self.default_org_id = default_org_id
         self.default_workspace_id = default_workspace_id
 
-        clean_url = (database_url or "").strip()
-        if not clean_url:
-            base_dir = Path(storage_dir) if storage_dir else Path(".")
-            base_dir.mkdir(parents=True, exist_ok=True)
-            db_path = (base_dir / "identity.db").resolve()
-            clean_url = f"sqlite:///{db_path.as_posix()}"
+        clean_url = resolve_control_plane_database_url(
+            database_url=database_url,
+            storage_dir=storage_dir,
+            app_env=app_env,
+        )
         self.database_url = clean_url
-
-        if clean_url.startswith("sqlite"):
-            kwargs: dict[str, Any] = {
-                "connect_args": {"check_same_thread": False, "timeout": 10.0},
-            }
-            if ":memory:" in clean_url:
-                kwargs["poolclass"] = StaticPool
-            self.engine: Engine = create_engine(clean_url, **kwargs)
-
-            @event.listens_for(self.engine, "connect")
-            def _enable_sqlite_fks(dbapi_conn, _record):
-                cur = dbapi_conn.cursor()
-                cur.execute("PRAGMA foreign_keys=ON")
-                cur.close()
-        else:
-            self.engine = create_engine(clean_url, pool_pre_ping=True)
+        self.engine: Engine = create_control_plane_engine(clean_url)
 
         self.metadata, self.tables = _build_metadata()
-        self.metadata.create_all(self.engine)
+        env = (app_env if app_env is not None else settings.app_env or "development").strip().lower()
+        if auto_migrate:
+            upgrade_database(clean_url)
+        elif env in SQLITE_ALLOWED_ENVS:
+            self.metadata.create_all(self.engine)
+        else:
+            inspector = inspect(self.engine)
+            required_tables = (
+                "organizations",
+                "workspaces",
+                "users",
+                "organization_memberships",
+                "workspace_memberships",
+                "conversations",
+                "conversation_messages",
+                "connector_watermarks",
+                "workspace_settings",
+                "audit_events",
+                "alembic_version",
+            )
+            missing = [tbl for tbl in required_tables if not inspector.has_table(tbl)]
+            if missing:
+                self.engine.dispose()
+                raise RuntimeError(
+                    f"Production control-plane database is missing tables ({', '.join(missing)}). "
+                    "Run 'python -m alembic upgrade head' before starting ChronoGraph."
+                )
         self.ensure_default_tenant()
 
     def close(self) -> None:
         with self._lock:
             self.engine.dispose()
 
+    def _run_write_tx(self, fn: Callable[[Connection], _T]) -> _T:
+        """Execute a mutating unit of work inside a single ACID transaction with lock-contention retry."""
+        max_attempts = 8
+        for attempt in range(max_attempts):
+            try:
+                with self.engine.begin() as conn:
+                    return fn(conn)
+            except OperationalError as exc:
+                msg = str(exc).lower()
+                is_transient_lock = (
+                    "locked" in msg
+                    or "busy" in msg
+                    or "deadlock" in msg
+                    or "could not serialize" in msg
+                )
+                if is_transient_lock and attempt < max_attempts - 1:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError("Exceeded retry budget executing identity write transaction.")
+
     def ensure_default_tenant(self) -> None:
         now = _now_iso()
         orgs = self.tables["organizations"]
         workspaces = self.tables["workspaces"]
         with self._lock:
-            with self.engine.begin() as conn:
-                existing_org = conn.execute(
-                    select(orgs).where(orgs.c.org_id == self.default_org_id)
-                ).first()
-                if existing_org is None:
-                    conn.execute(
-                        orgs.insert().values(
-                            org_id=self.default_org_id,
-                            slug=self.default_org_id,
-                            name="Default Organization",
-                            status="active",
-                            created_at=now,
-                            updated_at=now,
+            try:
+                def _tx(conn: Connection) -> None:
+                    existing_org = conn.execute(
+                        _for_update(select(orgs).where(orgs.c.org_id == self.default_org_id), conn)
+                    ).first()
+                    if existing_org is None:
+                        conn.execute(
+                            orgs.insert().values(
+                                org_id=self.default_org_id,
+                                slug=self.default_org_id,
+                                name="Default Organization",
+                                status="active",
+                                created_at=now,
+                                updated_at=now,
+                            )
                         )
-                    )
-                existing_ws = conn.execute(
-                    select(workspaces).where(workspaces.c.workspace_id == self.default_workspace_id)
-                ).first()
-                if existing_ws is None:
-                    conn.execute(
-                        workspaces.insert().values(
-                            workspace_id=self.default_workspace_id,
-                            org_id=self.default_org_id,
-                            slug=self.default_workspace_id,
-                            name="Default Workspace",
-                            classification="standard",
-                            status="active",
-                            created_at=now,
-                            updated_at=now,
+                    existing_ws = conn.execute(
+                        _for_update(
+                            select(workspaces).where(workspaces.c.workspace_id == self.default_workspace_id),
+                            conn,
                         )
-                    )
+                    ).first()
+                    if existing_ws is None:
+                        conn.execute(
+                            workspaces.insert().values(
+                                workspace_id=self.default_workspace_id,
+                                org_id=self.default_org_id,
+                                slug=self.default_workspace_id,
+                                name="Default Workspace",
+                                classification="standard",
+                                status="active",
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+
+                self._run_write_tx(_tx)
+            except IntegrityError:
+                # Concurrent worker startup may insert the default tenant simultaneously.
+                with self.engine.connect() as conn:
+                    org_row = conn.execute(select(orgs).where(orgs.c.org_id == self.default_org_id)).first()
+                    ws_row = conn.execute(
+                        select(workspaces).where(workspaces.c.workspace_id == self.default_workspace_id)
+                    ).first()
+                if org_row is None or ws_row is None:
+                    raise
 
     # ------------------------------------------------------------------
     # Global Users (Keyed strictly by (oidc_issuer, oidc_sub))
@@ -269,27 +245,31 @@ class IdentityStore:
         uid = (user_id or f"usr-{uuid.uuid4().hex[:12]}").strip()
         users = self.tables["users"]
         with self._lock:
-            try:
-                with self.engine.begin() as conn:
-                    conn.execute(
-                        users.insert().values(
-                            user_id=uid,
-                            oidc_issuer=iss,
-                            oidc_sub=sub,
-                            email=(email or "").strip() or None,
-                            display_name=(display_name or "").strip() or None,
-                            platform_role=platform_role,
-                            status=status,
-                            tokens_valid_after=0.0,
-                            created_at=now,
-                            updated_at=now,
-                        )
+            def _tx(conn: Connection) -> dict[str, Any]:
+                conn.execute(
+                    users.insert().values(
+                        user_id=uid,
+                        oidc_issuer=iss,
+                        oidc_sub=sub,
+                        email=(email or "").strip() or None,
+                        display_name=(display_name or "").strip() or None,
+                        platform_role=platform_role,
+                        status=status,
+                        tokens_valid_after=0.0,
+                        created_at=now,
+                        updated_at=now,
                     )
+                )
+                created = _row_dict(conn.execute(select(users).where(users.c.user_id == uid)).first())
+                assert created is not None
+                return created
+
+            try:
+                return self._run_write_tx(_tx)
             except IntegrityError as exc:
                 raise IdentityConflictError(
                     "Duplicate user identity for (oidc_issuer, oidc_sub) or user_id."
                 ) from exc
-        return self.get_user(uid)  # type: ignore[return-value]
 
     def get_or_provision_user(
         self,
@@ -305,15 +285,22 @@ class IdentityStore:
         if not iss or not sub:
             return None
         users = self.tables["users"]
+        clean_email = (email or "").strip() or None
+        clean_name = (display_name or "").strip() or None
         with self._lock:
-            existing = self.get_user_by_identity(iss, sub)
-            if existing is not None:
-                clean_email = (email or "").strip() or None
-                clean_name = (display_name or "").strip() or None
-                if (clean_email and clean_email != existing["email"]) or (
-                    clean_name and clean_name != existing["display_name"]
-                ):
-                    with self.engine.begin() as conn:
+            def _tx_lookup_or_update(conn: Connection) -> dict[str, Any] | None:
+                existing = _row_dict(
+                    conn.execute(
+                        _for_update(
+                            select(users).where(and_(users.c.oidc_issuer == iss, users.c.oidc_sub == sub)),
+                            conn,
+                        )
+                    ).first()
+                )
+                if existing is not None:
+                    if (clean_email and clean_email != existing["email"]) or (
+                        clean_name and clean_name != existing["display_name"]
+                    ):
                         conn.execute(
                             update(users)
                             .where(users.c.user_id == existing["user_id"])
@@ -323,65 +310,96 @@ class IdentityStore:
                                 updated_at=_now_iso(),
                             )
                         )
-                    existing = self.get_user(existing["user_id"])
-                return existing
-            if not allow_create:
-                return None
-            return self.create_user(
-                oidc_issuer=iss,
-                oidc_sub=sub,
-                email=email,
-                display_name=display_name,
-            )
+                        existing = _row_dict(
+                            conn.execute(select(users).where(users.c.user_id == existing["user_id"])).first()
+                        )
+                    return existing
+                if not allow_create:
+                    return None
+                uid = f"usr-{uuid.uuid4().hex[:12]}"
+                now = _now_iso()
+                conn.execute(
+                    users.insert().values(
+                        user_id=uid,
+                        oidc_issuer=iss,
+                        oidc_sub=sub,
+                        email=clean_email,
+                        display_name=clean_name,
+                        platform_role=None,
+                        status="active",
+                        tokens_valid_after=0.0,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                return _row_dict(conn.execute(select(users).where(users.c.user_id == uid)).first())
+
+            try:
+                return self._run_write_tx(_tx_lookup_or_update)
+            except IntegrityError:
+                # Another concurrent worker provisioned (oidc_issuer, oidc_sub) simultaneously.
+                return self._run_write_tx(_tx_lookup_or_update)
 
     def set_user_status(self, user_id: str, status: str) -> dict[str, Any] | None:
         if status not in {"active", "disabled", "deleted"}:
             raise ValueError(f"Unsupported user status: {status!r}")
         users = self.tables["users"]
         with self._lock:
-            existing = self.get_user(user_id)
-            if existing is None:
-                return None
-            values: dict[str, Any] = {"status": status, "updated_at": _now_iso()}
-            if status in {"disabled", "deleted"}:
-                values["tokens_valid_after"] = max(float(existing.get("tokens_valid_after") or 0.0), time.time())
-            with self.engine.begin() as conn:
+            def _tx(conn: Connection) -> dict[str, Any] | None:
+                existing = _row_dict(
+                    conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
+                )
+                if existing is None:
+                    return None
+                values: dict[str, Any] = {"status": status, "updated_at": _now_iso()}
+                if status in {"disabled", "deleted"}:
+                    values["tokens_valid_after"] = max(float(existing.get("tokens_valid_after") or 0.0), time.time())
                 conn.execute(update(users).where(users.c.user_id == user_id).values(**values))
-        return self.get_user(user_id)
+                return _row_dict(conn.execute(select(users).where(users.c.user_id == user_id)).first())
+
+            return self._run_write_tx(_tx)
 
     def set_user_platform_role(self, user_id: str, platform_role: str | None) -> dict[str, Any] | None:
         if platform_role is not None and platform_role not in PLATFORM_ROLES:
             raise ValueError(f"Unsupported platform_role: {platform_role!r}")
         users = self.tables["users"]
         with self._lock:
-            existing = self.get_user(user_id)
-            if existing is None or existing.get("status") == "deleted":
-                return None
-            with self.engine.begin() as conn:
+            def _tx(conn: Connection) -> dict[str, Any] | None:
+                existing = _row_dict(
+                    conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
+                )
+                if existing is None or existing.get("status") == "deleted":
+                    return None
                 conn.execute(
                     update(users)
                     .where(users.c.user_id == user_id)
                     .values(platform_role=platform_role, updated_at=_now_iso())
                 )
-        return self.get_user(user_id)
+                return _row_dict(conn.execute(select(users).where(users.c.user_id == user_id)).first())
+
+            return self._run_write_tx(_tx)
 
     def bump_tokens_valid_after(self, user_id: str, *, cutoff: float | None = None) -> dict[str, Any] | None:
         users = self.tables["users"]
         with self._lock:
-            existing = self.get_user(user_id)
-            if existing is None:
-                return None
-            new_cutoff = max(
-                float(existing.get("tokens_valid_after") or 0.0),
-                float(cutoff if cutoff is not None else time.time()),
-            )
-            with self.engine.begin() as conn:
+            def _tx(conn: Connection) -> dict[str, Any] | None:
+                existing = _row_dict(
+                    conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
+                )
+                if existing is None:
+                    return None
+                new_cutoff = max(
+                    float(existing.get("tokens_valid_after") or 0.0),
+                    float(cutoff if cutoff is not None else time.time()),
+                )
                 conn.execute(
                     update(users)
                     .where(users.c.user_id == user_id)
                     .values(tokens_valid_after=new_cutoff, updated_at=_now_iso())
                 )
-        return self.get_user(user_id)
+                return _row_dict(conn.execute(select(users).where(users.c.user_id == user_id)).first())
+
+            return self._run_write_tx(_tx)
 
     # ------------------------------------------------------------------
     # Organizations & Workspaces
@@ -402,27 +420,33 @@ class IdentityStore:
             raise ValueError("Organization slug and name are required.")
         if status not in {"provisioning", "active", "suspended", "pending_deletion", "deleted"}:
             raise ValueError(f"Unsupported organization status: {status!r}")
-        oid = (org_id or f"org-{uuid.uuid4().hex[:12]}").strip()
+        if org_id is not None and org_id != "" and not org_id.strip():
+            raise ValueError("Organization org_id cannot be blank.")
+        oid = (org_id or "").strip() or f"org-{uuid.uuid4().hex[:12]}"
         now = _now_iso()
         orgs = self.tables["organizations"]
         with self._lock:
-            try:
-                with self.engine.begin() as conn:
-                    conn.execute(
-                        orgs.insert().values(
-                            org_id=oid,
-                            slug=clean_slug,
-                            name=name.strip(),
-                            status=status,
-                            allowed_oidc_issuer=(allowed_oidc_issuer or "").strip().rstrip("/") or None,
-                            allowed_entra_tid=(allowed_entra_tid or "").strip() or None,
-                            created_at=now,
-                            updated_at=now,
-                        )
+            def _tx(conn: Connection) -> dict[str, Any]:
+                conn.execute(
+                    orgs.insert().values(
+                        org_id=oid,
+                        slug=clean_slug,
+                        name=name.strip(),
+                        status=status,
+                        allowed_oidc_issuer=(allowed_oidc_issuer or "").strip().rstrip("/") or None,
+                        allowed_entra_tid=(allowed_entra_tid or "").strip() or None,
+                        created_at=now,
+                        updated_at=now,
                     )
+                )
+                created = _row_dict(conn.execute(select(orgs).where(orgs.c.org_id == oid)).first())
+                assert created is not None
+                return created
+
+            try:
+                return self._run_write_tx(_tx)
             except IntegrityError as exc:
                 raise IdentityConflictError(f"Organization {oid!r} or slug {clean_slug!r} already exists.") from exc
-        return self.get_organization(oid)  # type: ignore[return-value]
 
     def get_organization(self, org_id: str) -> dict[str, Any] | None:
         orgs = self.tables["organizations"]
@@ -435,13 +459,18 @@ class IdentityStore:
             raise ValueError(f"Unsupported organization status: {status!r}")
         orgs = self.tables["organizations"]
         with self._lock:
-            if self.get_organization(org_id) is None:
-                return None
-            with self.engine.begin() as conn:
+            def _tx(conn: Connection) -> dict[str, Any] | None:
+                existing = _row_dict(
+                    conn.execute(_for_update(select(orgs).where(orgs.c.org_id == org_id), conn)).first()
+                )
+                if existing is None:
+                    return None
                 conn.execute(
                     update(orgs).where(orgs.c.org_id == org_id).values(status=status, updated_at=_now_iso())
                 )
-        return self.get_organization(org_id)
+                return _row_dict(conn.execute(select(orgs).where(orgs.c.org_id == org_id)).first())
+
+            return self._run_write_tx(_tx)
 
     def create_workspace(
         self,
@@ -460,32 +489,45 @@ class IdentityStore:
             raise ValueError(f"Unsupported classification: {classification!r}")
         if status not in {"active", "archived", "pending_deletion", "deleted"}:
             raise ValueError(f"Unsupported workspace status: {status!r}")
-        wid = (workspace_id or f"ws-{uuid.uuid4().hex[:12]}").strip()
+        if workspace_id is not None and workspace_id != "" and not workspace_id.strip():
+            raise ValueError("Workspace workspace_id cannot be blank.")
+        wid = (workspace_id or "").strip() or f"ws-{uuid.uuid4().hex[:12]}"
         now = _now_iso()
+        orgs = self.tables["organizations"]
         workspaces = self.tables["workspaces"]
         with self._lock:
-            org = self.get_organization(org_id)
-            if org is None or org["status"] != "active":
-                raise IdentityConflictError(f"Cannot create workspace under inactive or missing organization {org_id!r}.")
-            try:
-                with self.engine.begin() as conn:
-                    conn.execute(
-                        workspaces.insert().values(
-                            workspace_id=wid,
-                            org_id=org_id,
-                            slug=clean_slug,
-                            name=name.strip(),
-                            classification=classification,
-                            status=status,
-                            created_at=now,
-                            updated_at=now,
-                        )
+            def _tx(conn: Connection) -> dict[str, Any]:
+                org = _row_dict(
+                    conn.execute(_for_update(select(orgs).where(orgs.c.org_id == org_id), conn)).first()
+                )
+                if org is None or org["status"] != "active":
+                    raise IdentityConflictError(
+                        f"Cannot create workspace under inactive or missing organization {org_id!r}."
                     )
+                conn.execute(
+                    workspaces.insert().values(
+                        workspace_id=wid,
+                        org_id=org_id,
+                        slug=clean_slug,
+                        name=name.strip(),
+                        classification=classification,
+                        status=status,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                created = _row_dict(
+                    conn.execute(select(workspaces).where(workspaces.c.workspace_id == wid)).first()
+                )
+                assert created is not None
+                return created
+
+            try:
+                return self._run_write_tx(_tx)
             except IntegrityError as exc:
                 raise IdentityConflictError(
                     f"Workspace {wid!r} or slug {clean_slug!r} already exists in {org_id!r}."
                 ) from exc
-        return self.get_workspace(wid)  # type: ignore[return-value]
 
     def get_workspace(self, workspace_id: str) -> dict[str, Any] | None:
         workspaces = self.tables["workspaces"]
@@ -511,15 +553,24 @@ class IdentityStore:
             raise ValueError(f"Unsupported workspace status: {status!r}")
         workspaces = self.tables["workspaces"]
         with self._lock:
-            if self.get_workspace(workspace_id) is None:
-                return None
-            with self.engine.begin() as conn:
+            def _tx(conn: Connection) -> dict[str, Any] | None:
+                existing = _row_dict(
+                    conn.execute(
+                        _for_update(select(workspaces).where(workspaces.c.workspace_id == workspace_id), conn)
+                    ).first()
+                )
+                if existing is None:
+                    return None
                 conn.execute(
                     update(workspaces)
                     .where(workspaces.c.workspace_id == workspace_id)
                     .values(status=status, updated_at=_now_iso())
                 )
-        return self.get_workspace(workspace_id)
+                return _row_dict(
+                    conn.execute(select(workspaces).where(workspaces.c.workspace_id == workspace_id)).first()
+                )
+
+            return self._run_write_tx(_tx)
 
     # ------------------------------------------------------------------
     # Organization & Workspace Memberships
@@ -539,32 +590,45 @@ class IdentityStore:
         if status not in {"active", "suspended", "removed"}:
             raise ValueError(f"Unsupported org membership status: {status!r}")
 
+        orgs = self.tables["organizations"]
+        users = self.tables["users"]
         org_mem = self.tables["organization_memberships"]
         ws_mem = self.tables["workspace_memberships"]
         now = _now_iso()
         with self._lock:
-            org = self.get_organization(org_id)
-            usr = self.get_user(user_id)
-            if org is None:
-                raise IdentityConflictError(f"Organization {org_id!r} not found.")
-            if usr is None or usr["status"] == "deleted":
-                raise IdentityConflictError(f"User {user_id!r} not found or deleted.")
+            def _tx(conn: Connection) -> dict[str, Any]:
+                # Lock parent organization row so owner-count checks serialize across processes.
+                org = _row_dict(
+                    conn.execute(_for_update(select(orgs).where(orgs.c.org_id == org_id), conn)).first()
+                )
+                if org is None:
+                    raise IdentityConflictError(f"Organization {org_id!r} not found.")
+                usr = _row_dict(
+                    conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
+                )
+                if usr is None or usr["status"] == "deleted":
+                    raise IdentityConflictError(f"User {user_id!r} not found or deleted.")
 
-            with self.engine.begin() as conn:
                 existing = _row_dict(
                     conn.execute(
-                        select(org_mem).where(and_(org_mem.c.org_id == org_id, org_mem.c.user_id == user_id))
+                        _for_update(
+                            select(org_mem).where(and_(org_mem.c.org_id == org_id, org_mem.c.user_id == user_id)),
+                            conn,
+                        )
                     ).first()
                 )
                 if existing and existing["org_role"] == ROLE_ORG_OWNER and (org_role != ROLE_ORG_OWNER or status != "active"):
                     other_owners = conn.execute(
-                        select(org_mem.c.user_id).where(
-                            and_(
-                                org_mem.c.org_id == org_id,
-                                org_mem.c.org_role == ROLE_ORG_OWNER,
-                                org_mem.c.status == "active",
-                                org_mem.c.user_id != user_id,
-                            )
+                        _for_update(
+                            select(org_mem.c.user_id).where(
+                                and_(
+                                    org_mem.c.org_id == org_id,
+                                    org_mem.c.org_role == ROLE_ORG_OWNER,
+                                    org_mem.c.status == "active",
+                                    org_mem.c.user_id != user_id,
+                                )
+                            ),
+                            conn,
                         )
                     ).all()
                     if not other_owners:
@@ -595,7 +659,6 @@ class IdentityStore:
                         .where(and_(ws_mem.c.org_id == org_id, ws_mem.c.user_id == user_id))
                         .values(status="removed", updated_at=now)
                     )
-                    users = self.tables["users"]
                     conn.execute(
                         update(users)
                         .where(users.c.user_id == user_id)
@@ -604,18 +667,82 @@ class IdentityStore:
                             updated_at=now,
                         )
                     )
-            return self.get_org_membership(org_id, user_id)  # type: ignore[return-value]
+
+                saved = _row_dict(
+                    conn.execute(
+                        select(org_mem).where(and_(org_mem.c.org_id == org_id, org_mem.c.user_id == user_id))
+                    ).first()
+                )
+                assert saved is not None
+                return saved
+
+            return self._run_write_tx(_tx)
 
     def deactivate_org_membership(self, org_id: str, user_id: str) -> dict[str, Any] | None:
-        existing = self.get_org_membership(org_id, user_id)
-        if existing is None:
-            return None
-        return self.upsert_org_membership(
-            org_id=org_id,
-            user_id=user_id,
-            org_role=existing["org_role"],
-            status="removed",
-        )
+        orgs = self.tables["organizations"]
+        users = self.tables["users"]
+        org_mem = self.tables["organization_memberships"]
+        ws_mem = self.tables["workspace_memberships"]
+        now = _now_iso()
+        with self._lock:
+            def _tx(conn: Connection) -> dict[str, Any] | None:
+                _ = conn.execute(_for_update(select(orgs.c.org_id).where(orgs.c.org_id == org_id), conn)).first()
+                existing = _row_dict(
+                    conn.execute(
+                        _for_update(
+                            select(org_mem).where(and_(org_mem.c.org_id == org_id, org_mem.c.user_id == user_id)),
+                            conn,
+                        )
+                    ).first()
+                )
+                if existing is None:
+                    return None
+                if existing["org_role"] == ROLE_ORG_OWNER and existing["status"] == "active":
+                    other_owners = conn.execute(
+                        _for_update(
+                            select(org_mem.c.user_id).where(
+                                and_(
+                                    org_mem.c.org_id == org_id,
+                                    org_mem.c.org_role == ROLE_ORG_OWNER,
+                                    org_mem.c.status == "active",
+                                    org_mem.c.user_id != user_id,
+                                )
+                            ),
+                            conn,
+                        )
+                    ).all()
+                    if not other_owners:
+                        raise IdentityConflictError("Cannot demote or remove the last active Organization Owner.")
+
+                usr = _row_dict(
+                    conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
+                )
+                conn.execute(
+                    update(org_mem)
+                    .where(and_(org_mem.c.org_id == org_id, org_mem.c.user_id == user_id))
+                    .values(status="removed", updated_at=now)
+                )
+                conn.execute(
+                    update(ws_mem)
+                    .where(and_(ws_mem.c.org_id == org_id, ws_mem.c.user_id == user_id))
+                    .values(status="removed", updated_at=now)
+                )
+                if usr is not None:
+                    conn.execute(
+                        update(users)
+                        .where(users.c.user_id == user_id)
+                        .values(
+                            tokens_valid_after=max(float(usr.get("tokens_valid_after") or 0.0), time.time()),
+                            updated_at=now,
+                        )
+                    )
+                return _row_dict(
+                    conn.execute(
+                        select(org_mem).where(and_(org_mem.c.org_id == org_id, org_mem.c.user_id == user_id))
+                    ).first()
+                )
+
+            return self._run_write_tx(_tx)
 
     def get_org_membership(self, org_id: str, user_id: str) -> dict[str, Any] | None:
         org_mem = self.tables["organization_memberships"]
@@ -661,30 +788,56 @@ class IdentityStore:
         if status not in {"active", "removed"}:
             raise ValueError(f"Unsupported workspace membership status: {status!r}")
 
+        workspaces = self.tables["workspaces"]
+        users = self.tables["users"]
+        org_mem = self.tables["organization_memberships"]
         ws_mem = self.tables["workspace_memberships"]
         now = _now_iso()
         with self._lock:
-            ws = self.get_workspace(workspace_id)
-            if ws is None or ws["org_id"] != org_id or ws["status"] == "deleted":
-                raise MembershipRuleError(
-                    f"Workspace {workspace_id!r} does not exist inside organization {org_id!r}."
+            def _tx(conn: Connection) -> dict[str, Any]:
+                ws = _row_dict(
+                    conn.execute(
+                        _for_update(select(workspaces).where(workspaces.c.workspace_id == workspace_id), conn)
+                    ).first()
                 )
-            if status == "active":
-                parent_mem = self.get_org_membership(org_id, user_id)
-                if parent_mem is None or parent_mem["status"] != "active":
+                if ws is None or ws["org_id"] != org_id or ws["status"] == "deleted":
                     raise MembershipRuleError(
-                        "Active workspace membership requires an active organization membership in the parent organization."
+                        f"Workspace {workspace_id!r} does not exist inside organization {org_id!r}."
+                    )
+                usr = _row_dict(
+                    conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
+                )
+                if usr is None or usr["status"] == "deleted":
+                    raise MembershipRuleError(f"User {user_id!r} does not exist or is deleted.")
+                parent_mem = _row_dict(
+                    conn.execute(
+                        _for_update(
+                            select(org_mem).where(and_(org_mem.c.org_id == org_id, org_mem.c.user_id == user_id)),
+                            conn,
+                        )
+                    ).first()
+                )
+                if status == "active":
+                    if parent_mem is None or parent_mem["status"] != "active":
+                        raise MembershipRuleError(
+                            "Active workspace membership requires an active organization membership in the parent organization."
+                        )
+                elif parent_mem is None:
+                    raise MembershipRuleError(
+                        "Workspace membership cannot be modified for a user without an organization membership."
                     )
 
-            with self.engine.begin() as conn:
                 existing = _row_dict(
                     conn.execute(
-                        select(ws_mem).where(
-                            and_(
-                                ws_mem.c.org_id == org_id,
-                                ws_mem.c.workspace_id == workspace_id,
-                                ws_mem.c.user_id == user_id,
-                            )
+                        _for_update(
+                            select(ws_mem).where(
+                                and_(
+                                    ws_mem.c.org_id == org_id,
+                                    ws_mem.c.workspace_id == workspace_id,
+                                    ws_mem.c.user_id == user_id,
+                                )
+                            ),
+                            conn,
                         )
                     ).first()
                 )
@@ -712,7 +865,22 @@ class IdentityStore:
                         )
                         .values(ws_role=ws_role, status=status, updated_at=now)
                     )
-            return self.get_workspace_membership(workspace_id, user_id)  # type: ignore[return-value]
+
+                saved = _row_dict(
+                    conn.execute(
+                        select(ws_mem).where(
+                            and_(
+                                ws_mem.c.org_id == org_id,
+                                ws_mem.c.workspace_id == workspace_id,
+                                ws_mem.c.user_id == user_id,
+                            )
+                        )
+                    ).first()
+                )
+                assert saved is not None
+                return saved
+
+            return self._run_write_tx(_tx)
 
     def get_workspace_membership(self, workspace_id: str, user_id: str) -> dict[str, Any] | None:
         ws_mem = self.tables["workspace_memberships"]
@@ -774,25 +942,51 @@ class IdentityStore:
                 return [dict(r._mapping) for r in rows]
 
     def resolve_user_workspace_bundle(self, user_id: str, workspace_id: str) -> dict[str, Any]:
-        """Atomically fetch user, workspace, parent organization, and both membership records."""
+        """Atomically fetch user, workspace, parent organization, and both membership records in one snapshot."""
+        users = self.tables["users"]
+        workspaces = self.tables["workspaces"]
+        orgs = self.tables["organizations"]
+        org_mem = self.tables["organization_memberships"]
+        ws_mem = self.tables["workspace_memberships"]
         with self._lock:
-            user = self.get_user(user_id)
-            workspace = self.get_workspace(workspace_id)
-            org = self.get_organization(workspace["org_id"]) if workspace else None
-            org_membership = (
-                self.get_org_membership(workspace["org_id"], user_id)
-                if workspace is not None
-                else None
-            )
-            ws_membership = (
-                self.get_workspace_membership(workspace_id, user_id)
-                if workspace is not None
-                else None
-            )
-            return {
-                "user": user,
-                "organization": org,
-                "workspace": workspace,
-                "org_membership": org_membership,
-                "ws_membership": ws_membership,
-            }
+            with self.engine.connect() as conn:
+                if getattr(conn.dialect, "name", "") == "postgresql":
+                    conn = conn.execution_options(isolation_level="REPEATABLE READ")
+                with conn.begin():
+                    user = _row_dict(conn.execute(select(users).where(users.c.user_id == user_id)).first())
+                    workspace = _row_dict(
+                        conn.execute(select(workspaces).where(workspaces.c.workspace_id == workspace_id)).first()
+                    )
+                    if workspace is None:
+                        return {
+                            "user": user,
+                            "organization": None,
+                            "workspace": None,
+                            "org_membership": None,
+                            "ws_membership": None,
+                        }
+                    org_id = workspace["org_id"]
+                    org = _row_dict(conn.execute(select(orgs).where(orgs.c.org_id == org_id)).first())
+                    org_membership = _row_dict(
+                        conn.execute(
+                            select(org_mem).where(and_(org_mem.c.org_id == org_id, org_mem.c.user_id == user_id))
+                        ).first()
+                    )
+                    ws_membership = _row_dict(
+                        conn.execute(
+                            select(ws_mem).where(
+                                and_(
+                                    ws_mem.c.org_id == org_id,
+                                    ws_mem.c.workspace_id == workspace_id,
+                                    ws_mem.c.user_id == user_id,
+                                )
+                            )
+                        ).first()
+                    )
+                    return {
+                        "user": user,
+                        "organization": org,
+                        "workspace": workspace,
+                        "org_membership": org_membership,
+                        "ws_membership": ws_membership,
+                    }

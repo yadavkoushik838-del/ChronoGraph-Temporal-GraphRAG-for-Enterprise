@@ -31,7 +31,7 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         end_date: str | None = Query(default=None),
         as_of: str | None = Query(default=None),
         limit: int = Query(default=120, ge=1, le=500),
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_GRAPH_READ)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_GRAPH_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
     ) -> dict[str, Any]:
         e_types = [x.strip() for x in entity_types.split(",") if x.strip()] if entity_types else None
@@ -45,6 +45,7 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
                 end_date=end_date,
                 limit=limit,
                 as_of=as_of,
+                tenant_context=ctx,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -62,7 +63,7 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         as_of: str | None = Query(default=None),
         hops: int = Query(default=1, ge=1, le=3),
         limit: int = Query(default=40, ge=1, le=200),
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_GRAPH_READ)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_GRAPH_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
     ) -> dict[str, Any]:
         try:
@@ -73,6 +74,7 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
                 end_date=end_date,
                 as_of=as_of,
                 hops=hops,
+                tenant_context=ctx,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -91,7 +93,7 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         source_type: str | None = Query(default=None),
         search: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_TIMELINE_READ)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_TIMELINE_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
     ) -> dict[str, Any]:
         try:
@@ -105,6 +107,7 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
                 source_type=source_type,
                 search=search,
                 limit=limit,
+                tenant_context=ctx,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -122,7 +125,7 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         end_date: str | None = Query(default=None),
         as_of: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_SOURCES_READ)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_SOURCES_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
     ) -> dict[str, Any]:
         try:
@@ -133,6 +136,7 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
                 end_date=end_date,
                 as_of=as_of,
                 limit=limit,
+                tenant_context=ctx,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -141,21 +145,21 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
     @r.get("/sources/{source_id}")
     def get_source(
         source_id: str,
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_SOURCES_READ)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_SOURCES_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
     ) -> dict[str, Any]:
-        record = graph_store.get_source_by_id(source_id)
+        record = graph_store.get_source_by_id(source_id, tenant_context=ctx)
         if not record:
             raise HTTPException(status_code=404, detail=f"Source record {source_id!r} not found.")
         return record
 
     @r.get("/analytics")
     def get_analytics(
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_ANALYTICS_READ)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_ANALYTICS_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
     ) -> dict[str, Any]:
-        analytics = graph_store.get_analytics()
+        analytics = graph_store.get_analytics(tenant_context=ctx)
         neo4j_status = graph_store.check_health(attempt_reconnect=False)
         ollama_status = ollama_manager.check_health()
         return {

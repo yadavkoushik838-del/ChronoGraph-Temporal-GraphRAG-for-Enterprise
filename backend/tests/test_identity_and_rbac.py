@@ -802,6 +802,7 @@ def test_tenant_context_propagation_background_jobs_legacy_key_and_prod_dev_bypa
     orig_key = settings.chronograph_api_key
     orig_pw = settings.neo4j_password
     orig_storage = settings.storage_dir
+    orig_db = settings.identity_database_url
     settings.storage_dir = str(tmp_path)
     try:
         # AUTH_MODE=dev_bypass rejected cleanly in production
@@ -813,10 +814,18 @@ def test_tenant_context_propagation_background_jobs_legacy_key_and_prod_dev_bypa
         with pytest.raises(RuntimeError, match="dev_bypass is strictly prohibited"):
             validate_runtime_security()
 
-        # Legacy static key works ONLY on default-workspace and never impersonates a user
+        # Implicit SQLite fallback rejected cleanly in production
         settings.auth_mode = "legacy_api_key"
+        with pytest.raises(RuntimeError, match="implicit SQLite fallback is prohibited"):
+            create_app()
+
+        # Legacy static key works ONLY on default-workspace and never impersonates a user;
+        # build SQLite identity store under explicit test env, then validate production mode
+        settings.app_env = "test"
         app = create_app()
         with TestClient(app) as client:
+            settings.app_env = "production"
+            settings.identity_database_url = "postgresql+psycopg://chronograph:testpass@localhost:5432/chronograph"
             istore: IdentityStore = app.state.services.identity_store
             other_ws = istore.create_workspace(org_id="default-org", slug="ws-secondary", name="Secondary")
 
@@ -859,6 +868,7 @@ def test_tenant_context_propagation_background_jobs_legacy_key_and_prod_dev_bypa
         settings.chronograph_api_key = orig_key
         settings.neo4j_password = orig_pw
         settings.storage_dir = orig_storage
+        settings.identity_database_url = orig_db
 
 
 # ---------------------------------------------------------------------------
@@ -866,12 +876,13 @@ def test_tenant_context_propagation_background_jobs_legacy_key_and_prod_dev_bypa
 # ---------------------------------------------------------------------------
 
 
-def test_non_default_workspace_data_plane_routes_and_services_fail_closed(tmp_path):
+def test_non_default_workspace_data_plane_routes_and_services_fail_closed(tmp_path, monkeypatch):
     from app.models import QueryRequest, SummarizeRequest
     from app.services.ingestion_service import ingest_records_batch
     from app.services.investigation_service import run_query, stream_query
     from app.summarization.summarizer import summarize_graph_scope
 
+    monkeypatch.setattr(settings, "multi_tenant_data_plane_enabled", False)
     priv, jwk = _generate_rsa_keypair()
     issuer = "https://idp.chronograph.local/realms/chronograph"
     client, services, _ = _make_isolated_oidc_client(
@@ -1276,6 +1287,7 @@ def test_auth_mode_enforcement_https_discovery_and_oidc_health_metrics(tmp_path)
     orig_jwks = settings.oidc_jwks_url
     orig_pw = settings.neo4j_password
     orig_storage = settings.storage_dir
+    orig_db = settings.identity_database_url
     legacy_test_key = "testkey-" + ("z" * 12)
     try:
         # 1. Production security rejects non-HTTPS OIDC issuer/jwks and mismatched AUTH_MODE=oidc config
@@ -1343,6 +1355,7 @@ def test_auth_mode_enforcement_https_discovery_and_oidc_health_metrics(tmp_path)
             settings.app_env = "production"
             settings.auth_mode = "oidc"
             settings.chronograph_api_key = legacy_test_key
+            settings.identity_database_url = "postgresql+psycopg://chronograph:testpass@localhost:5432/chronograph"
             # Without OIDC_ISSUER_URL configured in AUTH_MODE=oidc production, fail closed 503
             assert client.get("/api/workspaces/default-workspace/graph").status_code == 503
 
@@ -1431,3 +1444,4 @@ def test_auth_mode_enforcement_https_discovery_and_oidc_health_metrics(tmp_path)
         settings.oidc_jwks_url = orig_jwks
         settings.neo4j_password = orig_pw
         settings.storage_dir = orig_storage
+        settings.identity_database_url = orig_db

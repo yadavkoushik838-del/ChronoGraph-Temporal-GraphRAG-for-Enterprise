@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import threading
 import time
+import warnings
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -239,13 +240,30 @@ def require_api_key(
     x_api_key: str | None = Header(default=None),
     authorization: str | None = Header(default=None),
 ) -> None:
-    """Compatibility authentication guard delegating to unified request authentication when services exist."""
+    """Deprecated compatibility guard; prefer RBAC route dependencies backed by authenticate_request."""
+    warnings.warn(
+        "require_api_key is deprecated; use require_permission, require_platform_permission, or require_org_permission.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     reject_forged_client_headers(request)
     services = getattr(getattr(request, "app", None), "state", None)
     service_container = getattr(services, "services", None) if services is not None else None
     if service_container is not None:
         authenticate_request(request, service_container)
         return
+
+    mode = (settings.auth_mode or "legacy_api_key").strip().lower()
+    if mode == "oidc":
+        raise HTTPException(
+            status_code=503,
+            detail="OIDC authentication requires initialized application services.",
+        )
+    if mode == "hybrid" and not settings.legacy_api_key_migration:
+        raise HTTPException(
+            status_code=503,
+            detail="Legacy API key fallback is disabled and OIDC services are unavailable.",
+        )
 
     configured = settings.chronograph_api_key.strip()
     if not configured:

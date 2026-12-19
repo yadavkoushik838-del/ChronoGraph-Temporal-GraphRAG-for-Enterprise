@@ -9,7 +9,15 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 from app.config import settings
-from app.auth import TenantContext, enforce_default_workspace_data_plane, get_current_tenant_context, tenant_context_scope
+from app.auth import (
+    ROLE_WS_ADMIN,
+    RBACService,
+    TenantContext,
+    enforce_default_workspace_data_plane,
+    get_current_tenant_context,
+    resolve_tenant_scope,
+    tenant_context_scope,
+)
 from app.extraction.extractor import extract_structured_record
 from app.extraction.ollama_client import OllamaClientManager
 from app.ingestion.pipeline import IngestionPipeline
@@ -45,6 +53,20 @@ class _SourceLockRegistry:
 _SOURCE_LOCKS = _SourceLockRegistry()
 
 
+def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Keep kwargs accepted by `fn` (or all kwargs if `fn` takes `**kwargs`)."""
+    try:
+        sig = inspect.signature(fn)
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if not accepts_var_kw:
+            return {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (ValueError, TypeError):
+        pass
+    return dict(kwargs)
+
+
 def _stage_pending(
     graph_store: Any,
     records: list[dict[str, Any]],
@@ -52,16 +74,21 @@ def _stage_pending(
     run_id: str,
     dataset_name: str,
     allow_overwrite: bool,
+    tenant_context: TenantContext | None = None,
 ) -> None:
     fn = getattr(graph_store, "stage_pending_records", None)
     if callable(fn) and records:
-        fn(
-            records,
-            run_id=run_id,
-            dataset_name=dataset_name,
-            runtime_id=RUNTIME_INSTANCE_ID,
-            allow_overwrite=allow_overwrite,
+        kwargs = _filter_supported_kwargs(
+            fn,
+            {
+                "run_id": run_id,
+                "dataset_name": dataset_name,
+                "runtime_id": RUNTIME_INSTANCE_ID,
+                "allow_overwrite": allow_overwrite,
+                "tenant_context": tenant_context,
+            },
         )
+        fn(records, **kwargs)
 
 
 def _begin_record(
@@ -72,18 +99,23 @@ def _begin_record(
     dataset_name: str,
     allow_overwrite: bool,
     allow_content_updates: bool,
+    tenant_context: TenantContext | None = None,
 ) -> tuple[bool, bool]:
     fn = getattr(graph_store, "begin_record_ingestion", None)
     if not callable(fn):
         return True, allow_overwrite
-    should_process, is_update, _state = fn(
-        record,
-        run_id=run_id,
-        dataset_name=dataset_name,
-        runtime_id=RUNTIME_INSTANCE_ID,
-        allow_overwrite=allow_overwrite,
-        allow_content_updates=allow_content_updates,
+    kwargs = _filter_supported_kwargs(
+        fn,
+        {
+            "run_id": run_id,
+            "dataset_name": dataset_name,
+            "runtime_id": RUNTIME_INSTANCE_ID,
+            "allow_overwrite": allow_overwrite,
+            "allow_content_updates": allow_content_updates,
+            "tenant_context": tenant_context,
+        },
     )
+    should_process, is_update, _state = fn(record, **kwargs)
     return bool(should_process), bool(is_update)
 
 
@@ -94,20 +126,25 @@ def _mark_failed(
     run_id: str,
     dataset_name: str,
     error: str,
+    tenant_context: TenantContext | None = None,
 ) -> None:
     fn = getattr(graph_store, "mark_record_failed", None)
     if not callable(fn):
         return
     try:
-        fn(
-            str(record.get("id") or ""),
-            content_hash=str(record.get("content_hash") or ""),
-            run_id=run_id,
-            dataset_name=dataset_name,
-            error=error,
-            payload=record,
-            runtime_id=RUNTIME_INSTANCE_ID,
+        kwargs = _filter_supported_kwargs(
+            fn,
+            {
+                "content_hash": str(record.get("content_hash") or ""),
+                "run_id": run_id,
+                "dataset_name": dataset_name,
+                "error": error,
+                "payload": record,
+                "runtime_id": RUNTIME_INSTANCE_ID,
+                "tenant_context": tenant_context,
+            },
         )
+        fn(str(record.get("id") or ""), **kwargs)
     except Exception as state_exc:
         logger.warning(
             "Unable to persist failed ingestion state for %s: %s",
@@ -155,6 +192,11 @@ def persist_normalized_records(
     updated_set = updated_record_ids or set()
     ctx = tenant_context or get_current_tenant_context()
     enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
+    eff_org, eff_ws = resolve_tenant_scope(
+        tenant_context=ctx,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+    )
     index_lookup = record_indices or {}
     stored_neo4j = 0
     entities_count = 0
@@ -167,171 +209,182 @@ def persist_normalized_records(
     failed_records: list[dict[str, Any]] = []
     processing_errors: list[dict[str, Any]] = []
 
-    _stage_pending(
-        graph_store,
-        normalized_records,
-        run_id=run_id,
-        dataset_name=dataset_name,
-        allow_overwrite=allow_overwrite,
-    )
+    with tenant_context_scope(ctx):
+        _stage_pending(
+            graph_store,
+            normalized_records,
+            run_id=run_id,
+            dataset_name=dataset_name,
+            allow_overwrite=allow_overwrite,
+            tenant_context=ctx,
+        )
 
-    effective_allow_updates = allow_content_updates or bool(updated_set)
-    for pos, record_dict in enumerate(normalized_records):
-        rid = str(record_dict.get("id") or "")
-        orig_index = index_lookup.get(rid, pos)
+        effective_allow_updates = allow_content_updates or bool(updated_set)
+        for pos, record_dict in enumerate(normalized_records):
+            rid = str(record_dict.get("id") or "")
+            orig_index = index_lookup.get(rid, pos)
 
-        with _SOURCE_LOCKS.lock(rid):
-            try:
-                should_process, state_is_update = _begin_record(
-                    graph_store,
-                    record_dict,
-                    run_id=run_id,
-                    dataset_name=dataset_name,
-                    allow_overwrite=allow_overwrite,
-                    allow_content_updates=effective_allow_updates,
-                )
-            except Exception as exc:
-                msg = f"state_transition_error: {exc}"
-                _mark_failed(
-                    graph_store,
-                    record_dict,
-                    run_id=run_id,
-                    dataset_name=dataset_name,
-                    error=msg,
-                )
-                failed_records.append(
-                    {
-                        "index": orig_index,
-                        "record_id": rid,
-                        "record": record_dict,
-                        "stage": "state_transition",
-                        "reason": str(exc),
-                    }
-                )
-                processing_errors.append(
-                    {"index": orig_index, "record_id": rid, "reason": msg}
-                )
-                continue
+            with _SOURCE_LOCKS.lock(f"{eff_org}::{eff_ws}::{rid}"):
+                try:
+                    should_process, state_is_update = _begin_record(
+                        graph_store,
+                        record_dict,
+                        run_id=run_id,
+                        dataset_name=dataset_name,
+                        allow_overwrite=allow_overwrite,
+                        allow_content_updates=effective_allow_updates,
+                        tenant_context=ctx,
+                    )
+                except Exception as exc:
+                    msg = f"state_transition_error: {exc}"
+                    _mark_failed(
+                        graph_store,
+                        record_dict,
+                        run_id=run_id,
+                        dataset_name=dataset_name,
+                        error=msg,
+                        tenant_context=ctx,
+                    )
+                    failed_records.append(
+                        {
+                            "index": orig_index,
+                            "record_id": rid,
+                            "record": record_dict,
+                            "stage": "state_transition",
+                            "reason": str(exc),
+                        }
+                    )
+                    processing_errors.append(
+                        {"index": orig_index, "record_id": rid, "reason": msg}
+                    )
+                    continue
 
-            if not should_process:
-                concurrent_duplicates += 1
-                continue
+                if not should_process:
+                    concurrent_duplicates += 1
+                    continue
 
-            is_update = allow_overwrite or state_is_update or (rid in updated_set)
+                is_update = allow_overwrite or state_is_update or (rid in updated_set)
 
-            try:
-                extraction = extract_structured_record(
-                    record_dict,
-                    mode=extraction_mode,
-                    ollama_manager=ollama_manager,
-                )
-            except Exception as exc:
-                msg = f"extraction_error: {redact_secrets(str(exc))}"
-                _mark_failed(
-                    graph_store,
-                    record_dict,
-                    run_id=run_id,
-                    dataset_name=dataset_name,
-                    error=msg,
-                )
-                logger.warning(
-                    "Record extraction failed source_id=%s stage=extraction error_type=%s",
-                    rid,
-                    type(exc).__name__,
-                    extra={
-                        "event": "ingestion.record.failed",
-                        "context": {"run_id": run_id, "source_id": rid, "stage": "extraction", "error_type": type(exc).__name__},
-                    },
-                )
-                failed_records.append(
-                    {
-                        "index": orig_index,
-                        "record_id": rid,
-                        "record": record_dict,
-                        "stage": "extraction",
-                        "reason": str(exc),
-                    }
-                )
-                processing_errors.append(
-                    {"index": orig_index, "record_id": rid, "reason": msg}
-                )
-                continue
+                try:
+                    extraction = extract_structured_record(
+                        record_dict,
+                        mode=extraction_mode,
+                        ollama_manager=ollama_manager,
+                    )
+                except Exception as exc:
+                    msg = f"extraction_error: {redact_secrets(str(exc))}"
+                    _mark_failed(
+                        graph_store,
+                        record_dict,
+                        run_id=run_id,
+                        dataset_name=dataset_name,
+                        error=msg,
+                        tenant_context=ctx,
+                    )
+                    logger.warning(
+                        "Record extraction failed source_id=%s stage=extraction error_type=%s",
+                        rid,
+                        type(exc).__name__,
+                        extra={
+                            "event": "ingestion.record.failed",
+                            "context": {"run_id": run_id, "source_id": rid, "stage": "extraction", "error_type": type(exc).__name__},
+                        },
+                    )
+                    failed_records.append(
+                        {
+                            "index": orig_index,
+                            "record_id": rid,
+                            "record": record_dict,
+                            "stage": "extraction",
+                            "reason": str(exc),
+                        }
+                    )
+                    processing_errors.append(
+                        {"index": orig_index, "record_id": rid, "reason": msg}
+                    )
+                    continue
 
-            try:
-                persisted_neo4j = _call_write_extraction(
-                    graph_store,
-                    extraction,
-                    source_record=record_dict,
-                    replace_source_edges=is_update,
-                    mark_completed=True,
-                )
-            except Exception as exc:
-                msg = f"graph_persistence_error: {redact_secrets(str(exc))}"
-                _mark_failed(
-                    graph_store,
-                    record_dict,
-                    run_id=run_id,
-                    dataset_name=dataset_name,
-                    error=msg,
-                )
-                logger.warning(
-                    "Record persistence failed source_id=%s stage=graph_persistence error_type=%s",
-                    rid,
-                    type(exc).__name__,
-                    extra={
-                        "event": "ingestion.record.failed",
-                        "context": {"run_id": run_id, "source_id": rid, "stage": "graph_persistence", "error_type": type(exc).__name__},
-                    },
-                )
-                failed_records.append(
-                    {
-                        "index": orig_index,
-                        "record_id": rid,
-                        "record": record_dict,
-                        "stage": "graph_persistence",
-                        "reason": str(exc),
-                    }
-                )
-                processing_errors.append(
-                    {"index": orig_index, "record_id": rid, "reason": msg}
-                )
-                continue
+                try:
+                    persisted_neo4j = _call_write_extraction(
+                        graph_store,
+                        extraction,
+                        source_record=record_dict,
+                        replace_source_edges=is_update,
+                        mark_completed=True,
+                        tenant_context=ctx,
+                    )
+                except Exception as exc:
+                    msg = f"graph_persistence_error: {redact_secrets(str(exc))}"
+                    _mark_failed(
+                        graph_store,
+                        record_dict,
+                        run_id=run_id,
+                        dataset_name=dataset_name,
+                        error=msg,
+                        tenant_context=ctx,
+                    )
+                    logger.warning(
+                        "Record persistence failed source_id=%s stage=graph_persistence error_type=%s",
+                        rid,
+                        type(exc).__name__,
+                        extra={
+                            "event": "ingestion.record.failed",
+                            "context": {"run_id": run_id, "source_id": rid, "stage": "graph_persistence", "error_type": type(exc).__name__},
+                        },
+                    )
+                    failed_records.append(
+                        {
+                            "index": orig_index,
+                            "record_id": rid,
+                            "record": record_dict,
+                            "stage": "graph_persistence",
+                            "reason": str(exc),
+                        }
+                    )
+                    processing_errors.append(
+                        {"index": orig_index, "record_id": rid, "reason": msg}
+                    )
+                    continue
 
-            modes_used.add(extraction.extraction_mode)
-            entities_count += len(extraction.entities)
-            relationships_count += len(extraction.relationships)
-            if persisted_neo4j:
-                stored_neo4j += 1
-            succeeded_ids.append(rid)
-            if is_update:
-                succeeded_updates += 1
+                modes_used.add(extraction.extraction_mode)
+                entities_count += len(extraction.entities)
+                relationships_count += len(extraction.relationships)
+                if persisted_neo4j:
+                    stored_neo4j += 1
+                succeeded_ids.append(rid)
+                if is_update:
+                    succeeded_updates += 1
 
-    final_valid = len(succeeded_ids)
-    final_updated = succeeded_updates if normalized_records else records_updated
-    final_duplicates = records_duplicates + concurrent_duplicates
-    final_failed = records_failed + len(failed_records)
+        final_valid = len(succeeded_ids)
+        final_updated = succeeded_updates if normalized_records else records_updated
+        final_duplicates = records_duplicates + concurrent_duplicates
+        final_failed = records_failed + len(failed_records)
 
-    resolved_mode = (
-        ", ".join(sorted(modes_used))
-        if modes_used
-        else (extraction_mode or settings.extraction_mode)
-    )
-    run_summary = {
-        "run_id": run_id,
-        "dataset_name": dataset_name,
-        "records_received": records_received,
-        "records_valid": final_valid,
-        "records_updated": final_updated,
-        "records_duplicates": final_duplicates,
-        "records_failed": final_failed,
-        "entities_extracted": entities_count,
-        "relationships_extracted": relationships_count,
-        "extraction_mode": resolved_mode,
-        "started_at": started_at,
-        "completed_at": completed_at,
-        "neo4j_persisted": graph_store.available,
-    }
-    graph_store.record_ingestion_run(run_summary)
+        resolved_mode = (
+            ", ".join(sorted(modes_used))
+            if modes_used
+            else (extraction_mode or settings.extraction_mode)
+        )
+        run_summary = {
+            "run_id": run_id,
+            "dataset_name": dataset_name,
+            "records_received": records_received,
+            "records_valid": final_valid,
+            "records_updated": final_updated,
+            "records_duplicates": final_duplicates,
+            "records_failed": final_failed,
+            "entities_extracted": entities_count,
+            "relationships_extracted": relationships_count,
+            "extraction_mode": resolved_mode,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "neo4j_persisted": bool(getattr(graph_store, "available", False)),
+        }
+        run_kwargs = _filter_supported_kwargs(
+            graph_store.record_ingestion_run,
+            {"tenant_context": ctx},
+        )
+        graph_store.record_ingestion_run(run_summary, **run_kwargs)
 
     return {
         "stored_in_neo4j": stored_neo4j,
@@ -366,11 +419,19 @@ def ingest_records_batch(
     with tenant_context_scope(ctx):
         started_perf = time.monotonic()
         if hasattr(graph_store, "get_seen_id_hashes"):
-            seen_id_hashes = graph_store.get_seen_id_hashes()
+            seen_kwargs = _filter_supported_kwargs(
+                graph_store.get_seen_id_hashes,
+                {"tenant_context": ctx},
+            )
+            seen_id_hashes = graph_store.get_seen_id_hashes(**seen_kwargs)
             seen_ids = set(seen_id_hashes.keys())
             seen_hashes = {h for h in seen_id_hashes.values() if h}
         else:
-            seen_ids, seen_hashes = graph_store.get_seen_keys()
+            seen_keys_kwargs = _filter_supported_kwargs(
+                graph_store.get_seen_keys,
+                {"tenant_context": ctx},
+            )
+            seen_ids, seen_hashes = graph_store.get_seen_keys(**seen_keys_kwargs)
             seen_id_hashes = {}
 
         pipeline = IngestionPipeline(
@@ -409,6 +470,7 @@ def ingest_records_batch(
             allow_overwrite=allow_overwrite,
             allow_content_updates=allow_content_updates,
             record_indices=record_indices,
+            tenant_context=ctx,
         )
 
         combined_errors = [e.model_dump() for e in batch.errors] + persisted["processing_errors"]
@@ -492,7 +554,7 @@ def recover_incomplete_ingestions(
     max_attempts: int = DEFAULT_RECOVERY_MAX_ATTEMPTS,
     extraction_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Recover interrupted ('pending' or stale 'processing') and retryable 'failed' records."""
+    """Recover interrupted ('pending' or stale 'processing') and retryable 'failed' records per tenant."""
     list_fn = getattr(graph_store, "list_incomplete_ingestion_states", None)
     if not callable(list_fn):
         return {
@@ -502,11 +564,18 @@ def recover_incomplete_ingestions(
             "skipped_duplicates": 0,
         }
 
-    candidates = list_fn(
-        exclude_runtime_id=RUNTIME_INSTANCE_ID,
-        include_failed=include_failed,
-        max_attempts=max_attempts,
-    )
+    list_kwargs: dict[str, Any] = {
+        "exclude_runtime_id": RUNTIME_INSTANCE_ID,
+        "include_failed": include_failed,
+        "max_attempts": max_attempts,
+    }
+    try:
+        if "all_tenants" in inspect.signature(list_fn).parameters:
+            list_kwargs["all_tenants"] = True
+    except (ValueError, TypeError):
+        pass
+
+    candidates = list_fn(**list_kwargs)
     if not candidates:
         return {
             "recovered_attempted": 0,
@@ -515,8 +584,16 @@ def recover_incomplete_ingestions(
             "skipped_duplicates": 0,
         }
 
-    records_to_recover = [dict(st["payload"]) for st in candidates if isinstance(st.get("payload"), dict)]
-    if not records_to_recover:
+    by_tenant: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for st in candidates:
+        payload = st.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        t_org = str(st.get("org_id") or settings.default_org_id or "default-org").strip()
+        t_ws = str(st.get("workspace_id") or settings.default_workspace_id or "default-workspace").strip()
+        by_tenant.setdefault((t_org, t_ws), []).append(dict(payload))
+
+    if not by_tenant:
         return {
             "recovered_attempted": 0,
             "recovered_succeeded": 0,
@@ -524,23 +601,47 @@ def recover_incomplete_ingestions(
             "skipped_duplicates": 0,
         }
 
-    res = persist_normalized_records(
-        records_to_recover,
-        graph_store=graph_store,
-        ollama_manager=ollama_manager,
-        run_id=f"recovery-{uuid.uuid4().hex[:10]}",
-        dataset_name="crash_recovery",
-        records_received=len(records_to_recover),
-        records_valid=len(records_to_recover),
-        extraction_mode=extraction_mode,
-        allow_content_updates=True,
-    )
+    total_attempted = 0
+    total_succeeded = 0
+    total_failed = 0
+    total_dups = 0
+    all_errors: list[dict[str, Any]] = []
+    cid = get_correlation_id() or f"recovery-{uuid.uuid4().hex[:8]}"
+
+    for (t_org, t_ws), recs in by_tenant.items():
+        recovery_ctx = RBACService.build_tenant_context(
+            org_id=t_org,
+            workspace_id=t_ws,
+            principal_id="system:recovery",
+            principal_type="service_account",
+            org_role=None,
+            ws_role=ROLE_WS_ADMIN,
+            correlation_id=cid,
+        )
+        total_attempted += len(recs)
+        res = persist_normalized_records(
+            recs,
+            graph_store=graph_store,
+            ollama_manager=ollama_manager,
+            run_id=f"recovery-{uuid.uuid4().hex[:10]}",
+            dataset_name="crash_recovery",
+            records_received=len(recs),
+            records_valid=len(recs),
+            extraction_mode=extraction_mode,
+            allow_content_updates=True,
+            tenant_context=recovery_ctx,
+        )
+        total_succeeded += res["records_valid"]
+        total_failed += res["records_failed"]
+        total_dups += res["records_duplicates"]
+        all_errors.extend(res["processing_errors"])
+
     return {
-        "recovered_attempted": len(records_to_recover),
-        "recovered_succeeded": res["records_valid"],
-        "recovered_failed": res["records_failed"],
-        "skipped_duplicates": res["records_duplicates"],
-        "errors": res["processing_errors"],
+        "recovered_attempted": total_attempted,
+        "recovered_succeeded": total_succeeded,
+        "recovered_failed": total_failed,
+        "skipped_duplicates": total_dups,
+        "errors": all_errors,
     }
 
 
@@ -551,20 +652,16 @@ def _call_write_extraction(
     source_record: dict[str, Any] | None = None,
     replace_source_edges: bool = False,
     mark_completed: bool = True,
+    tenant_context: TenantContext | None = None,
 ) -> bool:
     fn = graph_store.write_extraction
-    kwargs: dict[str, Any] = {
-        "source_record": source_record,
-        "replace_source_edges": replace_source_edges,
-        "mark_completed": mark_completed,
-    }
-    try:
-        sig = inspect.signature(fn)
-        accepts_var_kw = any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-        if not accepts_var_kw:
-            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
-    except (ValueError, TypeError):
-        pass
+    kwargs = _filter_supported_kwargs(
+        fn,
+        {
+            "source_record": source_record,
+            "replace_source_edges": replace_source_edges,
+            "mark_completed": mark_completed,
+            "tenant_context": tenant_context,
+        },
+    )
     return bool(fn(extraction, **kwargs))

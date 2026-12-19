@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
-from app.api.deps import get_graph_store, get_metrics, get_ollama_manager, require_permission
+from app.api.deps import get_graph_store, get_metrics, get_ollama_manager, get_services, require_permission
 from app.auth import PERM_WS_INGESTION_HISTORY, PERM_WS_INGESTION_RUN, TenantContext
 from app.config import settings
 from app.extraction.ollama_client import OllamaClientManager
@@ -14,6 +14,7 @@ from app.ingestion.loader import load_all_sample_records, load_sample_records
 from app.models import IngestRecordsRequest, IngestResponse
 from app.observability import MetricsRegistry
 from app.security import rate_limiter
+from app.services.container import ServiceContainer
 from app.services.ingestion_service import ingest_records_batch
 
 
@@ -36,9 +37,15 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
         graph_store: GraphStore = Depends(get_graph_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
         metrics: MetricsRegistry = Depends(get_metrics),
+        services: ServiceContainer = Depends(get_services),
     ) -> IngestResponse:
         records = load_all_sample_records() if include_all else load_sample_records()
-        effective_mode = extraction_mode or settings.extraction_mode
+        ws_ext_mode = (
+            services.workspace_settings.get(tenant_context=ctx).get("extraction_mode")
+            if services.workspace_settings is not None
+            else settings.extraction_mode
+        )
+        effective_mode = extraction_mode or ws_ext_mode or settings.extraction_mode
         res = ingest_records_batch(
             raw_records=records,
             graph_store=graph_store,
@@ -120,10 +127,10 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
 
     @r.get("/ingest/history")
     def ingest_history(
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_INGESTION_HISTORY)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_INGESTION_HISTORY)),
         graph_store: GraphStore = Depends(get_graph_store),
     ) -> dict[str, Any]:
-        analytics = graph_store.get_analytics()
+        analytics = graph_store.get_analytics(tenant_context=ctx)
         return {"runs": analytics["recent_ingestions"]}
 
     return r

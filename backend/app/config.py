@@ -81,6 +81,7 @@ class Settings(BaseSettings):
     oidc_auto_provision_users: bool = Field(default=False)
     default_org_id: str = Field(default="default-org")
     default_workspace_id: str = Field(default="default-workspace")
+    multi_tenant_data_plane_enabled: bool = Field(default=True)
     legacy_api_key_migration: bool = Field(default=True)
     identity_database_url: str = Field(default="")
     rate_limit_requests_per_minute: int = Field(default=120, ge=10, le=5000)

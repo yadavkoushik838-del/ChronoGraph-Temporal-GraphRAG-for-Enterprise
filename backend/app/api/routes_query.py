@@ -13,7 +13,6 @@ from app.api.deps import (
 )
 from app.auth import (
     PERM_WS_INVESTIGATION_CREATE,
-    PERM_WS_INVESTIGATION_MANAGE_ALL,
     PERM_WS_INVESTIGATION_READ_SHARED,
     PERM_WS_QUERY_EXECUTE,
     PERM_WS_SUMMARIZE_EXECUTE,
@@ -80,26 +79,26 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
 
     @r.get("/conversations")
     def list_conversations(
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_READ_SHARED)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_READ_SHARED)),
         conversations: ConversationStore = Depends(get_conversation_store),
     ) -> dict[str, Any]:
-        return {"conversations": conversations.list_sessions()}
+        return {"conversations": conversations.list_sessions(tenant_context=ctx)}
 
     @r.post("/conversations")
     def create_conversation(
         title: str = "New Investigation",
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_CREATE)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_CREATE)),
         conversations: ConversationStore = Depends(get_conversation_store),
     ) -> dict[str, Any]:
-        return conversations.create_session(title=title)
+        return conversations.create_session(title=title, tenant_context=ctx)
 
     @r.get("/conversations/{session_id}")
     def get_conversation(
         session_id: str,
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_READ_SHARED)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_READ_SHARED)),
         conversations: ConversationStore = Depends(get_conversation_store),
     ) -> dict[str, Any]:
-        session = conversations.get_session(session_id)
+        session = conversations.get_session(session_id, tenant_context=ctx)
         if not session:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         return session
@@ -107,10 +106,10 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
     @r.delete("/conversations/{session_id}")
     def delete_conversation(
         session_id: str,
-        _ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_MANAGE_ALL)),
+        ctx: TenantContext = Depends(require_permission(PERM_WS_INVESTIGATION_CREATE)),
         conversations: ConversationStore = Depends(get_conversation_store),
     ) -> dict[str, Any]:
-        deleted = conversations.delete_session(session_id)
+        deleted = conversations.delete_session(session_id, tenant_context=ctx)
         if not deleted:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         return {"deleted": True, "session_id": session_id}

@@ -321,3 +321,118 @@ def test_live_neo4j_temporal_parity_point_in_time_and_multihop(tmp_path):
             )
         live_store.close()
         local_store.close()
+
+
+@pytest.mark.skipif(
+    not NEO4J_LIVE,
+    reason="Live Neo4j 5 Bolt endpoint is not reachable in this environment.",
+)
+def test_live_neo4j_multi_tenant_isolation_and_backfill(tmp_path):
+    import uuid
+    from app.auth import ROLE_WS_ADMIN, RBACService
+
+    uid = uuid.uuid4().hex[:8]
+    store = GraphStore(storage_dir=str(tmp_path / "live_mt"))
+    assert store.available is True
+    org_a, ws_a = f"org-live-a-{uid}", f"ws-live-a-{uid}"
+    org_b, ws_b = f"org-live-b-{uid}", f"ws-live-b-{uid}"
+    ctx_a = RBACService.build_tenant_context(
+        org_id=org_a,
+        workspace_id=ws_a,
+        principal_id="u-live-a",
+        principal_type="user",
+        ws_role=ROLE_WS_ADMIN,
+    )
+    ctx_b = RBACService.build_tenant_context(
+        org_id=org_b,
+        workspace_id=ws_b,
+        principal_id="u-live-b",
+        principal_type="user",
+        ws_role=ROLE_WS_ADMIN,
+    )
+    shared_sid = f"live-mt-shared-{uid}"
+    legacy_sid = f"live-legacy-{uid}"
+    tech_a = f"LiveTechAlpha{uid}"
+    tech_b = f"LiveTechBeta{uid}"
+
+    try:
+        store.ensure_schema()
+
+        rec_a = {
+            "id": shared_sid,
+            "source": "slack",
+            "source_name": "Slack",
+            "original_ref": shared_sid,
+            "synthetic": True,
+            "timestamp": "2023-06-01T10:00:00Z",
+            "text": f"Alice proposed adopting {tech_a} in alpha live workspace.",
+            "author": "Alice",
+            "content_hash": f"ha-{uid}",
+            "metadata": {},
+        }
+        rec_b = {
+            "id": shared_sid,
+            "source": "jira",
+            "source_name": "Jira",
+            "original_ref": shared_sid,
+            "synthetic": True,
+            "timestamp": "2024-02-01T10:00:00Z",
+            "text": f"Alice decided to adopt {tech_b} in beta live workspace.",
+            "author": "Alice",
+            "content_hash": f"hb-{uid}",
+            "metadata": {},
+        }
+        ext_a = extract_structured_record(rec_a, mode="heuristic")
+        ext_b = extract_structured_record(rec_b, mode="heuristic")
+        assert store.write_extraction(ext_a, source_record=rec_a, tenant_context=ctx_a) is True
+        assert store.write_extraction(ext_b, source_record=rec_b, tenant_context=ctx_b) is True
+
+        qt_a = store.query_temporal(entities=["Alice"], tenant_context=ctx_a)
+        qt_b = store.query_temporal(entities=["Alice"], tenant_context=ctx_b)
+        assert len(qt_a["evidence"]) == 1 and "alpha live workspace" in qt_a["evidence"][0]["text"]
+        assert "beta live workspace" not in str(qt_a)
+        assert len(qt_b["evidence"]) == 1 and "beta live workspace" in qt_b["evidence"][0]["text"]
+        assert "alpha live workspace" not in str(qt_b)
+
+        # Simulate pre-Phase 3.3 unpartitioned legacy nodes and run idempotent backfill
+        with store.driver.session() as session:
+            session.run(
+                """
+                CREATE (s:Source {id: $sid, type: 'slack', timestamp: datetime('2023-01-15T10:00:00Z'), timestamp_str: '2023-01-15T10:00:00Z', text: $txt, synthetic: true})
+                CREATE (e:Entity:Technology {canonical_key: $ckey, name: $tname, entity_type: 'Technology', confidence: 0.9})
+                CREATE (s)-[:MENTIONS {timestamp: datetime('2023-01-15T10:00:00Z')}]->(e)
+                """,
+                sid=legacy_sid,
+                txt=f"Legacy record mentioning {uid}.",
+                ckey=f"technology:legacy-{uid}",
+                tname=f"LegacyTech{uid}",
+            )
+
+        bf1 = store.migrate_default_workspace_graph()
+        assert bf1["sources_migrated"] >= 1
+        assert bf1["entities_migrated"] >= 1
+        assert store.get_source_by_id(legacy_sid) is not None
+        assert store.get_source_by_id(legacy_sid, tenant_context=ctx_a) is None
+
+        bf2 = store.migrate_default_workspace_graph()
+        assert all(v == 0 for v in bf2.values())
+    finally:
+        with store.driver.session() as session:
+            session.run(
+                "MATCH (s:Source) WHERE s.id IN $ids DETACH DELETE s",
+                ids=[shared_sid, legacy_sid],
+            )
+            session.run(
+                "MATCH (e:Entity) WHERE e.org_id IN $orgs OR e.canonical_key = $lkey DETACH DELETE e",
+                orgs=[org_a, org_b],
+                lkey=f"technology:legacy-{uid}",
+            )
+            session.run(
+                "MATCH (ts:Timestamp) WHERE ts.org_id IN $orgs DETACH DELETE ts",
+                orgs=[org_a, org_b],
+            )
+            session.run(
+                "MATCH ()-[r]->() WHERE r.org_id IN $orgs DELETE r",
+                orgs=[org_a, org_b],
+            )
+        store.close()

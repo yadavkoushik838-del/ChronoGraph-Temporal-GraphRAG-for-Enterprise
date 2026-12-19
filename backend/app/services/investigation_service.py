@@ -315,10 +315,12 @@ def build_health_report(
 def _resolve_effective_request(
     request: QueryRequest,
     conversations: ConversationStore,
+    *,
+    tenant_context: TenantContext | None = None,
 ) -> tuple[QueryRequest, list[ChatTurn]]:
     history = list(request.conversation_history)
     if request.session_id and not history:
-        existing_sess = conversations.get_session(request.session_id)
+        existing_sess = conversations.get_session(request.session_id, tenant_context=tenant_context)
         if existing_sess:
             history = [
                 ChatTurn(role=m["role"], content=m["content"])
@@ -337,8 +339,9 @@ def _record_investigation_turn(
     payload: dict[str, Any],
     evidence_count: int,
     synthesis_mode: str,
+    tenant_context: TenantContext | None = None,
 ) -> dict[str, Any]:
-    session = conversations.append_turn(session_id, question, payload)
+    session = conversations.append_turn(session_id, question, payload, tenant_context=tenant_context)
     graph_store.record_investigation(
         {
             "session_id": session["session_id"],
@@ -347,7 +350,8 @@ def _record_investigation_turn(
             "synthesis_mode": synthesis_mode,
             "graph_available": graph_store.available,
             "timestamp": session["updated_at"],
-        }
+        },
+        tenant_context=tenant_context,
     )
     return session
 
@@ -373,7 +377,11 @@ def run_query(
 
     with tenant_context_scope(ctx):
         try:
-            effective_request, history = _resolve_effective_request(request, conversations)
+            effective_request, history = _resolve_effective_request(
+                request,
+                conversations,
+                tenant_context=ctx,
+            )
             retrieval = retrieve_temporal_context(effective_request, graph_store)
             evidence_rows = retrieval["evidence"]
             subgraph = retrieval["subgraph"]
@@ -446,6 +454,7 @@ def run_query(
                     payload=response.model_dump(),
                     evidence_count=len(evidence_models),
                     synthesis_mode=mode_label,
+                    tenant_context=ctx,
                 )
                 response.session_id = session["session_id"]
             else:
@@ -500,13 +509,18 @@ def stream_query(
     if request.session_id is not None and not can_persist:
         raise PermissionError("Current role cannot modify or persist conversation sessions.")
 
-    effective_request, history = _resolve_effective_request(request, conversations)
-    retrieval = retrieve_temporal_context(effective_request, graph_store)
-    evidence_rows = retrieval["evidence"]
-    subgraph = retrieval["subgraph"]
-    query_plan = retrieval["query_plan"]
-    followups = suggest_follow_up_questions(request.question, evidence_rows)
-    cid = ctx.correlation_id if ctx else get_correlation_id()
+    with tenant_context_scope(ctx):
+        effective_request, history = _resolve_effective_request(
+            request,
+            conversations,
+            tenant_context=ctx,
+        )
+        retrieval = retrieve_temporal_context(effective_request, graph_store)
+        evidence_rows = retrieval["evidence"]
+        subgraph = retrieval["subgraph"]
+        query_plan = retrieval["query_plan"]
+        followups = suggest_follow_up_questions(request.question, evidence_rows)
+        cid = ctx.correlation_id if ctx else get_correlation_id()
 
     def event_generator():
         mode_label = "unknown"
@@ -557,6 +571,7 @@ def stream_query(
                         },
                         evidence_count=len(evidence_rows),
                         synthesis_mode=final_payload["synthesis_mode"],
+                        tenant_context=ctx,
                     )
                     final_payload["session_id"] = session["session_id"]
                 else:

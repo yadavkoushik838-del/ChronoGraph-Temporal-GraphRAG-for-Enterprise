@@ -231,16 +231,23 @@ class JWKSCache:
             raise OIDCConfigurationError("JWKS response contained no signing keys.")
 
         parsed_keys: dict[str, PyJWK] = {}
+        allowed_ktys = {"RSA", "EC", "OKP"}
         for jwk_dict in keys_list:
             if not isinstance(jwk_dict, dict):
                 continue
             use = jwk_dict.get("use")
             if use and use != "sig":
                 continue
+            kty = str(jwk_dict.get("kty") or "").strip().upper()
+            if kty not in allowed_ktys:
+                continue
             kid = jwk_dict.get("kid")
             if not isinstance(kid, str) or not kid.strip():
                 continue
-            parsed_keys[kid.strip()] = PyJWK.from_dict(jwk_dict)
+            try:
+                parsed_keys[kid.strip()] = PyJWK.from_dict(jwk_dict)
+            except (jwt.exceptions.PyJWKError, jwt.exceptions.InvalidKeyError, TypeError, ValueError):
+                continue
 
         if not parsed_keys:
             raise OIDCConfigurationError("JWKS response contained zero usable signing keys with 'kid'.")
@@ -373,6 +380,20 @@ class OIDCAuthenticator:
         if cfg.require_iat:
             required_claims.append("iat")
 
+        expected_kty = (
+            "RSA"
+            if alg.startswith(("RS", "PS"))
+            else ("EC" if alg.startswith("ES") else ("OKP" if alg == "EdDSA" else None))
+        )
+        signing_kty = str(getattr(signing_key, "key_type", "") or "").strip().upper()
+        if not expected_kty or signing_kty != expected_kty:
+            raise OIDCAuthError("JWT header algorithm does not match JWK key type.")
+        jwk_data = getattr(signing_key, "_jwk_data", None)
+        if isinstance(jwk_data, dict):
+            jwk_alg = jwk_data.get("alg")
+            if isinstance(jwk_alg, str) and jwk_alg.strip() and jwk_alg.strip() != alg:
+                raise OIDCAuthError("JWT header algorithm does not match JWK 'alg'.")
+
         try:
             verified = jwt.decode(
                 raw_token,
@@ -390,7 +411,13 @@ class OIDCAuthenticator:
                     "verify_iss": True,
                 },
             )
-        except InvalidTokenError as exc:
+        except (
+            InvalidTokenError,
+            jwt.exceptions.InvalidKeyError,
+            jwt.exceptions.PyJWKError,
+            TypeError,
+            ValueError,
+        ) as exc:
             raise OIDCAuthError(f"JWT validation failed: {type(exc).__name__}") from exc
 
         sub = verified.get(cfg.subject_claim)

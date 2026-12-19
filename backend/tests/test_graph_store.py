@@ -283,7 +283,9 @@ def test_neo4j_get_node_neighborhood_returns_neighbors(tmp_path):
                 )
             if "MATCH (s:Source)-[:MENTIONS]->(e:Entity" in query:
                 return _FakeResult([{"source_id": "slack-002", "source_type": "slack", "source_name": "Slack", "original_ref": "slack-002", "timestamp": "2023-03-04T09:30:00Z", "text": "Bob proposed evaluating GCP.", "author": "Bob", "team": None}])
-            if "WHERE e.canonical_key IN $neighbor_ids" in query:
+            if "WHERE e.canonical_key IN $neighbor_ids" in query or "e.canonical_key IN $neighbor_ids" in query:
+                assert params.get("org_id") == "default-org"
+                assert params.get("workspace_id") == "default-workspace"
                 assert "Person:bob" in params["neighbor_ids"]
                 return _FakeResult(
                     [
@@ -321,7 +323,9 @@ def test_neo4j_staged_lifecycle_single_tx_and_completed_filter(tmp_path):
 
         def run(self, query, **params):
             self.calls_log.append((query, params))
-            if "WHERE coalesce(s.ingestion_status, 'completed') = 'completed'" in query and "RETURN s.id AS id" in query:
+            if "coalesce(s.ingestion_status, 'completed') = 'completed'" in query and "RETURN s.id AS id" in query:
+                assert params.get("org_id") == "default-org"
+                assert params.get("workspace_id") == "default-workspace"
                 return _FakeResult(
                     [
                         {"id": sid, "content_hash": s.get("content_hash", "")}
@@ -329,7 +333,9 @@ def test_neo4j_staged_lifecycle_single_tx_and_completed_filter(tmp_path):
                         if s.get("ingestion_status", "completed") == "completed"
                     ]
                 )
-            if "OPTIONAL MATCH (s:Source {id: $source_id})" in query and "st.status AS st_status" in query:
+            if "OPTIONAL MATCH (s:Source {scoped_id: $scoped_source_id})" in query and "st.status AS st_status" in query:
+                assert params.get("org_id") == "default-org"
+                assert params.get("workspace_id") == "default-workspace"
                 sid = params["source_id"]
                 src = self.state_store["sources"].get(sid)
                 st = self.state_store["states"].get(sid)
@@ -349,22 +355,28 @@ def test_neo4j_staged_lifecycle_single_tx_and_completed_filter(tmp_path):
                         }
                     ]
                 )
-            if "MERGE (st:IngestionState {source_id: row.source_id})" in query:
+            if "MERGE (st:IngestionState {scoped_source_id: row.scoped_source_id})" in query:
+                assert params.get("org_id") == "default-org"
+                assert params.get("workspace_id") == "default-workspace"
                 for row in params["rows"]:
                     sid = row["source_id"]
                     prev = self.state_store["states"].get(sid, {})
                     self.state_store["states"][sid] = {
                         "source_id": sid,
+                        "org_id": params["org_id"],
+                        "workspace_id": params["workspace_id"],
                         "content_hash": row["content_hash"],
                         "status": "pending",
                         "attempt_count": prev.get("attempt_count", 0),
                         "payload_json": row["payload_json"],
                     }
                 return _FakeResult([])
-            if "MERGE (st:IngestionState {source_id: $source_id})" in query and "SET st.content_hash = $content_hash" in query:
+            if "MERGE (st:IngestionState {scoped_source_id: $scoped_source_id})" in query and "st.status = 'processing'" in query:
                 sid = params["source_id"]
                 self.state_store["states"][sid] = {
                     "source_id": sid,
+                    "org_id": params["org_id"],
+                    "workspace_id": params["workspace_id"],
                     "content_hash": params["content_hash"],
                     "status": "processing",
                     "attempt_count": params["attempt_count"],
@@ -372,11 +384,13 @@ def test_neo4j_staged_lifecycle_single_tx_and_completed_filter(tmp_path):
                     "runtime_id": params["runtime_id"],
                 }
                 return _FakeResult([])
-            if "SET st.content_hash =" in query and "st.status = 'failed'" in query:
+            if "SET st.source_id = $source_id" in query and "st.status = 'failed'" in query:
                 sid = params["source_id"]
                 prev = self.state_store["states"].get(sid, {})
                 failed_state = {
                     "source_id": sid,
+                    "org_id": params["org_id"],
+                    "workspace_id": params["workspace_id"],
                     "content_hash": params["content_hash"],
                     "status": "failed",
                     "run_id": params["run_id"],
@@ -391,15 +405,17 @@ def test_neo4j_staged_lifecycle_single_tx_and_completed_filter(tmp_path):
                 }
                 self.state_store["states"][sid] = failed_state
                 return _FakeResult([failed_state])
-            if "MERGE (s:Source {id: $source_id})" in query:
+            if "MERGE (s:Source {scoped_id: $scoped_source_id})" in query:
                 sid = params["source_id"]
                 self.state_store["sources"][sid] = {
                     "id": sid,
+                    "org_id": params["org_id"],
+                    "workspace_id": params["workspace_id"],
                     "content_hash": params["content_hash"],
                     "ingestion_status": "completed" if params["mark_completed"] else "pending",
                 }
                 return _FakeResult([])
-            if "OPTIONAL MATCH (st:IngestionState {source_id: $source_id})" in query and "SET st.status = 'completed'" in query:
+            if "OPTIONAL MATCH (st:IngestionState {scoped_source_id: $scoped_source_id})" in query and "SET st.status = 'completed'" in query:
                 sid = params["source_id"]
                 if sid in self.state_store["states"]:
                     self.state_store["states"][sid]["status"] = "completed"
@@ -487,6 +503,10 @@ def test_neo4j_temporal_queries_node_pruning_and_multihop_params(tmp_path):
                 if cutoff:
                     all_anchors = [a for a in all_anchors if a["timestamp"] <= cutoff]
                 return _FakeResult(all_anchors)
+            if "MATCH (s:Source)-[:MENTIONS]->(e:Entity {scoped_canonical_key: $scoped_id})" in query:
+                assert params.get("org_id") == "default-org"
+                assert params.get("workspace_id") == "default-workspace"
+                return _FakeResult([{"source_id": "src-hist", "source_type": "slack", "source_name": "Slack", "original_ref": "src-hist", "timestamp": "2023-03-01T10:00:00Z", "text": "Alice discussed Kubernetes.", "author": "Alice", "team": None}])
             if "RETURN s.id AS source_id" in query:
                 return _FakeResult(
                     [
@@ -514,7 +534,9 @@ def test_neo4j_temporal_queries_node_pruning_and_multihop_params(tmp_path):
                 )
             if "MATCH (a:Entity)-[r]->(b:Entity)" in query and "r.source_id IN $source_ids" in query:
                 return _FakeResult([])
-            if "MATCH (e:Entity)" in query and "WHERE e.canonical_key = $node_id" in query:
+            if "MATCH (e:Entity)" in query and "e.canonical_key = $node_id" in query:
+                assert params.get("org_id") == "default-org"
+                assert params.get("workspace_id") == "default-workspace"
                 return _FakeResult([{"id": "Person:alice", "name": "Alice", "type": "Person", "confidence": 0.9, "first_seen": "2023-03-01T10:00:00Z", "last_seen": "2023-03-01T10:00:00Z"}])
             if "MATCH (a:Entity)-[r]->(b:Entity)" in query and "a.canonical_key IN $frontier" in query:
                 frontier = params.get("frontier") or []
@@ -557,9 +579,9 @@ def test_neo4j_temporal_queries_node_pruning_and_multihop_params(tmp_path):
                         ]
                     )
                 return _FakeResult([])
-            if "MATCH (s:Source)-[:MENTIONS]->(e:Entity {canonical_key: $id})" in query:
-                return _FakeResult([{"source_id": "src-hist", "source_type": "slack", "source_name": "Slack", "original_ref": "src-hist", "timestamp": "2023-03-01T10:00:00Z", "text": "Alice discussed Kubernetes.", "author": "Alice", "team": None}])
-            if "WHERE e.canonical_key IN $neighbor_ids" in query:
+            if "e.canonical_key IN $neighbor_ids" in query:
+                assert params.get("org_id") == "default-org"
+                assert params.get("workspace_id") == "default-workspace"
                 return _FakeResult(
                     [
                         {"id": nid, "name": nid.split(":", 1)[-1].title(), "type": "Entity", "confidence": 0.9, "first_seen": "2023-03-01T10:00:00Z", "last_seen": "2023-04-01T10:00:00Z"}

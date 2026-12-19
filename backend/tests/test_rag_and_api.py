@@ -487,6 +487,7 @@ def test_app_state_di_lifecycle_and_production_security_guard(tmp_path):
     orig_env = settings.app_env
     orig_key = settings.chronograph_api_key
     orig_pw = settings.neo4j_password
+    orig_db = settings.identity_database_url
     settings.storage_dir = str(tmp_path)
     try:
         with TestClient(fresh_app) as client:
@@ -505,12 +506,17 @@ def test_app_state_di_lifecycle_and_production_security_guard(tmp_path):
             validate_runtime_security()
 
         settings.neo4j_password = "non-default-prod-secret"
+        with pytest.raises(RuntimeError, match="implicit SQLite fallback is prohibited"):
+            validate_runtime_security()
+
+        settings.identity_database_url = "postgresql+psycopg://chronograph:testpass@localhost:5432/chronograph"
         validate_runtime_security()
     finally:
         settings.storage_dir = orig_storage
         settings.app_env = orig_env
         settings.chronograph_api_key = orig_key
         settings.neo4j_password = orig_pw
+        settings.identity_database_url = orig_db
 
 
 def test_explicit_as_of_excludes_future_events_and_preserves_citations(tmp_path):
@@ -581,6 +587,7 @@ def test_production_api_auth_covers_all_forensic_routes_and_probes(tmp_path):
     orig_env = settings.app_env
     orig_key = settings.chronograph_api_key
     orig_pw = settings.neo4j_password
+    orig_db = settings.identity_database_url
     settings.app_env = "development"
     settings.chronograph_api_key = ""
     try:
@@ -589,11 +596,12 @@ def test_production_api_auth_covers_all_forensic_routes_and_probes(tmp_path):
         assert seeded_q.status_code == 200
         sid = seeded_q.json()["session_id"]
 
-        # Enable strong API key in production mode
+        # Enable strong API key + PostgreSQL config in production mode
         prod_secret = "chronograph-prod-api-key-2026"
         settings.app_env = "production"
         settings.chronograph_api_key = prod_secret
         settings.neo4j_password = "non-default-prod-secret"
+        settings.identity_database_url = "postgresql+psycopg://chronograph:testpass@localhost:5432/chronograph"
 
         # 1. Public probes remain reachable without API key and redact sensitive metadata
         health = client.get("/api/health")
@@ -697,6 +705,7 @@ def test_production_api_auth_covers_all_forensic_routes_and_probes(tmp_path):
         settings.app_env = orig_env
         settings.chronograph_api_key = orig_key
         settings.neo4j_password = orig_pw
+        settings.identity_database_url = orig_db
 
 
 def test_production_security_fail_closed_cors_and_non_lifespan_mount_guard(tmp_path):
@@ -705,6 +714,7 @@ def test_production_security_fail_closed_cors_and_non_lifespan_mount_guard(tmp_p
     orig_pw = settings.neo4j_password
     orig_cors = settings.cors_origins_raw
     orig_storage = settings.storage_dir
+    orig_db = settings.identity_database_url
     settings.storage_dir = str(tmp_path)
     try:
         # 1. Wildcard CORS origins with allow_credentials=True rejected at create_app()
@@ -754,6 +764,7 @@ def test_production_security_fail_closed_cors_and_non_lifespan_mount_guard(tmp_p
         settings.app_env = orig_env
         settings.chronograph_api_key = orig_key
         settings.neo4j_password = orig_pw
+        settings.identity_database_url = orig_db
         settings.cors_origins_raw = orig_cors
         settings.storage_dir = orig_storage
 

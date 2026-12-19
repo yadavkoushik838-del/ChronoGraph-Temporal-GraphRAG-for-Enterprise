@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import logging
-from typing import Iterable
+import threading
+from typing import Any, Callable, Iterable
 
 from app.auth.context import TenantContext, compute_acl_scope_hash
 
 audit_logger = logging.getLogger("chronograph.audit")
+_audit_sink_lock = threading.Lock()
+_audit_sink: Callable[[dict[str, Any]], None] | None = None
+
+
+def set_audit_event_sink(sink: Callable[[dict[str, Any]], None] | None) -> None:
+    """Register or clear the optional persistent audit event sink callback."""
+    global _audit_sink
+    with _audit_sink_lock:
+        _audit_sink = sink
 
 # Canonical roles documented in docs/PHASE3_1_IDENTITY_AND_RBAC.md
 ROLE_PLATFORM_ADMIN = "Platform Administrator"
@@ -103,7 +113,6 @@ _VIEWER_PERMISSIONS: frozenset[str] = frozenset(
 _ANALYST_PERMISSIONS: frozenset[str] = _VIEWER_PERMISSIONS | frozenset(
     {
         PERM_WS_INVESTIGATION_CREATE,
-        PERM_WS_INVESTIGATION_MANAGE_ALL,
     }
 )
 
@@ -222,6 +231,26 @@ def log_authz_event(
             },
         },
     )
+    with _audit_sink_lock:
+        sink = _audit_sink
+    if sink is not None:
+        try:
+            sink(
+                {
+                    "action": action,
+                    "outcome": decision,
+                    "actor_principal_id": principal_id,
+                    "actor_type": principal_type,
+                    "org_id": org_id,
+                    "workspace_id": workspace_id,
+                    "resource_type": "authz",
+                    "resource_id": permission or "",
+                    "correlation_id": correlation_id,
+                    "metadata": {"permission": permission, "reason": reason},
+                }
+            )
+        except Exception:
+            audit_logger.debug("Audit sink persistence skipped due to transient DB error.", exc_info=True)
 
 
 class RBACService:

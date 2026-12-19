@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import pytest
 
-from app.connectors.base import ConnectorAuthError, ConnectorError
+from app.connectors.base import ConnectorAuthError, ConnectorError, ConnectorStateStore
 from app.connectors.github import GitHubConnector
 from app.connectors.jira import JiraConnector
 from app.connectors.manager import ConnectorManager
@@ -351,9 +350,12 @@ def test_connector_manager_syncs_and_deduplicates_provenance(tmp_path):
     assert analytics["totals"]["source_records"] == 1
     assert analytics["totals"]["synthetic_records"] == 0
 
-    state_file = tmp_path / "connector_state.json"
-    saved = json.loads(state_file.read_text(encoding="utf-8"))
-    assert saved["github"]["cursor"] == "2023-08-28T09:00:00Z"
+    reloaded_store = ConnectorStateStore(tmp_path)
+    try:
+        saved = reloaded_store.get("github")
+        assert saved["cursor"] == "2023-08-28T09:00:00Z"
+    finally:
+        reloaded_store.close()
 
     # Incremental second run with overlapping event must deduplicate without creating duplicates
     second = manager.sync_connector("github", graph_store=store, extraction_mode="heuristic")

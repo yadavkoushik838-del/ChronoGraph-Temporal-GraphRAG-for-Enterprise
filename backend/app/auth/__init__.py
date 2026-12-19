@@ -6,6 +6,7 @@ from app.auth.context import (
     enforce_default_workspace_data_plane,
     get_current_tenant_context,
     require_current_tenant_context,
+    resolve_tenant_scope,
     set_current_tenant_context,
     tenant_context_scope,
 )
@@ -160,6 +161,7 @@ __all__ = [
     "get_current_tenant_context",
     "log_authz_event",
     "require_current_tenant_context",
+    "resolve_tenant_scope",
     "set_current_tenant_context",
     "tenant_context_scope",
 ]

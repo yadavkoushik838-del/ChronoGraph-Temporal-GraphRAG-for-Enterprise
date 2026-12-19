@@ -12,6 +12,8 @@ RUN pip install --no-cache-dir --default-timeout=120 --retries 10 --upgrade pip 
     && pip install --no-cache-dir --default-timeout=120 --retries 10 -r requirements.txt
 
 COPY backend/app ./app
+COPY backend/alembic.ini ./alembic.ini
+COPY backend/alembic ./alembic
 COPY data ./data
 COPY backend/docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN groupadd --system chronograph \

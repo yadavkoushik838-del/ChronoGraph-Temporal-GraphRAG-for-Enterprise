@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any
 
+from app.auth.context import TenantContext, get_current_tenant_context
 from app.ingestion.normalizer import (
     format_utc_timestamp,
     is_within_time_window,
@@ -102,25 +103,42 @@ def _evidence_supports_subject(
 
 
 def _query_store_temporal(graph_store: Any, **kwargs: Any) -> dict[str, Any]:
-    """Call graph_store.query_temporal passing topic_terms if the store signature accepts it."""
+    """Call graph_store.query_temporal passing supported optional parameters cleanly."""
+    fn = graph_store.query_temporal
     try:
-        return graph_store.query_temporal(**kwargs)
+        sig = inspect.signature(fn)
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if not accepts_var_kw:
+            kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (ValueError, TypeError):
+        pass
+    try:
+        return fn(**kwargs)
     except TypeError:
         kwargs.pop("topic_terms", None)
-        return graph_store.query_temporal(**kwargs)
+        kwargs.pop("tenant_context", None)
+        return fn(**kwargs)
 
 
-def _get_decision_anchors(graph_store: Any, *, as_of: str | None = None) -> list[dict[str, str]]:
+def _get_decision_anchors(
+    graph_store: Any,
+    *,
+    as_of: str | None = None,
+    tenant_context: TenantContext | None = None,
+) -> list[dict[str, str]]:
     """Retrieve decision anchors strictly observable at or before as_of, sorted chronologically."""
     fn = getattr(graph_store, "get_decision_anchors", None)
     if not callable(fn):
         return []
+    call_kwargs: dict[str, Any] = {}
     try:
         sig = inspect.signature(fn)
-        if "as_of" in sig.parameters:
-            anchors = fn(as_of=as_of)
-        else:
-            anchors = fn()
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if accepts_var_kw or "as_of" in sig.parameters:
+            call_kwargs["as_of"] = as_of
+        if tenant_context is not None and (accepts_var_kw or "tenant_context" in sig.parameters):
+            call_kwargs["tenant_context"] = tenant_context
+        anchors = fn(**call_kwargs)
     except (ValueError, TypeError):
         anchors = fn()
 
@@ -246,8 +264,14 @@ def _build_filtered_subgraph(
     return filtered_evidence, cleaned_subgraph
 
 
-def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[str, Any]:
+def retrieve_temporal_context(
+    request: QueryRequest,
+    graph_store: Any,
+    *,
+    tenant_context: TenantContext | None = None,
+) -> dict[str, Any]:
     """Execute planned temporal graph retrieval returning plan, chronological evidence, and subgraph."""
+    ctx = tenant_context or get_current_tenant_context()
     plan, terms = plan_temporal_query(
         question=request.question,
         conversation_history=request.conversation_history,
@@ -268,7 +292,7 @@ def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[s
         )
     )
     if has_unresolved_anchor:
-        anchors = _get_decision_anchors(graph_store, as_of=plan.as_of)
+        anchors = _get_decision_anchors(graph_store, as_of=plan.as_of, tenant_context=ctx)
         if anchors:
             anchor_dt = try_parse_utc_datetime(anchors[0].get("timestamp"))
             anchor_ts = format_utc_timestamp(anchor_dt) if anchor_dt else str(anchors[0].get("timestamp") or "")
@@ -297,6 +321,7 @@ def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[s
         end_date=plan.end_date,
         source_types=request.source_types,
         limit=request.limit,
+        tenant_context=ctx,
     )
 
     # Broaden relation intents if strict combination yielded nothing, while respecting explicit date filters
@@ -311,6 +336,7 @@ def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[s
             end_date=plan.end_date,
             source_types=request.source_types,
             limit=request.limit,
+            tenant_context=ctx,
         )
 
     # Only clear inferred date bounds if no explicit start/end/as_of date was provided AND temporal_focus allows
@@ -331,6 +357,7 @@ def retrieve_temporal_context(request: QueryRequest, graph_store: Any) -> dict[s
             end_date=None,
             source_types=request.source_types,
             limit=request.limit,
+            tenant_context=ctx,
         )
 
     evidence = result.get("evidence", [])

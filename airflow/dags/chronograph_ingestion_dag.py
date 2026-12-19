@@ -228,6 +228,7 @@ def task_sync_configured_connectors(graph_store: Any = None, **context) -> dict[
                 raise RuntimeError("Connector sync failures: " + "; ".join(failures))
             return results
     finally:
+        manager.close()
         if owns_store:
             store.close()
 

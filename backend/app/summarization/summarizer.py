@@ -31,6 +31,7 @@ def _summarize_graph_scope_impl(
     graph_store: Any,
     ollama_manager: OllamaClientManager | None = None,
 ) -> SummarizeResponse:
+    ctx = get_current_tenant_context()
     norm_start = normalize_bound_timestamp(req.start_date, end_of_day=False)
     norm_end = normalize_bound_timestamp(req.end_date, end_of_day=True)
     norm_as_of = normalize_bound_timestamp(getattr(req, "as_of", None), end_of_day=True)
@@ -49,13 +50,14 @@ def _summarize_graph_scope_impl(
             start_date=norm_start,
             end_date=effective_end,
             limit=25,
+            tenant_context=ctx,
         )
         evidence = res.get("evidence", [])
         subgraph = res.get("subgraph", subgraph)
         target_label = f"{norm_start or req.start_date or 'Start'} → {effective_end or req.end_date or 'Present'}"
         prompt_q = f"Summarize the engineering discussions, decisions, and events during {target_label}."
     elif req.target_type == "community":
-        analytics = graph_store.get_analytics()
+        analytics = graph_store.get_analytics(tenant_context=ctx)
         communities = analytics.get("communities", [])
         chosen = None
         if req.community_id is not None:
@@ -74,6 +76,7 @@ def _summarize_graph_scope_impl(
                 start_date=norm_start,
                 end_date=effective_end,
                 limit=25,
+                tenant_context=ctx,
             )
             if members
             else {"evidence": [], "subgraph": subgraph}
@@ -88,6 +91,7 @@ def _summarize_graph_scope_impl(
             start_date=norm_start,
             end_date=effective_end,
             limit=25,
+            tenant_context=ctx,
         )
         evidence = res.get("evidence", [])
         subgraph = res.get("subgraph", subgraph)

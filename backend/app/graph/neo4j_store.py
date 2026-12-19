@@ -11,12 +11,15 @@ from typing import Any
 import networkx as nx
 from neo4j import GraphDatabase
 
+from app.auth.context import TenantContext, resolve_tenant_scope
 from app.config import NEO4J_PASSWORD, NEO4J_URI, NEO4J_USERNAME, settings
 from app.extraction.models import ExtractionResult
 from app.graph.memory_store import LocalGraphStore
 from app.graph.schema import (
+    LEGACY_GLOBAL_CONSTRAINT_DROPS,
     SCHEMA_STATEMENTS,
     make_canonical_key,
+    make_scoped_key,
     validate_entity_label,
     validate_relation_type,
 )
@@ -33,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 
 class GraphStore:
-    """Temporal Knowledge Graph persistence and retrieval backed by Neo4j 5 with Demo Graph fallback."""
+    """Tenant-partitioned Temporal Knowledge Graph store backed by Neo4j 5 with Demo Graph fallback."""
 
     def __init__(
         self,
@@ -42,12 +45,23 @@ class GraphStore:
         password: str | None = None,
         storage_dir: str | None = None,
         driver: Any | None = None,
+        *,
+        default_org_id: str | None = None,
+        default_workspace_id: str | None = None,
     ):
         self.uri = NEO4J_URI if uri is None else uri
         self.username = NEO4J_USERNAME if username is None else username
         self.password = NEO4J_PASSWORD if password is None else password
+        self.default_org_id = (default_org_id or settings.default_org_id or "default-org").strip()
+        self.default_workspace_id = (
+            default_workspace_id or settings.default_workspace_id or "default-workspace"
+        ).strip()
         state_root = Path(storage_dir or settings.storage_dir)
-        self.local_store = LocalGraphStore(state_file=state_root / "graph_state.json")
+        self.local_store = LocalGraphStore(
+            state_file=state_root / "graph_state.json",
+            default_org_id=self.default_org_id,
+            default_workspace_id=self.default_workspace_id,
+        )
         self.driver = driver
         self._injected_driver = driver is not None
         self._driver_lock = threading.RLock()
@@ -62,6 +76,21 @@ class GraphStore:
                 self.ensure_schema()
             except Exception as exc:
                 logger.warning("Failed ensuring Neo4j schema on injected driver: %s", exc)
+
+    def _resolve_scope(
+        self,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> tuple[str, str]:
+        return resolve_tenant_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+            default_org_id=self.default_org_id,
+            default_workspace_id=self.default_workspace_id,
+        )
 
     def _connect(self) -> None:
         with self._driver_lock:
@@ -173,27 +202,173 @@ class GraphStore:
         if not self.available:
             return
         with self.driver.session() as session:
+            for drop_stmt in LEGACY_GLOBAL_CONSTRAINT_DROPS:
+                session.run(drop_stmt)
+        self.migrate_default_workspace_graph()
+        with self.driver.session() as session:
             for stmt in SCHEMA_STATEMENTS:
                 session.run(stmt)
 
-    def get_seen_id_hashes(self) -> dict[str, str]:
+    def migrate_default_workspace_graph(
+        self,
+        *,
+        default_org_id: str | None = None,
+        default_workspace_id: str | None = None,
+    ) -> dict[str, int]:
+        """Idempotently backfill untagged legacy graph nodes & relationships into the default workspace."""
+        def_org = (default_org_id or self.default_org_id or "default-org").strip()
+        def_ws = (default_workspace_id or self.default_workspace_id or "default-workspace").strip()
         if not self.available:
-            return self.local_store.get_seen_id_hashes()
+            return {
+                "sources_migrated": 0,
+                "entities_migrated": 0,
+                "relationships_migrated": 0,
+                "states_migrated": 0,
+                "runs_migrated": 0,
+                "investigations_migrated": 0,
+                "timestamps_migrated": 0,
+            }
+
+        def _tx_backfill(tx: Any) -> dict[str, int]:
+            src_row = tx.run(
+                """
+                MATCH (s:Source)
+                WHERE s.org_id IS NULL OR s.workspace_id IS NULL OR s.scoped_id IS NULL
+                SET s.org_id = coalesce(s.org_id, $org_id),
+                    s.workspace_id = coalesce(s.workspace_id, $workspace_id),
+                    s.scoped_id = coalesce(s.org_id, $org_id) + '::' + coalesce(s.workspace_id, $workspace_id) + '::' + coalesce(s.id, '')
+                RETURN count(s) AS c
+                """,
+                org_id=def_org,
+                workspace_id=def_ws,
+            ).single()
+            ent_row = tx.run(
+                """
+                MATCH (e:Entity)
+                WHERE e.org_id IS NULL OR e.workspace_id IS NULL OR e.scoped_canonical_key IS NULL
+                SET e.org_id = coalesce(e.org_id, $org_id),
+                    e.workspace_id = coalesce(e.workspace_id, $workspace_id),
+                    e.scoped_canonical_key = coalesce(e.org_id, $org_id) + '::' + coalesce(e.workspace_id, $workspace_id) + '::' + coalesce(e.canonical_key, '')
+                RETURN count(e) AS c
+                """,
+                org_id=def_org,
+                workspace_id=def_ws,
+            ).single()
+            ts_row = tx.run(
+                """
+                MATCH (t:Timestamp)
+                WHERE t.org_id IS NULL OR t.workspace_id IS NULL OR t.scoped_iso_date IS NULL
+                SET t.org_id = coalesce(t.org_id, $org_id),
+                    t.workspace_id = coalesce(t.workspace_id, $workspace_id),
+                    t.scoped_iso_date = coalesce(t.org_id, $org_id) + '::' + coalesce(t.workspace_id, $workspace_id) + '::' + coalesce(t.iso_date, '1970-01-01')
+                RETURN count(t) AS c
+                """,
+                org_id=def_org,
+                workspace_id=def_ws,
+            ).single()
+            st_row = tx.run(
+                """
+                MATCH (st:IngestionState)
+                WHERE st.org_id IS NULL OR st.workspace_id IS NULL OR st.scoped_source_id IS NULL
+                SET st.org_id = coalesce(st.org_id, $org_id),
+                    st.workspace_id = coalesce(st.workspace_id, $workspace_id),
+                    st.scoped_source_id = coalesce(st.org_id, $org_id) + '::' + coalesce(st.workspace_id, $workspace_id) + '::' + coalesce(st.source_id, '')
+                RETURN count(st) AS c
+                """,
+                org_id=def_org,
+                workspace_id=def_ws,
+            ).single()
+            run_row = tx.run(
+                """
+                MATCH (r:IngestionRun)
+                WHERE r.org_id IS NULL OR r.workspace_id IS NULL OR r.scoped_run_id IS NULL
+                SET r.org_id = coalesce(r.org_id, $org_id),
+                    r.workspace_id = coalesce(r.workspace_id, $workspace_id),
+                    r.scoped_run_id = coalesce(r.org_id, $org_id) + '::' + coalesce(r.workspace_id, $workspace_id) + '::' + coalesce(r.run_id, '')
+                RETURN count(r) AS c
+                """,
+                org_id=def_org,
+                workspace_id=def_ws,
+            ).single()
+            inv_row = tx.run(
+                """
+                MATCH (i:Investigation)
+                WHERE i.org_id IS NULL OR i.workspace_id IS NULL
+                SET i.org_id = coalesce(i.org_id, $org_id),
+                    i.workspace_id = coalesce(i.workspace_id, $workspace_id)
+                RETURN count(i) AS c
+                """,
+                org_id=def_org,
+                workspace_id=def_ws,
+            ).single()
+            rel_row = tx.run(
+                """
+                MATCH (a)-[r]->(b)
+                WHERE r.org_id IS NULL OR r.workspace_id IS NULL
+                SET r.org_id = coalesce(a.org_id, $org_id),
+                    r.workspace_id = coalesce(a.workspace_id, $workspace_id)
+                RETURN count(r) AS c
+                """,
+                org_id=def_org,
+                workspace_id=def_ws,
+            ).single()
+            return {
+                "sources_migrated": int(src_row["c"]) if src_row else 0,
+                "entities_migrated": int(ent_row["c"]) if ent_row else 0,
+                "timestamps_migrated": int(ts_row["c"]) if ts_row else 0,
+                "states_migrated": int(st_row["c"]) if st_row else 0,
+                "runs_migrated": int(run_row["c"]) if run_row else 0,
+                "investigations_migrated": int(inv_row["c"]) if inv_row else 0,
+                "relationships_migrated": int(rel_row["c"]) if rel_row else 0,
+            }
+
+        with self.driver.session() as session:
+            return self._execute_write(session, _tx_backfill)
+
+    def get_seen_id_hashes(
+        self,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, str]:
+        if not self.available:
+            return self.local_store.get_seen_id_hashes(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         query = (
             "MATCH (s:Source) "
-            "WHERE coalesce(s.ingestion_status, 'completed') = 'completed' "
+            "WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id "
+            "AND coalesce(s.ingestion_status, 'completed') = 'completed' "
             "RETURN s.id AS id, coalesce(s.content_hash, '') AS content_hash"
         )
         with self.driver.session() as session:
-            rows = list(session.run(query))
+            rows = list(session.run(query, org_id=eff_org, workspace_id=eff_ws))
         return {
             str(r["id"]): str(r.get("content_hash") or "")
             for r in rows
             if r.get("id")
         }
 
-    def get_seen_keys(self) -> tuple[set[str], set[str]]:
-        id_hashes = self.get_seen_id_hashes()
+    def get_seen_keys(
+        self,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> tuple[set[str], set[str]]:
+        id_hashes = self.get_seen_id_hashes(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         return set(id_hashes.keys()), {h for h in id_hashes.values() if h}
 
     @staticmethod
@@ -211,6 +386,8 @@ class GraphStore:
     def _row_to_ingestion_state(self, row: dict[str, Any]) -> dict[str, Any]:
         return {
             "source_id": str(row.get("source_id") or ""),
+            "org_id": str(row.get("org_id") or self.default_org_id),
+            "workspace_id": str(row.get("workspace_id") or self.default_workspace_id),
             "content_hash": str(row.get("content_hash") or ""),
             "status": str(row.get("status") or "pending"),
             "run_id": str(row.get("run_id") or ""),
@@ -224,12 +401,33 @@ class GraphStore:
             "completed_at": row.get("completed_at"),
         }
 
-    def get_ingestion_state(self, source_id: str) -> dict[str, Any] | None:
+    def get_ingestion_state(
+        self,
+        source_id: str,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any] | None:
         if not self.available:
-            return self.local_store.get_ingestion_state(source_id)
+            return self.local_store.get_ingestion_state(
+                source_id,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        scoped_sid = make_scoped_key(eff_org, eff_ws, source_id)
         query = """
-        MATCH (st:IngestionState {source_id: $source_id})
+        MATCH (st:IngestionState {scoped_source_id: $scoped_source_id})
+        WHERE st.org_id = $org_id AND st.workspace_id = $workspace_id
         RETURN st.source_id AS source_id,
+               st.org_id AS org_id,
+               st.workspace_id AS workspace_id,
                coalesce(st.content_hash, '') AS content_hash,
                coalesce(st.status, 'pending') AS status,
                coalesce(st.run_id, '') AS run_id,
@@ -243,7 +441,13 @@ class GraphStore:
                st.completed_at AS completed_at
         """
         with self.driver.session() as session:
-            result = session.run(query, source_id=source_id)
+            result = session.run(
+                query,
+                scoped_source_id=scoped_sid,
+                source_id=source_id,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            )
             row = result.single() if hasattr(result, "single") else None
         if not row:
             return None
@@ -257,6 +461,9 @@ class GraphStore:
         dataset_name: str,
         runtime_id: str = "",
         allow_overwrite: bool = False,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> None:
         if not records:
             return
@@ -267,12 +474,21 @@ class GraphStore:
                 dataset_name=dataset_name,
                 runtime_id=runtime_id,
                 allow_overwrite=allow_overwrite,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
             return
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rows = [
             {
                 "source_id": str(rec["id"]),
+                "scoped_source_id": make_scoped_key(eff_org, eff_ws, str(rec["id"])),
                 "content_hash": str(rec.get("content_hash") or ""),
                 "payload_json": json.dumps(rec, ensure_ascii=False),
             }
@@ -280,16 +496,20 @@ class GraphStore:
         ]
         query = """
         UNWIND $rows AS row
-        OPTIONAL MATCH (s:Source {id: row.source_id})
+        OPTIONAL MATCH (s:Source {scoped_id: row.scoped_source_id})
         WITH row, (
             s IS NOT NULL
+            AND s.org_id = $org_id AND s.workspace_id = $workspace_id
             AND coalesce(s.ingestion_status, 'completed') = 'completed'
             AND coalesce(s.content_hash, '') = row.content_hash
         ) AS already_completed
         WHERE NOT already_completed OR $allow_overwrite
-        MERGE (st:IngestionState {source_id: row.source_id})
+        MERGE (st:IngestionState {scoped_source_id: row.scoped_source_id})
         ON CREATE SET st.attempt_count = 0, st.status = 'pending'
-        SET st.status = CASE
+        SET st.source_id = row.source_id,
+            st.org_id = $org_id,
+            st.workspace_id = $workspace_id,
+            st.status = CASE
                 WHEN st.status = 'processing'
                      AND coalesce(st.content_hash, '') = row.content_hash
                      AND coalesce(st.runtime_id, '') = $runtime_id
@@ -315,6 +535,8 @@ class GraphStore:
                 lambda tx: tx.run(
                     query,
                     rows=rows,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     run_id=run_id,
                     dataset_name=dataset_name,
                     runtime_id=runtime_id,
@@ -328,6 +550,8 @@ class GraphStore:
         tx: Any,
         record: dict[str, Any],
         *,
+        org_id: str,
+        workspace_id: str,
         run_id: str,
         dataset_name: str,
         runtime_id: str,
@@ -336,12 +560,15 @@ class GraphStore:
         now: str,
     ) -> tuple[bool, bool, dict[str, Any] | None]:
         sid = str(record["id"])
+        scoped_sid = make_scoped_key(org_id, workspace_id, sid)
         rec_hash = str(record.get("content_hash") or "")
         check_res = tx.run(
             """
-            OPTIONAL MATCH (s:Source {id: $source_id})
-            OPTIONAL MATCH (st:IngestionState {source_id: $source_id})
-            RETURN s IS NOT NULL AND coalesce(s.ingestion_status, 'completed') = 'completed' AS src_completed,
+            OPTIONAL MATCH (s:Source {scoped_id: $scoped_source_id})
+            OPTIONAL MATCH (st:IngestionState {scoped_source_id: $scoped_source_id})
+            RETURN s IS NOT NULL
+                   AND s.org_id = $org_id AND s.workspace_id = $workspace_id
+                   AND coalesce(s.ingestion_status, 'completed') = 'completed' AS src_completed,
                    coalesce(s.content_hash, '') AS prev_hash,
                    st.status AS st_status,
                    coalesce(st.content_hash, '') AS st_hash,
@@ -353,6 +580,9 @@ class GraphStore:
                    st.completed_at AS completed_at
             """,
             source_id=sid,
+            scoped_source_id=scoped_sid,
+            org_id=org_id,
+            workspace_id=workspace_id,
         )
         row_obj = check_res.single() if hasattr(check_res, "single") else None
         row = dict(row_obj) if row_obj else {}
@@ -365,7 +595,7 @@ class GraphStore:
                 if st_status is not None and st_status != "completed" and prev_hash == rec_hash:
                     tx.run(
                         """
-                        MATCH (st:IngestionState {source_id: $source_id})
+                        MATCH (st:IngestionState {scoped_source_id: $scoped_source_id})
                         SET st.status = 'completed',
                             st.payload_json = null,
                             st.last_error = null,
@@ -373,12 +603,15 @@ class GraphStore:
                             st.completed_at = coalesce(st.completed_at, $now)
                         """,
                         source_id=sid,
+                        scoped_source_id=scoped_sid,
                         now=now,
                     )
                     st_status = "completed"
                 existing_state = (
                     {
                         "source_id": sid,
+                        "org_id": org_id,
+                        "workspace_id": workspace_id,
                         "content_hash": str(row.get("st_hash") or prev_hash),
                         "status": str(st_status),
                         "run_id": str(row.get("st_run_id") or ""),
@@ -400,8 +633,11 @@ class GraphStore:
         payload_json = json.dumps(record, ensure_ascii=False)
         tx.run(
             """
-            MERGE (st:IngestionState {source_id: $source_id})
-            SET st.content_hash = $content_hash,
+            MERGE (st:IngestionState {scoped_source_id: $scoped_source_id})
+            SET st.source_id = $source_id,
+                st.org_id = $org_id,
+                st.workspace_id = $workspace_id,
+                st.content_hash = $content_hash,
                 st.status = 'processing',
                 st.run_id = $run_id,
                 st.dataset_name = $dataset_name,
@@ -414,6 +650,9 @@ class GraphStore:
                 st.completed_at = $completed_at
             """,
             source_id=sid,
+            scoped_source_id=scoped_sid,
+            org_id=org_id,
+            workspace_id=workspace_id,
             content_hash=rec_hash,
             run_id=run_id,
             dataset_name=dataset_name,
@@ -425,6 +664,8 @@ class GraphStore:
         )
         new_state = {
             "source_id": sid,
+            "org_id": org_id,
+            "workspace_id": workspace_id,
             "content_hash": rec_hash,
             "status": "processing",
             "run_id": run_id,
@@ -448,6 +689,9 @@ class GraphStore:
         runtime_id: str = "",
         allow_overwrite: bool = False,
         allow_content_updates: bool = False,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> tuple[bool, bool, dict[str, Any] | None]:
         if not self.available:
             return self.local_store.begin_record_ingestion(
@@ -457,13 +701,23 @@ class GraphStore:
                 runtime_id=runtime_id,
                 allow_overwrite=allow_overwrite,
                 allow_content_updates=allow_content_updates,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.driver.session() as session:
             return self._execute_write(
                 session,
                 self._tx_begin_record_ingestion,
                 record,
+                org_id=eff_org,
+                workspace_id=eff_ws,
                 run_id=run_id,
                 dataset_name=dataset_name,
                 runtime_id=runtime_id,
@@ -482,6 +736,9 @@ class GraphStore:
         error: str,
         payload: dict[str, Any] | None = None,
         runtime_id: str = "",
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> dict[str, Any]:
         if not self.available:
             return self.local_store.mark_record_failed(
@@ -492,12 +749,24 @@ class GraphStore:
                 error=error,
                 payload=payload,
                 runtime_id=runtime_id,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        scoped_sid = make_scoped_key(eff_org, eff_ws, source_id)
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         payload_json = json.dumps(payload, ensure_ascii=False) if payload is not None else None
         query = """
-        MERGE (st:IngestionState {source_id: $source_id})
-        SET st.content_hash = CASE WHEN $content_hash <> '' THEN $content_hash ELSE coalesce(st.content_hash, '') END,
+        MERGE (st:IngestionState {scoped_source_id: $scoped_source_id})
+        SET st.source_id = $source_id,
+            st.org_id = $org_id,
+            st.workspace_id = $workspace_id,
+            st.content_hash = CASE WHEN $content_hash <> '' THEN $content_hash ELSE coalesce(st.content_hash, '') END,
             st.status = 'failed',
             st.run_id = $run_id,
             st.dataset_name = CASE WHEN $dataset_name <> '' THEN $dataset_name ELSE coalesce(st.dataset_name, '') END,
@@ -511,6 +780,8 @@ class GraphStore:
             st.updated_at = $now,
             st.started_at = coalesce(st.started_at, $now)
         RETURN st.source_id AS source_id,
+               st.org_id AS org_id,
+               st.workspace_id AS workspace_id,
                coalesce(st.content_hash, '') AS content_hash,
                coalesce(st.status, 'failed') AS status,
                coalesce(st.run_id, '') AS run_id,
@@ -528,6 +799,9 @@ class GraphStore:
             res = tx.run(
                 query,
                 source_id=source_id,
+                scoped_source_id=scoped_sid,
+                org_id=eff_org,
+                workspace_id=eff_ws,
                 content_hash=content_hash,
                 run_id=run_id,
                 dataset_name=dataset_name,
@@ -541,6 +815,8 @@ class GraphStore:
                 return self._row_to_ingestion_state(dict(row))
             return {
                 "source_id": source_id,
+                "org_id": eff_org,
+                "workspace_id": eff_ws,
                 "content_hash": content_hash,
                 "status": "failed",
                 "run_id": run_id,
@@ -563,21 +839,40 @@ class GraphStore:
         exclude_runtime_id: str | None = None,
         include_failed: bool = True,
         max_attempts: int = 3,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+        all_tenants: bool = False,
     ) -> list[dict[str, Any]]:
         if not self.available:
             return self.local_store.list_incomplete_ingestion_states(
                 exclude_runtime_id=exclude_runtime_id,
                 include_failed=include_failed,
                 max_attempts=max_attempts,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+                all_tenants=all_tenants,
+            )
+        if all_tenants:
+            eff_org, eff_ws = None, None
+        else:
+            eff_org, eff_ws = self._resolve_scope(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
         query = """
         MATCH (st:IngestionState)
-        WHERE coalesce(st.status, 'pending') <> 'completed'
+        WHERE ($org_id IS NULL OR (st.org_id = $org_id AND st.workspace_id = $workspace_id))
+          AND coalesce(st.status, 'pending') <> 'completed'
           AND st.payload_json IS NOT NULL
           AND ($include_failed OR st.status <> 'failed')
           AND ($exclude_runtime_id IS NULL OR coalesce(st.status, '') <> 'processing' OR coalesce(st.runtime_id, '') <> $exclude_runtime_id)
           AND coalesce(st.attempt_count, 0) < $max_attempts
         RETURN st.source_id AS source_id,
+               coalesce(st.org_id, $default_org_id) AS org_id,
+               coalesce(st.workspace_id, $default_workspace_id) AS workspace_id,
                coalesce(st.content_hash, '') AS content_hash,
                coalesce(st.status, 'pending') AS status,
                coalesce(st.run_id, '') AS run_id,
@@ -595,6 +890,10 @@ class GraphStore:
             rows = list(
                 session.run(
                     query,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    default_org_id=self.default_org_id,
+                    default_workspace_id=self.default_workspace_id,
                     include_failed=include_failed,
                     exclude_runtime_id=exclude_runtime_id,
                     max_attempts=max_attempts,
@@ -607,17 +906,38 @@ class GraphStore:
                 states.append(parsed)
         return states
 
-    def record_ingestion_run(self, run_summary: dict[str, Any]) -> None:
+    def record_ingestion_run(
+        self,
+        run_summary: dict[str, Any],
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> None:
         if not self.available:
-            self.local_store.record_ingestion_run(run_summary)
+            self.local_store.record_ingestion_run(
+                run_summary,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
             return
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        scoped_run_id = make_scoped_key(eff_org, eff_ws, str(run_summary["run_id"]))
         with self.driver.session() as session:
             self._execute_write(
                 session,
                 lambda tx: tx.run(
                     """
-                    MERGE (r:IngestionRun {run_id: $run_id})
-                    SET r.dataset_name = $dataset_name,
+                    MERGE (r:IngestionRun {scoped_run_id: $scoped_run_id})
+                    SET r.run_id = $run_id,
+                        r.org_id = $org_id,
+                        r.workspace_id = $workspace_id,
+                        r.dataset_name = $dataset_name,
                         r.records_valid = $records_valid,
                         r.records_updated = $records_updated,
                         r.records_duplicates = $records_duplicates,
@@ -627,7 +947,10 @@ class GraphStore:
                         r.extraction_mode = $extraction_mode,
                         r.completed_at = $completed_at
                     """,
+                    scoped_run_id=scoped_run_id,
                     run_id=run_summary["run_id"],
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     dataset_name=run_summary.get("dataset_name", ""),
                     records_valid=run_summary.get("records_valid", 0),
                     records_updated=run_summary.get("records_updated", 0),
@@ -640,16 +963,35 @@ class GraphStore:
                 ),
             )
 
-    def record_investigation(self, entry: dict[str, Any]) -> None:
+    def record_investigation(
+        self,
+        entry: dict[str, Any],
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> None:
         if not self.available:
-            self.local_store.record_investigation(entry)
+            self.local_store.record_investigation(
+                entry,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
             return
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         with self.driver.session() as session:
             self._execute_write(
                 session,
                 lambda tx: tx.run(
                     """
                     CREATE (i:Investigation {
+                        org_id: $org_id,
+                        workspace_id: $workspace_id,
                         session_id: $session_id,
                         question: $question,
                         evidence_count: $evidence_count,
@@ -658,6 +1000,8 @@ class GraphStore:
                         timestamp: $timestamp
                     })
                     """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     session_id=entry.get("session_id", ""),
                     question=entry.get("question", ""),
                     evidence_count=entry.get("evidence_count", 0),
@@ -667,16 +1011,40 @@ class GraphStore:
                 ),
             )
 
-    def write_source_metadata(self, record: dict[str, Any]) -> None:
+    def write_source_metadata(
+        self,
+        record: dict[str, Any],
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> None:
         if not self.available:
-            self.local_store.write_source_metadata(record)
+            self.local_store.write_source_metadata(
+                record,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
             return
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        sid = str(record["id"])
+        scoped_sid = make_scoped_key(eff_org, eff_ws, sid)
         raw_ts = record.get("timestamp")
         norm_ts = normalize_timestamp(raw_ts, preserve_precision=True) if raw_ts not in (None, "") else None
         ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        iso_date = norm_ts[:10] if norm_ts else "1970-01-01"
+        scoped_iso = make_scoped_key(eff_org, eff_ws, iso_date)
         query = """
-        MERGE (s:Source {id: $id})
-        SET s.type = $source,
+        MERGE (s:Source {scoped_id: $scoped_id})
+        SET s.id = $id,
+            s.org_id = $org_id,
+            s.workspace_id = $workspace_id,
+            s.type = $source,
             s.source_name = $source_name,
             s.original_ref = $original_ref,
             s.synthetic = $synthetic,
@@ -691,17 +1059,23 @@ class GraphStore:
             s.ingested_at = $ingested_at,
             s.metadata_json = $metadata_json
         FOREACH (_ IN CASE WHEN $timestamp IS NOT NULL THEN [1] ELSE [] END |
-            MERGE (t:Timestamp {iso_date: substring($timestamp, 0, 10)})
+            MERGE (t:Timestamp {scoped_iso_date: $scoped_iso_date})
+            SET t.iso_date = $iso_date, t.org_id = $org_id, t.workspace_id = $workspace_id
             MERGE (s)-[:OCCURRED_AT]->(t)
         )
         """
         params = {
-            "id": record["id"],
+            "id": sid,
+            "scoped_id": scoped_sid,
+            "org_id": eff_org,
+            "workspace_id": eff_ws,
             "source": record.get("source", "document"),
             "source_name": record.get("source_name", str(record.get("source", "document")).upper()),
-            "original_ref": record.get("original_ref", record["id"]),
+            "original_ref": record.get("original_ref", sid),
             "synthetic": bool(record.get("synthetic", False)),
             "timestamp": norm_ts,
+            "iso_date": iso_date,
+            "scoped_iso_date": scoped_iso,
             "text": record.get("text", ""),
             "author": record.get("author"),
             "team": record.get("team"),
@@ -722,11 +1096,20 @@ class GraphStore:
         replace_source_edges: bool,
         source_record: dict[str, Any] | None = None,
         mark_completed: bool = True,
+        *,
+        org_id: str = "default-org",
+        workspace_id: str = "default-workspace",
     ) -> None:
+        scoped_sid = make_scoped_key(org_id, workspace_id, extraction.source_id)
+        iso_date = extraction.timestamp[:10] if extraction.timestamp else "1970-01-01"
+        scoped_iso = make_scoped_key(org_id, workspace_id, iso_date)
         tx.run(
             """
-            MERGE (s:Source {id: $source_id})
-            SET s.type = $source_type,
+            MERGE (s:Source {scoped_id: $scoped_source_id})
+            SET s.id = $source_id,
+                s.org_id = $org_id,
+                s.workspace_id = $workspace_id,
+                s.type = $source_type,
                 s.source_name = CASE WHEN $has_source_record THEN $source_name ELSE coalesce(s.source_name, $source_type) END,
                 s.original_ref = CASE WHEN $has_source_record THEN $original_ref ELSE coalesce(s.original_ref, $source_id) END,
                 s.synthetic = CASE WHEN $has_source_record THEN $synthetic ELSE coalesce(s.synthetic, false) END,
@@ -743,10 +1126,14 @@ class GraphStore:
                 s.model_used = $model_used,
                 s.ingestion_status = CASE WHEN $mark_completed THEN 'completed' ELSE coalesce(s.ingestion_status, 'pending') END,
                 s.ingested_at = CASE WHEN $has_source_record THEN $ingested_at ELSE coalesce(s.ingested_at, $ingested_at) END
-            MERGE (ts:Timestamp {iso_date: $iso_date})
+            MERGE (ts:Timestamp {scoped_iso_date: $scoped_iso_date})
+            SET ts.iso_date = $iso_date, ts.org_id = $org_id, ts.workspace_id = $workspace_id
             MERGE (s)-[:OCCURRED_AT]->(ts)
             """,
             source_id=extraction.source_id,
+            scoped_source_id=scoped_sid,
+            org_id=org_id,
+            workspace_id=workspace_id,
             source_type=extraction.source_type,
             has_source_record=source_record is not None,
             source_name=(
@@ -761,7 +1148,8 @@ class GraphStore:
             ),
             synthetic=bool(source_record.get("synthetic", False)) if source_record is not None else False,
             timestamp=extraction.timestamp,
-            iso_date=extraction.timestamp[:10] if extraction.timestamp else "1970-01-01",
+            iso_date=iso_date,
+            scoped_iso_date=scoped_iso,
             text=extraction.text,
             author=source_record.get("author") if source_record is not None else None,
             team=source_record.get("team") if source_record is not None else None,
@@ -778,25 +1166,36 @@ class GraphStore:
         if replace_source_edges:
             tx.run(
                 """
-                MATCH (s:Source {id: $source_id})-[m:MENTIONS]->(:Entity)
+                MATCH (s:Source {scoped_id: $scoped_source_id})-[m:MENTIONS]->(e:Entity)
+                WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id
                 DELETE m
                 """,
                 source_id=extraction.source_id,
+                scoped_source_id=scoped_sid,
+                org_id=org_id,
+                workspace_id=workspace_id,
             )
             tx.run(
                 """
-                MATCH (:Entity)-[r {source_id: $source_id}]->(:Entity)
+                MATCH (a:Entity)-[r {source_id: $source_id}]->(b:Entity)
+                WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id
+                  AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                  AND r.org_id = $org_id AND r.workspace_id = $workspace_id
                 DELETE r
                 """,
                 source_id=extraction.source_id,
+                org_id=org_id,
+                workspace_id=workspace_id,
             )
 
         entities_by_label: dict[str, list[dict[str, Any]]] = {}
         for ent in extraction.entities:
             label = validate_entity_label(ent.type)
+            canonical_key = make_canonical_key(ent.type, ent.canonical_name)
             entities_by_label.setdefault(label, []).append(
                 {
-                    "canonical_key": make_canonical_key(ent.type, ent.canonical_name),
+                    "canonical_key": canonical_key,
+                    "scoped_key": make_scoped_key(org_id, workspace_id, canonical_key),
                     "name": ent.canonical_name,
                     "entity_type": ent.type,
                     "confidence": ent.confidence,
@@ -807,8 +1206,11 @@ class GraphStore:
             tx.run(
                 f"""
                 UNWIND $rows AS row
-                MERGE (e:Entity {{canonical_key: row.canonical_key}})
+                MERGE (e:Entity {{scoped_canonical_key: row.scoped_key}})
                 SET e:{label},
+                    e.canonical_key = row.canonical_key,
+                    e.org_id = $org_id,
+                    e.workspace_id = $workspace_id,
                     e.name = row.name,
                     e.entity_type = row.entity_type,
                     e.first_seen = CASE
@@ -824,11 +1226,17 @@ class GraphStore:
                         ELSE e.confidence
                     END
                 WITH e
-                MATCH (s:Source {{id: $source_id}})
-                MERGE (s)-[:MENTIONS {{timestamp: datetime($timestamp)}}]->(e)
+                MATCH (s:Source {{scoped_id: $scoped_source_id}})
+                MERGE (s)-[m:MENTIONS]->(e)
+                SET m.timestamp = datetime($timestamp),
+                    m.org_id = $org_id,
+                    m.workspace_id = $workspace_id
                 """,
                 rows=rows,
                 source_id=extraction.source_id,
+                scoped_source_id=scoped_sid,
+                org_id=org_id,
+                workspace_id=workspace_id,
                 timestamp=extraction.timestamp,
             )
 
@@ -839,12 +1247,16 @@ class GraphStore:
                 validate_relation_type(rel.relation),
                 validate_entity_label(rel.target_type),
             )
+            src_key = make_canonical_key(rel.source_type, rel.source)
+            tgt_key = make_canonical_key(rel.target_type, rel.target)
             rels_by_signature.setdefault(sig, []).append(
                 {
-                    "src_key": make_canonical_key(rel.source_type, rel.source),
+                    "src_key": src_key,
+                    "src_scoped_key": make_scoped_key(org_id, workspace_id, src_key),
                     "src_name": rel.source,
                     "src_type": rel.source_type,
-                    "tgt_key": make_canonical_key(rel.target_type, rel.target),
+                    "tgt_key": tgt_key,
+                    "tgt_scoped_key": make_scoped_key(org_id, workspace_id, tgt_key),
                     "tgt_name": rel.target,
                     "tgt_type": rel.target_type,
                     "source_id": rel.source_id,
@@ -859,11 +1271,21 @@ class GraphStore:
             tx.run(
                 f"""
                 UNWIND $rows AS row
-                MERGE (a:Entity {{canonical_key: row.src_key}})
-                SET a:{src_label}, a.name = row.src_name, a.entity_type = row.src_type
-                MERGE (b:Entity {{canonical_key: row.tgt_key}})
-                SET b:{tgt_label}, b.name = row.tgt_name, b.entity_type = row.tgt_type
-                MERGE (a)-[r:{rel_type} {{source_id: row.source_id}}]->(b)
+                MERGE (a:Entity {{scoped_canonical_key: row.src_scoped_key}})
+                SET a:{src_label},
+                    a.canonical_key = row.src_key,
+                    a.org_id = $org_id,
+                    a.workspace_id = $workspace_id,
+                    a.name = row.src_name,
+                    a.entity_type = row.src_type
+                MERGE (b:Entity {{scoped_canonical_key: row.tgt_scoped_key}})
+                SET b:{tgt_label},
+                    b.canonical_key = row.tgt_key,
+                    b.org_id = $org_id,
+                    b.workspace_id = $workspace_id,
+                    b.name = row.tgt_name,
+                    b.entity_type = row.tgt_type
+                MERGE (a)-[r:{rel_type} {{source_id: row.source_id, org_id: $org_id, workspace_id: $workspace_id}}]->(b)
                 SET r.timestamp = datetime($timestamp),
                     r.timestamp_str = row.timestamp,
                     r.valid_from = datetime($timestamp),
@@ -875,6 +1297,8 @@ class GraphStore:
                 """,
                 rows=rows,
                 source_id=extraction.source_id,
+                org_id=org_id,
+                workspace_id=workspace_id,
                 source_type=extraction.source_type,
                 timestamp=extraction.timestamp,
             )
@@ -882,7 +1306,7 @@ class GraphStore:
         if mark_completed:
             tx.run(
                 """
-                OPTIONAL MATCH (st:IngestionState {source_id: $source_id})
+                OPTIONAL MATCH (st:IngestionState {scoped_source_id: $scoped_source_id})
                 WITH st WHERE st IS NOT NULL
                 SET st.status = 'completed',
                     st.content_hash = CASE WHEN $content_hash <> '' THEN $content_hash ELSE coalesce(st.content_hash, '') END,
@@ -892,6 +1316,7 @@ class GraphStore:
                     st.completed_at = $ingested_at
                 """,
                 source_id=extraction.source_id,
+                scoped_source_id=scoped_sid,
                 content_hash=(
                     str(source_record.get("content_hash") or "")
                     if source_record is not None
@@ -907,6 +1332,9 @@ class GraphStore:
         source_record: dict[str, Any] | None = None,
         replace_source_edges: bool = False,
         mark_completed: bool = True,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> bool:
         if not self.available:
             self.local_store.write_extraction(
@@ -914,9 +1342,17 @@ class GraphStore:
                 source_record=source_record,
                 replace_source_edges=replace_source_edges,
                 mark_completed=mark_completed,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
             return False
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with self.driver.session() as session:
             self._execute_write(
@@ -927,40 +1363,105 @@ class GraphStore:
                 replace_source_edges,
                 source_record,
                 mark_completed,
+                org_id=eff_org,
+                workspace_id=eff_ws,
             )
         return True
 
-    def write_fact(self, fact: dict[str, Any]) -> bool:
+    def write_fact(
+        self,
+        fact: dict[str, Any],
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> bool:
         if "structured" in fact:
             extraction = ExtractionResult.model_validate(fact["structured"])
-            return self.write_extraction(extraction)
+            return self.write_extraction(
+                extraction,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
 
         if not self.available:
-            self.local_store.write_legacy_fact(fact)
+            self.local_store.write_legacy_fact(
+                fact,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
             return False
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        sid = str(fact["source_id"])
         raw_ts = fact.get("timestamp")
         norm_ts = normalize_timestamp(raw_ts, preserve_precision=True) if raw_ts not in (None, "") else None
-        payload = {**fact, "timestamp": norm_ts}
+        entities_rows = [
+            {
+                "name": name,
+                "canonical_key": make_canonical_key("Technology", name),
+                "scoped_key": make_scoped_key(eff_org, eff_ws, make_canonical_key("Technology", name)),
+            }
+            for name in fact.get("entities", [])
+        ]
+        payload = {
+            **fact,
+            "timestamp": norm_ts,
+            "org_id": eff_org,
+            "workspace_id": eff_ws,
+            "scoped_source_id": make_scoped_key(eff_org, eff_ws, sid),
+            "entity_rows": entities_rows,
+        }
         query = """
-        MERGE (s:Source {id: $source_id})
-        SET s.type = $source_type,
+        MERGE (s:Source {scoped_id: $scoped_source_id})
+        SET s.id = $source_id,
+            s.org_id = $org_id,
+            s.workspace_id = $workspace_id,
+            s.type = $source_type,
             s.timestamp = CASE WHEN $timestamp IS NOT NULL THEN datetime($timestamp) ELSE null END,
             s.timestamp_str = $timestamp,
             s.text = $text
         WITH s
-        UNWIND $entities AS entity_name
-        MERGE (e:Entity {canonical_key: 'Technology:' + toLower(entity_name)})
-        SET e.name = entity_name, e.entity_type = coalesce(e.entity_type, 'Technology')
-        MERGE (s)-[:MENTIONS]->(e)
+        UNWIND $entity_rows AS erow
+        MERGE (e:Entity {scoped_canonical_key: erow.scoped_key})
+        SET e.canonical_key = erow.canonical_key,
+            e.org_id = $org_id,
+            e.workspace_id = $workspace_id,
+            e.name = erow.name,
+            e.entity_type = coalesce(e.entity_type, 'Technology')
+        MERGE (s)-[m:MENTIONS]->(e)
+        SET m.org_id = $org_id, m.workspace_id = $workspace_id
         """
         with self.driver.session() as session:
             self._execute_write(session, lambda tx: tx.run(query, **payload))
         return True
 
-    def get_decision_anchors(self, *, as_of: str | None = None) -> list[dict[str, str]]:
+    def get_decision_anchors(
+        self,
+        *,
+        as_of: str | None = None,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> list[dict[str, str]]:
         if not self.available:
-            return self.local_store.get_decision_anchors(as_of=as_of)
+            return self.local_store.get_decision_anchors(
+                as_of=as_of,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         eff_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
         with self.driver.session() as session:
             rows = [
@@ -968,12 +1469,17 @@ class GraphStore:
                 for r in session.run(
                     """
                     MATCH (a:Entity)-[r:DECIDED]->(b:Entity)
-                    WHERE $as_of IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($as_of)
+                    WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id
+                      AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                      AND r.org_id = $org_id AND r.workspace_id = $workspace_id
+                      AND ($as_of IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($as_of))
                     RETURN b.name AS label,
                            coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
                            r.source_id AS source_id
                     ORDER BY r.timestamp ASC
                     """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     as_of=eff_as_of,
                 )
             ]
@@ -983,29 +1489,53 @@ class GraphStore:
                     for r in session.run(
                         """
                         MATCH (s:Source)-[:MENTIONS]->(d:Entity {entity_type: 'Decision'})
-                        WHERE $as_of IS NULL OR s.timestamp <= datetime($as_of)
+                        WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                          AND d.org_id = $org_id AND d.workspace_id = $workspace_id
+                          AND ($as_of IS NULL OR s.timestamp <= datetime($as_of))
                         RETURN d.name AS label,
                                coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
                                s.id AS source_id
                         ORDER BY s.timestamp ASC
                         """,
+                        org_id=eff_org,
+                        workspace_id=eff_ws,
                         as_of=eff_as_of,
                     )
                 ]
         rows.sort(key=lambda item: utc_sort_key(item.get("timestamp")))
         return rows
 
-    def search_sources(self, terms: list[str], limit: int = 10) -> list[dict[str, Any]]:
+    def search_sources(
+        self,
+        terms: list[str],
+        limit: int = 10,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> list[dict[str, Any]]:
         if not self.available:
-            res = self.local_store.search_temporal(terms=terms, limit=limit)
+            res = self.local_store.search_temporal(
+                terms=terms,
+                limit=limit,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
             return res["evidence"]
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         query = """
         MATCH (s:Source)
-        WHERE size($terms) = 0
-           OR any(term IN $terms WHERE toLower(coalesce(s.text, '')) CONTAINS toLower(term))
+        WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+          AND (size($terms) = 0
+               OR any(term IN $terms WHERE toLower(coalesce(s.text, '')) CONTAINS toLower(term)))
         OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
-        WHERE e.entity_type <> 'Date'
+        WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id AND e.entity_type <> 'Date'
         RETURN s.id AS source_id,
                s.type AS source_type,
                coalesce(s.source_name, s.type) AS source_name,
@@ -1019,7 +1549,16 @@ class GraphStore:
         LIMIT $limit
         """
         with self.driver.session() as session:
-            return [dict(row) for row in session.run(query, terms=terms, limit=limit)]
+            return [
+                dict(row)
+                for row in session.run(
+                    query,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    terms=terms,
+                    limit=limit,
+                )
+            ]
 
     def query_temporal(
         self,
@@ -1031,6 +1570,10 @@ class GraphStore:
         end_date: str | None = None,
         source_types: list[str] | None = None,
         limit: int = 20,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> dict[str, Any]:
         if not self.available:
             return self.local_store.search_temporal(
@@ -1042,8 +1585,16 @@ class GraphStore:
                 end_date=end_date,
                 source_types=source_types,
                 limit=limit,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date)
         has_time_filter = start_dt is not None or end_dt is not None
 
@@ -1056,13 +1607,18 @@ class GraphStore:
 
         cypher = """
         MATCH (s:Source)
-        WHERE ($start_date IS NULL OR s.timestamp >= datetime($start_date))
+        WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+          AND ($start_date IS NULL OR s.timestamp >= datetime($start_date))
           AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
           AND (size($src_types) = 0 OR toLower(coalesce(s.type, '')) IN $src_types)
         OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
+        WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id
         WITH s, collect(DISTINCT e) AS mentioned
-        OPTIONAL MATCH (:Entity)-[rel]->(:Entity)
+        OPTIONAL MATCH (a:Entity)-[rel]->(b:Entity)
         WHERE rel.source_id = s.id
+          AND rel.org_id = $org_id AND rel.workspace_id = $workspace_id
+          AND a.org_id = $org_id AND a.workspace_id = $workspace_id
+          AND b.org_id = $org_id AND b.workspace_id = $workspace_id
           AND size($valid_rels) > 0 AND type(rel) IN $valid_rels
           AND ($start_date IS NULL OR coalesce(rel.valid_from, rel.timestamp) >= datetime($start_date))
           AND ($end_date IS NULL OR coalesce(rel.valid_from, rel.timestamp) <= datetime($end_date))
@@ -1105,6 +1661,8 @@ class GraphStore:
                 dict(r)
                 for r in session.run(
                     cypher,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     start_date=eff_start,
                     end_date=eff_end,
                     src_types=src_types,
@@ -1133,6 +1691,9 @@ class GraphStore:
                 rel_query = """
                 MATCH (a:Entity)-[r]->(b:Entity)
                 WHERE r.source_id IN $source_ids
+                  AND a.org_id = $org_id AND a.workspace_id = $workspace_id
+                  AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                  AND r.org_id = $org_id AND r.workspace_id = $workspace_id
                   AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
                   AND (size($valid_rels) = 0 OR type(r) IN $valid_rels)
                   AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
@@ -1157,6 +1718,8 @@ class GraphStore:
                     dict(r)
                     for r in session.run(
                         rel_query,
+                        org_id=eff_org,
+                        workspace_id=eff_ws,
                         source_ids=source_ids,
                         valid_rels=valid_rels,
                         start_date=eff_start,
@@ -1218,7 +1781,6 @@ class GraphStore:
                 }
             )
 
-        # Preserve valid isolated entities mentioned directly by surviving in-window Sources
         for row in src_rows:
             for mn in row.get("mentioned_nodes") or []:
                 nid = mn.get("id")
@@ -1283,6 +1845,10 @@ class GraphStore:
         end_date: str | None = None,
         limit: int = 120,
         as_of: str | None = None,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> dict[str, Any]:
         if not self.available:
             return self.local_store.get_graph_view(
@@ -1293,8 +1859,16 @@ class GraphStore:
                 end_date=end_date,
                 limit=limit,
                 as_of=as_of,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
         has_time_filter = start_dt is not None or end_dt is not None
 
@@ -1308,10 +1882,12 @@ class GraphStore:
                 for r in session.run(
                     """
                     MATCH (e:Entity)
-                    WHERE ((size($valid_types) = 0 AND e.entity_type <> 'Date') OR e.entity_type IN $valid_types)
+                    WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id
+                      AND ((size($valid_types) = 0 AND e.entity_type <> 'Date') OR e.entity_type IN $valid_types)
                       AND ($search IS NULL OR toLower(coalesce(e.name, '')) CONTAINS $search)
                     OPTIONAL MATCH (s:Source)-[:MENTIONS]->(e)
-                    WHERE ($start_date IS NULL OR s.timestamp >= datetime($start_date))
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                      AND ($start_date IS NULL OR s.timestamp >= datetime($start_date))
                       AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
                     WITH e, count(DISTINCT s) AS src_cnt,
                          min(coalesce(s.timestamp_str, toString(s.timestamp))) AS first_seen,
@@ -1325,6 +1901,8 @@ class GraphStore:
                            last_seen AS last_seen
                     LIMIT $limit
                     """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     valid_types=valid_types,
                     search=search_str,
                     start_date=eff_start,
@@ -1340,7 +1918,10 @@ class GraphStore:
                     for r in session.run(
                         """
                         MATCH (a:Entity)-[r]->(b:Entity)
-                        WHERE a.canonical_key IN $node_ids AND b.canonical_key IN $node_ids
+                        WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id
+                          AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                          AND r.org_id = $org_id AND r.workspace_id = $workspace_id
+                          AND a.canonical_key IN $node_ids AND b.canonical_key IN $node_ids
                           AND (size($valid_rels) = 0 OR type(r) IN $valid_rels)
                           AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
                           AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
@@ -1355,6 +1936,8 @@ class GraphStore:
                                coalesce(r.uncertain, false) AS uncertain
                         ORDER BY r.timestamp ASC
                         """,
+                        org_id=eff_org,
+                        workspace_id=eff_ws,
                         node_ids=node_ids,
                         valid_rels=valid_rels,
                         start_date=eff_start,
@@ -1432,6 +2015,9 @@ class GraphStore:
         end_date: str | None = None,
         as_of: str | None = None,
         hops: int = 1,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> dict[str, Any] | None:
         if not self.available:
             return self.local_store.get_node_neighborhood(
@@ -1441,8 +2027,16 @@ class GraphStore:
                 end_date=end_date,
                 as_of=as_of,
                 hops=hops,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
         has_time_filter = start_dt is not None or end_dt is not None
         max_hops = max(1, min(3, int(hops)))
@@ -1451,12 +2045,15 @@ class GraphStore:
             node_rec = session.run(
                 """
                 MATCH (e:Entity)
-                WHERE e.canonical_key = $node_id OR toLower(coalesce(e.name, '')) = toLower($node_id)
+                WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id
+                  AND (e.canonical_key = $node_id OR toLower(coalesce(e.name, '')) = toLower($node_id))
                 RETURN e.canonical_key AS id, e.name AS name, e.entity_type AS type,
                        coalesce(e.confidence, 0.85) AS confidence,
                        e.first_seen AS first_seen, e.last_seen AS last_seen
                 LIMIT 1
                 """,
+                org_id=eff_org,
+                workspace_id=eff_ws,
                 node_id=node_id,
             ).single()
             if not node_rec:
@@ -1470,7 +2067,10 @@ class GraphStore:
                     for r in session.run(
                         """
                         MATCH (a:Entity)-[r]->(b:Entity)
-                        WHERE (a.canonical_key = $id OR b.canonical_key = $id)
+                        WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id
+                          AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                          AND r.org_id = $org_id AND r.workspace_id = $workspace_id
+                          AND (a.canonical_key = $id OR b.canonical_key = $id)
                           AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
                         RETURN a.canonical_key AS source, a.name AS source_name, a.entity_type AS source_type,
                                type(r) AS relation,
@@ -1481,12 +2081,13 @@ class GraphStore:
                         ORDER BY r.timestamp ASC
                         LIMIT $limit
                         """,
+                        org_id=eff_org,
+                        workspace_id=eff_ws,
                         id=resolved_id,
                         limit=limit,
                     )
                 ]
             else:
-                # Temporal-safe multi-hop BFS across edges strictly within [eff_start, eff_end]
                 frontier = [resolved_id]
                 visited = {resolved_id}
                 seen_rel_ids: set[str] = set()
@@ -1499,7 +2100,10 @@ class GraphStore:
                         for r in session.run(
                             """
                             MATCH (a:Entity)-[r]->(b:Entity)
-                            WHERE (a.canonical_key IN $frontier OR b.canonical_key IN $frontier)
+                            WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id
+                              AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                              AND r.org_id = $org_id AND r.workspace_id = $workspace_id
+                              AND (a.canonical_key IN $frontier OR b.canonical_key IN $frontier)
                               AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
                               AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
                               AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
@@ -1513,6 +2117,8 @@ class GraphStore:
                             ORDER BY r.timestamp ASC
                             LIMIT $limit
                             """,
+                            org_id=eff_org,
+                            workspace_id=eff_ws,
                             frontier=frontier,
                             start_date=eff_start,
                             end_date=eff_end,
@@ -1535,12 +2141,15 @@ class GraphStore:
                 rels.sort(key=lambda r: utc_sort_key(r.get("timestamp")))
                 rels = rels[:limit]
 
+            scoped_target_key = make_scoped_key(eff_org, eff_ws, resolved_id)
             sources = [
                 dict(r)
                 for r in session.run(
                     """
-                    MATCH (s:Source)-[:MENTIONS]->(e:Entity {canonical_key: $id})
-                    WHERE ($start_date IS NULL OR s.timestamp >= datetime($start_date))
+                    MATCH (s:Source)-[:MENTIONS]->(e:Entity {scoped_canonical_key: $scoped_id})
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                      AND e.org_id = $org_id AND e.workspace_id = $workspace_id
+                      AND ($start_date IS NULL OR s.timestamp >= datetime($start_date))
                       AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
                     RETURN s.id AS source_id, s.type AS source_type,
                            coalesce(s.source_name, s.type) AS source_name,
@@ -1550,6 +2159,9 @@ class GraphStore:
                     ORDER BY s.timestamp ASC
                     """,
                     id=resolved_id,
+                    scoped_id=scoped_target_key,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     start_date=eff_start,
                     end_date=eff_end,
                 )
@@ -1574,7 +2186,8 @@ class GraphStore:
                     for r in session.run(
                         """
                         MATCH (e:Entity)
-                        WHERE e.canonical_key IN $neighbor_ids AND e.entity_type <> 'Date'
+                        WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id
+                          AND e.canonical_key IN $neighbor_ids AND e.entity_type <> 'Date'
                         RETURN e.canonical_key AS id,
                                e.name AS name,
                                e.entity_type AS type,
@@ -1583,6 +2196,8 @@ class GraphStore:
                                e.last_seen AS last_seen
                         ORDER BY e.name ASC
                         """,
+                        org_id=eff_org,
+                        workspace_id=eff_ws,
                         neighbor_ids=neighbor_ids,
                     )
                 ]
@@ -1604,6 +2219,10 @@ class GraphStore:
         search: str | None = None,
         limit: int = 100,
         as_of: str | None = None,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> list[dict[str, Any]]:
         if not self.available:
             return self.local_store.get_timeline(
@@ -1616,8 +2235,16 @@ class GraphStore:
                 search=search,
                 limit=limit,
                 as_of=as_of,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
             )
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
         has_time_filter = start_dt is not None or end_dt is not None
 
@@ -1627,12 +2254,13 @@ class GraphStore:
                 for r in session.run(
                     """
                     MATCH (s:Source)
-                    WHERE ($start_date IS NULL OR s.timestamp >= datetime($start_date))
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                      AND ($start_date IS NULL OR s.timestamp >= datetime($start_date))
                       AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
                       AND ($source_type IS NULL OR toLower(coalesce(s.type, '')) = toLower($source_type))
                       AND ($search IS NULL OR toLower(coalesce(s.text, '')) CONTAINS toLower($search) OR toLower(coalesce(s.id, '')) CONTAINS toLower($search))
                     OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
-                    WHERE e.entity_type <> 'Date'
+                    WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id AND e.entity_type <> 'Date'
                     WITH s, collect(DISTINCT {name: e.name, type: e.entity_type}) AS entities
                     RETURN s.id AS source_id, s.type AS source_type,
                            coalesce(s.source_name, s.type) AS source_name,
@@ -1644,6 +2272,8 @@ class GraphStore:
                     ORDER BY s.timestamp ASC
                     LIMIT $limit
                     """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     start_date=eff_start,
                     end_date=eff_end,
                     source_type=source_type,
@@ -1659,7 +2289,11 @@ class GraphStore:
                 for rr in session.run(
                     """
                     MATCH (a:Entity)-[r]->(b:Entity)
-                    WHERE r.source_id IN $sids AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
+                    WHERE r.source_id IN $sids
+                      AND a.org_id = $org_id AND a.workspace_id = $workspace_id
+                      AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                      AND r.org_id = $org_id AND r.workspace_id = $workspace_id
+                      AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
                       AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
                       AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
                       AND ($start_date IS NULL OR r.valid_to IS NULL OR r.valid_to >= datetime($start_date))
@@ -1669,6 +2303,8 @@ class GraphStore:
                            r.source_id AS source_id, r.evidence AS evidence,
                            coalesce(r.confidence, 0.8) AS confidence, coalesce(r.uncertain, false) AS uncertain
                     """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                     sids=sids,
                     start_date=eff_start,
                     end_date=eff_end,
@@ -1732,6 +2368,10 @@ class GraphStore:
         end_date: str | None = None,
         limit: int = 100,
         as_of: str | None = None,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
     ) -> list[dict[str, Any]]:
         return self.get_timeline(
             start_date=start_date,
@@ -1740,19 +2380,40 @@ class GraphStore:
             source_type=source_type,
             search=search,
             limit=limit,
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
         )
 
-    def get_source_by_id(self, source_id: str) -> dict[str, Any] | None:
+    def get_source_by_id(
+        self,
+        source_id: str,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any] | None:
         if not self.available:
-            items = self.local_store.get_timeline(limit=500)
-            return next((item for item in items if item["source_id"] == source_id), None)
+            return self.local_store.get_source_by_id(
+                source_id,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        scoped_sid = make_scoped_key(eff_org, eff_ws, source_id)
         with self.driver.session() as session:
             row = session.run(
                 """
-                MATCH (s:Source {id: $source_id})
+                MATCH (s:Source {scoped_id: $scoped_source_id})
+                WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
                 OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
-                WHERE e.entity_type <> 'Date'
+                WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id AND e.entity_type <> 'Date'
                 RETURN s.id AS source_id, s.type AS source_type,
                        coalesce(s.source_name, s.type) AS source_name,
                        coalesce(s.original_ref, s.id) AS original_ref,
@@ -1764,6 +2425,9 @@ class GraphStore:
                 LIMIT 1
                 """,
                 source_id=source_id,
+                scoped_source_id=scoped_sid,
+                org_id=eff_org,
+                workspace_id=eff_ws,
             ).single()
             if not row:
                 return None
@@ -1773,7 +2437,11 @@ class GraphStore:
                 for rr in session.run(
                     """
                     MATCH (a:Entity)-[r]->(b:Entity)
-                    WHERE r.source_id = $source_id AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
+                    WHERE r.source_id = $source_id
+                      AND a.org_id = $org_id AND a.workspace_id = $workspace_id
+                      AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                      AND r.org_id = $org_id AND r.workspace_id = $workspace_id
+                      AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
                     RETURN a.name AS source_name, a.entity_type AS source_type, type(r) AS relation,
                            b.name AS target_name, b.entity_type AS target_type,
                            coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
@@ -1781,6 +2449,8 @@ class GraphStore:
                            coalesce(r.confidence, 0.8) AS confidence, coalesce(r.uncertain, false) AS uncertain
                     """,
                     source_id=source_id,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                 )
             ]
 
@@ -1806,20 +2476,51 @@ class GraphStore:
             "metadata": json.loads(d["metadata_json"]) if d.get("metadata_json") else {},
         }
 
-    def get_health_totals(self) -> dict[str, int]:
-        """Return lightweight graph counts for /api/health without expensive analytics or Louvain."""
+    def get_health_totals(
+        self,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, int]:
+        """Return lightweight tenant-scoped graph counts for /api/health without expensive analytics."""
         if not self.available:
-            return self.local_store.get_health_totals()
+            return self.local_store.get_health_totals(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         with self.driver.session() as session:
-            src_cnt = session.run("MATCH (s:Source) RETURN count(s) AS c").single()["c"]
-            syn_cnt = session.run(
-                "MATCH (s:Source) WHERE coalesce(s.synthetic, false) = true RETURN count(s) AS c"
+            src_cnt = session.run(
+                "MATCH (s:Source) WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id RETURN count(s) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
             ).single()["c"]
-            ent_cnt = session.run("MATCH (e:Entity) RETURN count(e) AS c").single()["c"]
-            rel_cnt = session.run("MATCH (:Entity)-[r]->(:Entity) RETURN count(r) AS c").single()["c"]
+            syn_cnt = session.run(
+                "MATCH (s:Source) WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id AND coalesce(s.synthetic, false) = true RETURN count(s) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            ).single()["c"]
+            ent_cnt = session.run(
+                "MATCH (e:Entity) WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id RETURN count(e) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            ).single()["c"]
+            rel_cnt = session.run(
+                "MATCH (a:Entity)-[r]->(b:Entity) WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id AND b.org_id = $org_id AND b.workspace_id = $workspace_id AND r.org_id = $org_id AND r.workspace_id = $workspace_id RETURN count(r) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            ).single()["c"]
             evt_cnt = session.run(
-                "MATCH (e:Entity) WHERE e.entity_type IN ['Event', 'Decision'] RETURN count(e) AS c"
+                "MATCH (e:Entity) WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id AND e.entity_type IN ['Event', 'Decision'] RETURN count(e) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
             ).single()["c"]
         return {
             "source_records": src_cnt,
@@ -1830,34 +2531,77 @@ class GraphStore:
             "communities": 0,
         }
 
-    def get_analytics(self) -> dict[str, Any]:
+    def get_analytics(
+        self,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any]:
         if not self.available:
-            return self.local_store.get_analytics()
+            return self.local_store.get_analytics(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
 
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
         with self.driver.session() as session:
-            src_cnt = session.run("MATCH (s:Source) RETURN count(s) AS c").single()["c"]
-            ent_cnt = session.run("MATCH (e:Entity) RETURN count(e) AS c").single()["c"]
-            rel_cnt = session.run("MATCH (:Entity)-[r]->(:Entity) RETURN count(r) AS c").single()["c"]
+            src_cnt = session.run(
+                "MATCH (s:Source) WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id RETURN count(s) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            ).single()["c"]
+            ent_cnt = session.run(
+                "MATCH (e:Entity) WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id RETURN count(e) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            ).single()["c"]
+            rel_cnt = session.run(
+                "MATCH (a:Entity)-[r]->(b:Entity) WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id AND b.org_id = $org_id AND b.workspace_id = $workspace_id AND r.org_id = $org_id AND r.workspace_id = $workspace_id RETURN count(r) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            ).single()["c"]
             evt_cnt = session.run(
-                "MATCH (e:Entity) WHERE e.entity_type IN ['Event', 'Decision'] RETURN count(e) AS c"
+                "MATCH (e:Entity) WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id AND e.entity_type IN ['Event', 'Decision'] RETURN count(e) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
             ).single()["c"]
             syn_cnt = session.run(
-                "MATCH (s:Source) WHERE coalesce(s.synthetic, false) = true RETURN count(s) AS c"
+                "MATCH (s:Source) WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id AND coalesce(s.synthetic, false) = true RETURN count(s) AS c",
+                org_id=eff_org,
+                workspace_id=eff_ws,
             ).single()["c"]
 
             ent_types = {
                 r["t"]: r["c"]
-                for r in session.run("MATCH (e:Entity) RETURN e.entity_type AS t, count(e) AS c")
+                for r in session.run(
+                    "MATCH (e:Entity) WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id RETURN e.entity_type AS t, count(e) AS c",
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                )
                 if r["t"]
             }
             rel_types = {
                 r["t"]: r["c"]
-                for r in session.run("MATCH (:Entity)-[r]->(:Entity) RETURN type(r) AS t, count(r) AS c")
+                for r in session.run(
+                    "MATCH (a:Entity)-[r]->(b:Entity) WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id AND b.org_id = $org_id AND b.workspace_id = $workspace_id AND r.org_id = $org_id AND r.workspace_id = $workspace_id RETURN type(r) AS t, count(r) AS c",
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                )
                 if r["t"]
             }
             src_types = {
                 r["t"]: r["c"]
-                for r in session.run("MATCH (s:Source) RETURN s.type AS t, count(s) AS c")
+                for r in session.run(
+                    "MATCH (s:Source) WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id RETURN s.type AS t, count(s) AS c",
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                )
                 if r["t"]
             }
             months = [
@@ -1865,9 +2609,12 @@ class GraphStore:
                 for r in session.run(
                     """
                     MATCH (s:Source)
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
                     WITH substring(coalesce(s.timestamp_str, toString(s.timestamp)), 0, 7) AS m
                     RETURN m, count(*) AS c ORDER BY m ASC
-                    """
+                    """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                 )
                 if r["m"]
             ]
@@ -1876,6 +2623,7 @@ class GraphStore:
                 for r in session.run(
                     """
                     MATCH (r:IngestionRun)
+                    WHERE r.org_id = $org_id AND r.workspace_id = $workspace_id
                     RETURN r.run_id AS run_id,
                            r.dataset_name AS dataset_name,
                            r.records_valid AS records_valid,
@@ -1887,7 +2635,9 @@ class GraphStore:
                            r.completed_at AS completed_at
                     ORDER BY r.completed_at DESC
                     LIMIT 10
-                    """
+                    """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                 )
             ]
             neo4j_invs = [
@@ -1895,6 +2645,7 @@ class GraphStore:
                 for r in session.run(
                     """
                     MATCH (i:Investigation)
+                    WHERE i.org_id = $org_id AND i.workspace_id = $workspace_id
                     RETURN i.session_id AS session_id,
                            i.question AS question,
                            i.evidence_count AS evidence_count,
@@ -1903,11 +2654,18 @@ class GraphStore:
                            i.timestamp AS timestamp
                     ORDER BY i.timestamp DESC
                     LIMIT 10
-                    """
+                    """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
                 )
             ]
 
-        graph_view = self.get_graph_view(limit=150)
+        graph_view = self.get_graph_view(
+            limit=150,
+            org_id=eff_org,
+            workspace_id=eff_ws,
+            tenant_context=tenant_context,
+        )
         comm_groups: dict[int, list[str]] = {}
         for node in graph_view["nodes"]:
             comm_groups.setdefault(node.get("community", 0), []).append(node["label"])
