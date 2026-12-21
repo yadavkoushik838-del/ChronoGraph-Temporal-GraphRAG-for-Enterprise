@@ -242,7 +242,7 @@ class GraphStore:
                 WHERE s.valid_from IS NULL OR s.tx_from IS NULL OR s.version IS NULL OR s.is_current IS NULL
                 SET s.valid_from = coalesce(s.valid_from, s.timestamp),
                     s.valid_from_str = coalesce(s.valid_from_str, s.timestamp_str, toString(s.timestamp)),
-                    s.tx_from = coalesce(s.tx_from, CASE WHEN s.ingested_at IS NOT NULL THEN datetime(s.ingested_at) ELSE coalesce(s.timestamp, datetime($tx_default)) END),
+                    s.tx_from = coalesce(s.tx_from, CASE WHEN s.ingested_at IS NOT NULL AND s.ingested_at <> '' THEN datetime(s.ingested_at) ELSE coalesce(s.timestamp, datetime($tx_default)) END),
                     s.tx_from_str = coalesce(s.tx_from_str, s.ingested_at, s.timestamp_str, $tx_default),
                     s.version = coalesce(s.version, 1),
                     s.is_current = coalesce(s.is_current, s.tx_to IS NULL)
@@ -267,7 +267,7 @@ class GraphStore:
                 """
                 MATCH (s:Source)
                 WHERE NOT (s)-[:HAS_VERSION]->(:SourceVersion)
-                  AND s.org_id IS NOT NULL AND s.workspace_id IS NOT NULL AND s.id IS NOT NULL
+                  AND s.org_id IS NOT NULL AND s.workspace_id IS NOT NULL AND s.id IS NOT NULL AND s.scoped_id IS NOT NULL
                 WITH s, coalesce(s.version, 1) AS ver, s.scoped_id + '::v' + toString(coalesce(s.version, 1)) AS sv_id
                 MERGE (sv:SourceVersion {scoped_version_id: sv_id})
                 SET sv.version_id = s.id + '::v' + toString(ver),
@@ -1300,7 +1300,7 @@ class GraphStore:
                 open_sv.tx_to_str = $tx_from,
                 open_sv.is_current = false,
                 open_sv.superseded_by = $source_id + '::v' + toString(next_ver)
-            WITH s, next_ver, create_new_version, collect(open_sv) AS prev_svs
+            WITH s, prev_ver, next_ver, create_new_version, collect(open_sv) AS prev_svs
             FOREACH (_ IN CASE WHEN create_new_version OR prev_ver = 0 THEN [1] ELSE [] END |
                 MERGE (new_sv:SourceVersion {scoped_version_id: $scoped_source_id + '::v' + toString(next_ver)})
                 SET new_sv.version_id = $source_id + '::v' + toString(next_ver),
@@ -2215,12 +2215,17 @@ class GraphStore:
                 )
                 candidates = [dict(r) for r in rows]
             except Exception:
+                candidates = []
+
+            if not candidates:
                 # Fallback to tenant-filtered cosine scan over :Source.embedding
+                # (handles both unindexed/legacy Neo4j instances and async vector-index lag right after ingest)
                 rows = session.run(
                     """
                     MATCH (s:Source)
                     WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
                       AND s.embedding IS NOT NULL
+                      AND ($include_history = true OR ($tx_as_of IS NULL AND s.tx_to IS NULL) OR ($tx_as_of IS NOT NULL AND coalesce(s.tx_from, s.timestamp) <= datetime($tx_as_of) AND (s.tx_to IS NULL OR datetime($tx_as_of) < s.tx_to)))
                       AND ($start_date IS NULL OR coalesce(s.valid_from, s.timestamp) >= datetime($start_date))
                       AND ($end_date IS NULL OR coalesce(s.valid_from, s.timestamp) <= datetime($end_date))
                       AND ($valid_at IS NULL OR (coalesce(s.valid_from, s.timestamp) <= datetime($valid_at) AND (s.valid_to IS NULL OR datetime($valid_at) < s.valid_to)))
@@ -2251,6 +2256,8 @@ class GraphStore:
                     start_date=eff_start,
                     end_date=eff_end,
                     valid_at=eff_vat,
+                    tx_as_of=eff_tx,
+                    include_history=include_history,
                     src_types=list(src_type_set),
                 )
                 for row in rows:

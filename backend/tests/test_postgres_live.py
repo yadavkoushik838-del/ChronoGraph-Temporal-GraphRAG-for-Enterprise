@@ -522,7 +522,7 @@ def test_postgres_phase34_worker_skip_locked_dlq_and_embeddings() -> None:
                             attempt_number=c["attempt_number"],
                             stage="test",
                             error="first failure",
-                            backoff_base_seconds=0.0,
+                            backoff_base_seconds=60.0,
                             permanent=False,
                         )
                     else:
@@ -539,7 +539,15 @@ def test_postgres_phase34_worker_skip_locked_dlq_and_embeddings() -> None:
             assert len(claimed_ids) == 6
             assert set(claimed_ids) == expected_ids
 
-            # Attempt 2 of j1 exhausts max_attempts -> dead_letter -> retry_job -> complete
+            # Backoff window holds j1 until next_run_at elapses; once expired, attempt 2 -> dead_letter -> retry -> complete
+            assert job_store.claim_next_job(worker_id="pg-w-early", lease_seconds=60) is None
+            job_tbl = job_store.tables["background_jobs"]
+            run_db_write_tx(
+                istore.engine,
+                lambda conn: conn.execute(
+                    job_tbl.update().where(job_tbl.c.job_id == j1["job_id"]).values(next_run_at=time.time() - 1.0)
+                ),
+            )
             c2 = job_store.claim_next_job(worker_id="pg-w-retry", lease_seconds=60)
             assert c2 is not None and c2["job_id"] == j1["job_id"] and c2["attempt_number"] == 2
             dlq = job_store.fail_job(
