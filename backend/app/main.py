@@ -8,7 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import routes_auth, routes_graph, routes_health, routes_ingestion, routes_query
+from app.api import routes_auth, routes_graph, routes_health, routes_ingestion, routes_jobs, routes_query
 from app.auth import IdentityConflictError, WorkspaceNotPartitionedError, tenant_context_scope
 from app.config import settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
@@ -41,6 +41,7 @@ async def lifespan(application: FastAPI):
                 graph_store=services.graph_store,
                 ollama_manager=services.ollama_manager,
                 include_failed=False,
+                vector_store=services.vector_store,
             )
             if recovery.get("recovered_attempted"):
                 logger.info(
@@ -70,6 +71,8 @@ async def lifespan(application: FastAPI):
         task_manager=services.task_manager,
         metrics=services.metrics,
     )
+    if settings.worker_embedded_enabled and services.worker_runner is not None:
+        services.worker_runner.start()
     logger.info(
         "ChronoGraph backend initialized.",
         extra={
@@ -271,6 +274,8 @@ def create_app() -> FastAPI:
     application.include_router(routes_health.workspace_router)
     application.include_router(routes_ingestion.router)
     application.include_router(routes_ingestion.workspace_router)
+    application.include_router(routes_jobs.router)
+    application.include_router(routes_jobs.workspace_router)
     application.include_router(routes_query.router)
     application.include_router(routes_query.workspace_router)
     application.include_router(routes_graph.router)

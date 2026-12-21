@@ -22,7 +22,10 @@ from app.db.tenant_stores import AuditLogStore, WorkspaceSettingsStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.observability import BackgroundTaskManager, MetricsRegistry
+from app.retrieval.embeddings import SemanticVectorEmbedder, VectorIndexStore
 from app.security import is_production_env, validate_cors_origins
+from app.workers.runner import WorkerRunner
+from app.workers.store import BackgroundJobStore
 
 logger = logging.getLogger("chronograph.lifecycle")
 
@@ -47,6 +50,9 @@ class ServiceContainer:
     revocation_store: TokenRevocationStore | None = None
     workspace_settings: WorkspaceSettingsStore | None = None
     audit_log_store: AuditLogStore | None = None
+    vector_store: VectorIndexStore | None = None
+    job_store: BackgroundJobStore | None = None
+    worker_runner: WorkerRunner | None = None
     metrics: MetricsRegistry = field(default_factory=MetricsRegistry)
     task_manager: BackgroundTaskManager | None = None
 
@@ -79,6 +85,32 @@ class ServiceContainer:
             self.revocation_store = TokenRevocationStore(
                 storage_dir=settings.storage_dir,
                 engine=self.identity_store.engine,
+            )
+        if self.vector_store is None:
+            self.vector_store = VectorIndexStore(
+                storage_dir=settings.storage_dir,
+                engine=self.identity_store.engine,
+                default_org_id=settings.default_org_id,
+                default_workspace_id=settings.default_workspace_id,
+                embedder=SemanticVectorEmbedder(ollama_manager=self.ollama_manager),
+            )
+        if self.job_store is None:
+            self.job_store = BackgroundJobStore(
+                storage_dir=settings.storage_dir,
+                engine=self.identity_store.engine,
+                default_org_id=settings.default_org_id,
+                default_workspace_id=settings.default_workspace_id,
+            )
+        if self.worker_runner is None:
+            self.worker_runner = WorkerRunner(
+                job_store=self.job_store,
+                graph_store=self.graph_store,
+                ollama_manager=self.ollama_manager,
+                connector_manager=self.connector_manager,
+                vector_store=self.vector_store,
+                identity_store=self.identity_store,
+                workspace_settings=self.workspace_settings,
+                metrics=self.metrics,
             )
         if self.oidc_authenticator is None:
             self.oidc_authenticator = _build_oidc_authenticator(self.revocation_store)
@@ -167,6 +199,18 @@ class ServiceContainer:
                         extra={"event": "shutdown.resource.error", "context": {"resource": "ollama_manager"}},
                     )
 
+            if self.worker_runner is not None:
+                try:
+                    self.worker_runner.stop(timeout_seconds=step_timeout)
+                except Exception as exc:
+                    err = f"worker_runner.stop:{type(exc).__name__}"
+                    errors.append(err)
+                    logger.warning(
+                        "Error during worker runner shutdown: %s",
+                        type(exc).__name__,
+                        extra={"event": "shutdown.resource.error", "context": {"resource": "worker_runner"}},
+                    )
+
             task_summary: dict[str, int] = {"tracked": 0, "joined": 0, "timed_out": 0}
             if self.task_manager is not None:
                 try:
@@ -200,6 +244,16 @@ class ServiceContainer:
                 self.connector_manager.close()
             except Exception as exc:
                 errors.append(f"connector_manager.close:{type(exc).__name__}")
+            if self.vector_store is not None:
+                try:
+                    self.vector_store.close()
+                except Exception as exc:
+                    errors.append(f"vector_store.close:{type(exc).__name__}")
+            if self.job_store is not None:
+                try:
+                    self.job_store.close()
+                except Exception as exc:
+                    errors.append(f"job_store.close:{type(exc).__name__}")
             if self.revocation_store is not None:
                 try:
                     self.revocation_store.close()
@@ -323,32 +377,65 @@ def build_services(storage_dir: str | None = None) -> ServiceContainer:
         storage_dir=resolved_storage,
         engine=shared_engine,
     )
+    graph_store = GraphStore(storage_dir=resolved_storage)
+    ollama_manager = OllamaClientManager()
+    connector_manager = ConnectorManager(
+        storage_dir=resolved_storage,
+        state_engine=shared_engine,
+    )
+    workspace_settings = WorkspaceSettingsStore(
+        resolved_storage,
+        engine=shared_engine,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+    )
+    audit_log_store = AuditLogStore(
+        resolved_storage,
+        engine=shared_engine,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+    )
+    vector_store = VectorIndexStore(
+        storage_dir=resolved_storage,
+        engine=shared_engine,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+        embedder=SemanticVectorEmbedder(ollama_manager=ollama_manager),
+    )
+    job_store = BackgroundJobStore(
+        storage_dir=resolved_storage,
+        engine=shared_engine,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+    )
+    metrics = MetricsRegistry()
+    worker_runner = WorkerRunner(
+        job_store=job_store,
+        graph_store=graph_store,
+        ollama_manager=ollama_manager,
+        connector_manager=connector_manager,
+        vector_store=vector_store,
+        identity_store=identity_store,
+        workspace_settings=workspace_settings,
+        metrics=metrics,
+    )
     return ServiceContainer(
-        graph_store=GraphStore(storage_dir=resolved_storage),
+        graph_store=graph_store,
         conversations=ConversationStore(
             resolved_storage,
             engine=shared_engine,
             default_org_id=settings.default_org_id,
             default_workspace_id=settings.default_workspace_id,
         ),
-        ollama_manager=OllamaClientManager(),
-        connector_manager=ConnectorManager(
-            storage_dir=resolved_storage,
-            state_engine=shared_engine,
-        ),
+        ollama_manager=ollama_manager,
+        connector_manager=connector_manager,
         identity_store=identity_store,
         oidc_authenticator=_build_oidc_authenticator(revocation_store),
         revocation_store=revocation_store,
-        workspace_settings=WorkspaceSettingsStore(
-            resolved_storage,
-            engine=shared_engine,
-            default_org_id=settings.default_org_id,
-            default_workspace_id=settings.default_workspace_id,
-        ),
-        audit_log_store=AuditLogStore(
-            resolved_storage,
-            engine=shared_engine,
-            default_org_id=settings.default_org_id,
-            default_workspace_id=settings.default_workspace_id,
-        ),
+        workspace_settings=workspace_settings,
+        audit_log_store=audit_log_store,
+        vector_store=vector_store,
+        job_store=job_store,
+        worker_runner=worker_runner,
+        metrics=metrics,
     )

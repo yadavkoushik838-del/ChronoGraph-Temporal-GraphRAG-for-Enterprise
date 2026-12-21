@@ -14,6 +14,7 @@ from app.auth import (
 )
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
+from app.models import SourceHistoryResponse
 
 
 def create_graph_router(prefix: str = "/api") -> APIRouter:
@@ -30,6 +31,9 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         as_of: str | None = Query(default=None),
+        valid_at: str | None = Query(default=None),
+        tx_as_of: str | None = Query(default=None),
+        include_history: bool = Query(default=False),
         limit: int = Query(default=120, ge=1, le=500),
         ctx: TenantContext = Depends(require_permission(PERM_WS_GRAPH_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
@@ -45,6 +49,9 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
                 end_date=end_date,
                 limit=limit,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 tenant_context=ctx,
             )
         except ValueError as exc:
@@ -61,6 +68,9 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         as_of: str | None = Query(default=None),
+        valid_at: str | None = Query(default=None),
+        tx_as_of: str | None = Query(default=None),
+        include_history: bool = Query(default=False),
         hops: int = Query(default=1, ge=1, le=3),
         limit: int = Query(default=40, ge=1, le=200),
         ctx: TenantContext = Depends(require_permission(PERM_WS_GRAPH_READ)),
@@ -73,6 +83,9 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
                 start_date=start_date,
                 end_date=end_date,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 hops=hops,
                 tenant_context=ctx,
             )
@@ -87,6 +100,9 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         as_of: str | None = Query(default=None),
+        valid_at: str | None = Query(default=None),
+        tx_as_of: str | None = Query(default=None),
+        include_history: bool = Query(default=False),
         person: str | None = Query(default=None),
         technology: str | None = Query(default=None),
         event_type: str | None = Query(default=None),
@@ -101,6 +117,9 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
                 start_date=start_date,
                 end_date=end_date,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 person=person,
                 technology=technology,
                 event_type=event_type,
@@ -124,6 +143,9 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         as_of: str | None = Query(default=None),
+        valid_at: str | None = Query(default=None),
+        tx_as_of: str | None = Query(default=None),
+        include_history: bool = Query(default=False),
         limit: int = Query(default=100, ge=1, le=500),
         ctx: TenantContext = Depends(require_permission(PERM_WS_SOURCES_READ)),
         graph_store: GraphStore = Depends(get_graph_store),
@@ -135,6 +157,9 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
                 start_date=start_date,
                 end_date=end_date,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 limit=limit,
                 tenant_context=ctx,
             )
@@ -152,6 +177,17 @@ def create_graph_router(prefix: str = "/api") -> APIRouter:
         if not record:
             raise HTTPException(status_code=404, detail=f"Source record {source_id!r} not found.")
         return record
+
+    @r.get("/sources/{source_id}/history", response_model=SourceHistoryResponse)
+    def get_source_history(
+        source_id: str,
+        ctx: TenantContext = Depends(require_permission(PERM_WS_SOURCES_READ)),
+        graph_store: GraphStore = Depends(get_graph_store),
+    ) -> SourceHistoryResponse:
+        hist = graph_store.get_source_history(source_id, tenant_context=ctx)
+        if not hist:
+            raise HTTPException(status_code=404, detail=f"Source record {source_id!r} not found.")
+        return SourceHistoryResponse(**hist)
 
     @r.get("/analytics")
     def get_analytics(

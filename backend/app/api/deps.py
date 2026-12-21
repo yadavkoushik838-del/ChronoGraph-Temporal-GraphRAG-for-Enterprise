@@ -27,8 +27,10 @@ from app.conversations.store import ConversationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
 from app.observability import MetricsRegistry, get_correlation_id
+from app.retrieval.embeddings import VectorIndexStore
 from app.security import ResolvedPrincipal, authenticate_request, is_production_env
 from app.services.container import ServiceContainer, build_services, validate_runtime_security
+from app.workers.store import BackgroundJobStore
 
 
 def get_services(request: Request) -> ServiceContainer:
@@ -88,6 +90,20 @@ def get_revocation_store(
 ) -> TokenRevocationStore:
     assert services.revocation_store is not None
     return services.revocation_store
+
+
+def get_vector_store(
+    services: ServiceContainer = Depends(get_services),
+) -> VectorIndexStore:
+    assert services.vector_store is not None
+    return services.vector_store
+
+
+def get_job_store(
+    services: ServiceContainer = Depends(get_services),
+) -> BackgroundJobStore:
+    assert services.job_store is not None
+    return services.job_store
 
 
 def _ensure_production_auth_configured(request: Request) -> ServiceContainer:

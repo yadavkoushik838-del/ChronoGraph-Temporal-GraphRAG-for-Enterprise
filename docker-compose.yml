@@ -284,6 +284,52 @@ services:
       - ./docker/keycloak:/opt/keycloak/data/import:ro
       - keycloak_data:/opt/keycloak/data/h2
 
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: chronograph-worker
+    restart: unless-stopped
+    stop_grace_period: 25s
+    profiles: ["with-worker"]
+    mem_limit: 1024m
+    env_file:
+      - .env
+    environment:
+      NEO4J_URI: bolt://neo4j:7687
+      IDENTITY_DATABASE_URL: ${DOCKER_IDENTITY_DATABASE_URL:-}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-chronograph}
+      POSTGRES_USER: ${POSTGRES_USER:-chronograph}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chronograph_dev_password}
+      OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      DATA_DIR: /app/data
+      CHRONOGRAPH_STORAGE_DIR: /app/state
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      WORKER_EMBEDDED_ENABLED: "false"
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      ALEMBIC_RUN_ON_START: "false"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - backend_state:/app/state
+    command: ["python", "-m", "app.workers.cli"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from app.db.database import resolve_control_plane_database_url, create_control_plane_engine; from sqlalchemy import text; e=create_control_plane_engine(resolve_control_plane_database_url()); c=e.connect(); c.execute(text('SELECT 1')); c.close(); e.dispose()"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+
 volumes:
   neo4j_data:
   postgres_data:

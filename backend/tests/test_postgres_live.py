@@ -14,6 +14,7 @@ from app.auth import (
     ROLE_ANALYST,
     ROLE_ORG_MEMBER,
     ROLE_ORG_OWNER,
+    ROLE_WS_ADMIN,
     IdentityConflictError,
     IdentityStore,
     RBACService,
@@ -30,6 +31,9 @@ from app.db import (
     run_db_write_tx,
     upgrade_database,
 )
+from app.ingestion.normalizer import next_transaction_timestamp, try_parse_utc_datetime
+from app.retrieval.embeddings import VectorIndexStore
+from app.workers.store import BackgroundJobStore
 
 
 def _pg_url() -> str:
@@ -162,14 +166,20 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
             ws_role=ROLE_ANALYST,
         )
 
-        upgrade_database(pg_url, "head")
+        upgrade_database(pg_url, "0003_security_persistence")
         assert get_current_revision(pg_url) == "0003_security_persistence"
 
-        # Inspect new PostgreSQL constraints, indexes, and widened cursor column
+        upgrade_database(pg_url, "head")
+        assert get_current_revision(pg_url) == "0004_phase34_hybrid_workers"
+
+        # Inspect new PostgreSQL constraints, indexes, and Phase 3.4 worker/embedding tables
         store = IdentityStore(tmpdir, database_url=pg_url, app_env="production")
         try:
             insp = inspect(store.engine)
             assert insp.has_table("revoked_tokens")
+            assert insp.has_table("background_jobs")
+            assert insp.has_table("background_job_attempts")
+            assert insp.has_table("source_embeddings")
             pk_cols = insp.get_pk_constraint("conversations")["constrained_columns"]
             assert pk_cols == ["org_id", "workspace_id", "session_id"]
             uq_names = {u["name"] for u in insp.get_unique_constraints("conversation_messages")}
@@ -181,7 +191,9 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
         finally:
             store.close()
 
-        # Verify reversible downgrade 0003 -> 0002 preserves existing conversation rows
+        # Verify reversible downgrade 0004 -> 0003 -> 0002 preserves existing conversation rows
+        downgrade_database(pg_url, "0003_security_persistence")
+        assert get_current_revision(pg_url) == "0003_security_persistence"
         downgrade_database(pg_url, "0002_tenant_persistence")
         assert get_current_revision(pg_url) == "0002_tenant_persistence"
         verify_engine = create_engine(pg_url)
@@ -203,7 +215,7 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
         assert get_current_revision(pg_url) is None
 
         upgrade_database(pg_url, "head")
-        assert get_current_revision(pg_url) == "0003_security_persistence"
+        assert get_current_revision(pg_url) == "0004_phase34_hybrid_workers"
 
 
 def test_postgres_transaction_rollback_and_varchar_bounds() -> None:
@@ -441,3 +453,169 @@ def test_postgres_distributed_token_revocation_and_workspace_settings() -> None:
         finally:
             istore1.close()
             istore2.close()
+
+
+def test_postgres_phase34_worker_skip_locked_dlq_and_embeddings() -> None:
+    pg_url = _pg_url()
+    _reset_db(pg_url)
+    upgrade_database(pg_url, "head")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        istore = IdentityStore(tmpdir, database_url=pg_url, app_env="production")
+        try:
+            org = istore.create_organization(slug="pg-w-org", name="PG Worker Org")
+            ws = istore.create_workspace(org_id=org["org_id"], slug="pg-w-ws", name="PG Worker WS")
+            ctx_custom = RBACService.build_tenant_context(
+                org_id=org["org_id"],
+                workspace_id=ws["workspace_id"],
+                principal_id="pg-worker-user",
+                principal_type="user",
+                org_role=ROLE_ORG_OWNER,
+                ws_role=ROLE_WS_ADMIN,
+            )
+
+            job_store = BackgroundJobStore(engine=istore.engine, app_env="production")
+            vec_store = VectorIndexStore(engine=istore.engine, app_env="production")
+
+            # 1. PostgreSQL UNIQUE idempotency check
+            j1, d1 = job_store.enqueue_job(
+                job_type="reindex_embeddings",
+                payload={"idx": 0},
+                idempotency_key="pg-idem-key",
+                max_attempts=2,
+            )
+            j1_dup, d2 = job_store.enqueue_job(
+                job_type="reindex_embeddings",
+                payload={"idx": 0},
+                idempotency_key="pg-idem-key",
+                max_attempts=2,
+            )
+            assert d1 is False and d2 is True
+            assert j1_dup["job_id"] == j1["job_id"]
+
+            expected_ids = {j1["job_id"]}
+            for idx in range(1, 6):
+                j, _ = job_store.enqueue_job(
+                    job_type="reindex_embeddings",
+                    payload={"idx": idx},
+                    max_attempts=2,
+                )
+                expected_ids.add(j["job_id"])
+
+            # 2. Concurrent SKIP LOCKED claims across 4 workers must claim every job exactly once
+            claimed_ids: list[str] = []
+            claim_lock = threading.Lock()
+            barrier = threading.Barrier(4)
+
+            def _claim_loop(wid: str) -> None:
+                barrier.wait(timeout=10.0)
+                while True:
+                    c = job_store.claim_next_job(worker_id=wid, lease_seconds=60)
+                    if c is None:
+                        return
+                    with claim_lock:
+                        claimed_ids.append(c["job_id"])
+                    if c["job_id"] == j1["job_id"]:
+                        job_store.fail_job(
+                            c["job_id"],
+                            worker_id=wid,
+                            attempt_number=c["attempt_number"],
+                            stage="test",
+                            error="first failure",
+                            backoff_base_seconds=0.0,
+                            permanent=False,
+                        )
+                    else:
+                        job_store.complete_job(
+                            c["job_id"],
+                            worker_id=wid,
+                            attempt_number=c["attempt_number"],
+                            result={"ok": True},
+                        )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(_claim_loop, [f"pg-w-{i}" for i in range(4)]))
+
+            assert len(claimed_ids) == 6
+            assert set(claimed_ids) == expected_ids
+
+            # Attempt 2 of j1 exhausts max_attempts -> dead_letter -> retry_job -> complete
+            c2 = job_store.claim_next_job(worker_id="pg-w-retry", lease_seconds=60)
+            assert c2 is not None and c2["job_id"] == j1["job_id"] and c2["attempt_number"] == 2
+            dlq = job_store.fail_job(
+                j1["job_id"],
+                worker_id="pg-w-retry",
+                attempt_number=2,
+                stage="test",
+                error="second failure",
+                backoff_base_seconds=0.0,
+                permanent=False,
+            )
+            assert dlq["status"] == "dead_letter"
+            requeued = job_store.retry_job(j1["job_id"])
+            assert requeued["status"] == "queued" and requeued["attempts"] == 0
+            c3 = job_store.claim_next_job(worker_id="pg-w-replay", lease_seconds=60)
+            assert c3 is not None and c3["job_id"] == j1["job_id"]
+            done = job_store.complete_job(
+                j1["job_id"],
+                worker_id="pg-w-replay",
+                attempt_number=c3["attempt_number"],
+                result={"replayed": True},
+            )
+            assert done["status"] == "completed"
+
+            # 3. Live PostgreSQL bitemporal source_embeddings partitioning & tx_as_of filtering
+            t_mid = next_transaction_timestamp()
+            vec_store.upsert_record_embeddings(
+                [
+                    {
+                        "id": "pg-emb-1",
+                        "title": "AWS Cost Spike",
+                        "text": "AWS NAT Gateway egress charges rose sharply.",
+                        "valid_from": "2023-03-01T10:00:00Z",
+                        "transaction_time": "2023-03-01T10:00:00Z",
+                    },
+                    {
+                        "id": "pg-emb-2",
+                        "title": "GCP Migration",
+                        "text": "Engineering approved Cloud SQL and GCP migration.",
+                        "valid_from": "2023-08-28T10:00:00Z",
+                        "transaction_time": t_mid,
+                    },
+                ],
+                tenant_context=ctx_custom,
+            )
+            # Isolated from default workspace
+            assert vec_store.search_similar("AWS NAT Gateway egress") == []
+            hits_custom = vec_store.search_similar("AWS NAT Gateway egress", tenant_context=ctx_custom)
+            assert any(h["source_id"] == "pg-emb-1" for h in hits_custom)
+
+            vec_store.mark_bitemporal_state("pg-emb-1", tx_to=t_mid, is_current=False, tenant_context=ctx_custom)
+            curr_hits = vec_store.search_similar("AWS NAT Gateway egress", tenant_context=ctx_custom, include_history=False)
+            assert all(h["source_id"] != "pg-emb-1" for h in curr_hits)
+            hist_hits = vec_store.search_similar(
+                "AWS NAT Gateway egress",
+                tenant_context=ctx_custom,
+                tx_as_of_dt=try_parse_utc_datetime("2023-04-01T00:00:00Z"),
+                include_history=False,
+            )
+            assert any(h["source_id"] == "pg-emb-1" for h in hist_hits)
+        finally:
+            istore.close()
+
+    # 4. Verify Alembic 0004 populated downgrade -> 0003 preserves organizations/workspaces -> re-upgrade head
+    downgrade_database(pg_url, "0003_security_persistence")
+    assert get_current_revision(pg_url) == "0003_security_persistence"
+    pg_eng = create_engine(pg_url)
+    try:
+        tbls = set(inspect(pg_eng).get_table_names())
+        assert "background_jobs" not in tbls
+        assert "source_embeddings" not in tbls
+        with pg_eng.connect() as conn:
+            cnt = conn.execute(text("SELECT count(*) FROM organizations WHERE slug = 'pg-w-org'")).scalar()
+            assert cnt == 1
+    finally:
+        pg_eng.dispose()
+
+    upgrade_database(pg_url, "head")
+    assert get_current_revision(pg_url) == "0004_phase34_hybrid_workers"

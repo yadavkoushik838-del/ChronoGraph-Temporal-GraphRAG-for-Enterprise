@@ -14,6 +14,7 @@ from app.api.deps import (
     get_services,
     require_permission,
 )
+from app.api.routes_jobs import build_poll_url
 from app.auth import (
     PERM_PLATFORM_METRICS_READ,
     PERM_WS_CONNECTOR_READ_MASKED,
@@ -31,7 +32,7 @@ from app.connectors.manager import ConnectorManager
 from app.db.tenant_stores import WorkspaceSettingsStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
-from app.models import ConnectorSyncRequest, SettingsUpdateRequest
+from app.models import ConnectorSyncRequest, JobEnqueueResponse, SettingsUpdateRequest
 from app.observability import MetricsRegistry, get_correlation_id, redact_secrets
 from app.security import authenticate_request, is_production_env, rate_limiter
 from app.services.container import ServiceContainer
@@ -305,21 +306,54 @@ def create_workspace_admin_router(prefix: str = "/api") -> APIRouter:
     def sync_connector(
         provider: str,
         request: ConnectorSyncRequest | None = None,
+        async_mode: bool = Query(default=False),
+        idempotency_key: str | None = Query(default=None),
         ctx: TenantContext = Depends(require_permission(PERM_WS_CONNECTOR_SYNC)),
         graph_store: GraphStore = Depends(get_graph_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
         connector_manager: ConnectorManager = Depends(get_connector_manager),
         metrics: MetricsRegistry = Depends(get_metrics),
         services: ServiceContainer = Depends(get_services),
-    ) -> dict[str, Any]:
+    ) -> Any:
         req = request or ConnectorSyncRequest()
         try:
+            connector_manager.get_connector(provider)
             ws_cfg = (
                 services.workspace_settings.get(tenant_context=ctx)
                 if services.workspace_settings is not None
                 else {}
             )
             mode = "heuristic" if not req.use_llm_extraction else ws_cfg.get("extraction_mode")
+            if async_mode:
+                if services.job_store is None:
+                    raise HTTPException(status_code=503, detail="Background job store is unavailable.")
+                job, deduplicated = services.job_store.enqueue_job(
+                    job_type="connector_sync",
+                    payload={
+                        "provider": provider,
+                        "since": req.since,
+                        "targets": req.targets,
+                        "limit": req.limit,
+                        "extraction_mode": mode,
+                        "model_name": ws_cfg.get("ollama_model"),
+                    },
+                    idempotency_key=idempotency_key,
+                    tenant_context=ctx,
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content=JobEnqueueResponse(
+                        job_id=job["job_id"],
+                        org_id=job["org_id"],
+                        workspace_id=job["workspace_id"],
+                        job_type=job["job_type"],
+                        status=job["status"],
+                        stage=job["stage"],
+                        deduplicated=deduplicated,
+                        poll_url=build_poll_url(prefix, job["job_id"], job["workspace_id"]),
+                        correlation_id=job.get("correlation_id"),
+                    ).model_dump(),
+                )
             return connector_manager.sync_connector(
                 provider,
                 graph_store=graph_store,

@@ -20,6 +20,7 @@ from app.auth import (
 )
 from app.extraction.extractor import extract_structured_record
 from app.extraction.ollama_client import OllamaClientManager
+from app.ingestion.normalizer import next_transaction_timestamp
 from app.ingestion.pipeline import IngestionPipeline
 from app.observability import MetricsRegistry, get_correlation_id, redact_secrets
 
@@ -174,6 +175,7 @@ def persist_normalized_records(
     record_indices: dict[str, int] | None = None,
     tenant_context: TenantContext | None = None,
     model_name: str | None = None,
+    vector_store: Any | None = None,
 ) -> dict[str, Any]:
     """Extract entities/relationships and persist atomic source+graph state for normalized records.
 
@@ -205,6 +207,8 @@ def persist_normalized_records(
     modes_used: set[str] = set()
 
     succeeded_ids: list[str] = []
+    succeeded_records_data: list[dict[str, Any]] = []
+    entities_by_source_id: dict[str, list[str]] = {}
     succeeded_updates = 0
     concurrent_duplicates = 0
     failed_records: list[dict[str, Any]] = []
@@ -354,8 +358,45 @@ def persist_normalized_records(
                 if persisted_neo4j:
                     stored_neo4j += 1
                 succeeded_ids.append(rid)
+                succeeded_records_data.append(record_dict)
+                entities_by_source_id[rid] = [e.name for e in extraction.entities if getattr(e, "name", None)]
                 if is_update:
                     succeeded_updates += 1
+
+        if succeeded_records_data:
+            try:
+                emb_payload: dict[str, tuple[list[float], str]] = {}
+                if vector_store is not None:
+                    emb_payload = vector_store.upsert_record_embeddings(
+                        succeeded_records_data,
+                        entities_by_source_id=entities_by_source_id,
+                        tenant_context=ctx,
+                    )
+                else:
+                    from app.retrieval.embeddings import SemanticVectorEmbedder
+
+                    embedder = SemanticVectorEmbedder()
+                    inputs = [
+                        (
+                            f"{r.get('title') or ''} {r.get('text') or ''}".strip(),
+                            entities_by_source_id.get(str(r.get("id") or "")),
+                        )
+                        for r in succeeded_records_data
+                    ]
+                    vecs, model_tag = embedder.embed_texts(inputs, prefer_ollama=False)
+                    for r, v in zip(succeeded_records_data, vecs, strict=True):
+                        if r.get("id"):
+                            emb_payload[str(r["id"])] = (v, model_tag)
+                upd_emb_fn = getattr(graph_store, "update_source_embeddings", None)
+                if emb_payload and callable(upd_emb_fn):
+                    upd_kwargs = _filter_supported_kwargs(upd_emb_fn, {"tenant_context": ctx})
+                    upd_emb_fn(emb_payload, **upd_kwargs)
+            except Exception as exc:
+                logger.warning(
+                    "Vector embedding indexing failed non-fatally: %s",
+                    type(exc).__name__,
+                    extra={"event": "ingestion.embedding.warning", "context": {"error_type": type(exc).__name__}},
+                )
 
         final_valid = len(succeeded_ids)
         final_updated = succeeded_updates if normalized_records else records_updated
@@ -415,6 +456,7 @@ def ingest_records_batch(
     metrics: MetricsRegistry | None = None,
     tenant_context: TenantContext | None = None,
     model_name: str | None = None,
+    vector_store: Any | None = None,
 ) -> dict[str, Any]:
     """Validate, deduplicate/reconcile, extract structured knowledge, and persist with failure-safe state."""
     ctx = tenant_context or get_current_tenant_context()
@@ -475,6 +517,7 @@ def ingest_records_batch(
             record_indices=record_indices,
             tenant_context=ctx,
             model_name=model_name,
+            vector_store=vector_store,
         )
 
         combined_errors = [e.model_dump() for e in batch.errors] + persisted["processing_errors"]
@@ -522,7 +565,7 @@ def ingest_records_batch(
                     "records_duplicates": persisted["records_duplicates"],
                     "records_failed": persisted["records_failed"],
                     "duration_ms": round(duration_sec * 1000.0, 2),
-                    "neo4j_persisted": graph_store.available,
+                    "neo4j_persisted": bool(getattr(graph_store, "available", False)),
                     "org_id": ctx.org_id if ctx else None,
                     "workspace_id": ctx.workspace_id if ctx else None,
                 },
@@ -543,7 +586,7 @@ def ingest_records_batch(
             "entities_extracted": persisted["entities_extracted"],
             "relationships_extracted": persisted["relationships_extracted"],
             "extraction_mode": persisted["extraction_mode"],
-            "demo_mode": not graph_store.available,
+            "demo_mode": not bool(getattr(graph_store, "available", False)),
             "errors": combined_errors,
             "succeeded_records": persisted["succeeded_records"],
             "failed_records": failed_records,
@@ -557,6 +600,7 @@ def recover_incomplete_ingestions(
     include_failed: bool = True,
     max_attempts: int = DEFAULT_RECOVERY_MAX_ATTEMPTS,
     extraction_mode: str | None = None,
+    vector_store: Any | None = None,
 ) -> dict[str, Any]:
     """Recover interrupted ('pending' or stale 'processing') and retryable 'failed' records per tenant."""
     list_fn = getattr(graph_store, "list_incomplete_ingestion_states", None)
@@ -634,6 +678,7 @@ def recover_incomplete_ingestions(
             extraction_mode=extraction_mode,
             allow_content_updates=True,
             tenant_context=recovery_ctx,
+            vector_store=vector_store,
         )
         total_succeeded += res["records_valid"]
         total_failed += res["records_failed"]
@@ -669,3 +714,121 @@ def _call_write_extraction(
         },
     )
     return bool(fn(extraction, **kwargs))
+
+
+def execute_bitemporal_correction(
+    *,
+    target_source_id: str,
+    text: str,
+    correction_source_id: str | None = None,
+    correction_type: str = "amendment",
+    timestamp: str | None = None,
+    valid_from: str | None = None,
+    valid_to: str | None = None,
+    close_target_valid_to: str | None = None,
+    reason: str = "Historical correction",
+    author: str | None = None,
+    extraction_mode: str | None = None,
+    model_name: str | None = None,
+    graph_store: Any,
+    ollama_manager: OllamaClientManager | None = None,
+    vector_store: Any | None = None,
+    tenant_context: TenantContext | None = None,
+) -> dict[str, Any]:
+    """Validate, extract, and persist a non-destructive bitemporal correction and update vector state."""
+    ctx = tenant_context or get_current_tenant_context()
+    enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
+    with tenant_context_scope(ctx):
+        target_src = graph_store.get_source_by_id(target_source_id, tenant_context=ctx)
+        if target_src is None:
+            raise KeyError(f"Source record {target_source_id!r} not found.")
+
+        corr_sid = (correction_source_id or f"{target_source_id}--corr-{uuid.uuid4().hex[:8]}").strip()
+        tx_now = next_transaction_timestamp()
+        raw_corr = {
+            "id": corr_sid,
+            "source_type": target_src.get("source_type") or "document",
+            "source_name": target_src.get("source_name") or "DOCUMENT",
+            "original_ref": target_src.get("original_ref") or corr_sid,
+            "timestamp": timestamp or valid_from or target_src.get("timestamp") or tx_now,
+            "valid_from": valid_from or timestamp or target_src.get("valid_from") or target_src.get("timestamp"),
+            "valid_to": valid_to,
+            "transaction_time": tx_now,
+            "supersedes_source_id": target_source_id,
+            "correction_type": correction_type,
+            "author": author or target_src.get("author"),
+            "team": target_src.get("team"),
+            "text": text,
+        }
+        pipeline = IngestionPipeline(existing_ids=set(), existing_hashes=set())
+        batch = pipeline.process_batch(
+            [raw_corr],
+            dataset_name="bitemporal_correction",
+            allow_overwrite_ids=True,
+            allow_content_updates=True,
+        )
+        if batch.errors or not batch.normalized_records:
+            reason_msg = batch.errors[0].reason if batch.errors else "Invalid correction record."
+            raise ValueError(reason_msg)
+
+        corr_dict = batch.normalized_records[0].model_dump()
+        corr_dict["transaction_time"] = tx_now
+        extraction = extract_structured_record(
+            corr_dict,
+            mode=extraction_mode,
+            ollama_manager=ollama_manager,
+            model_name=model_name,
+        )
+        res = graph_store.apply_bitemporal_correction(
+            target_source_id=target_source_id,
+            correction_extraction=extraction,
+            correction_record=corr_dict,
+            correction_type=correction_type,
+            close_valid_to=close_target_valid_to,
+            reason=reason,
+            tenant_context=ctx,
+        )
+
+        eff_close_vt = close_target_valid_to or (
+            corr_dict.get("valid_from") if correction_type == "state_transition" else None
+        )
+        try:
+            if vector_store is not None:
+                vector_store.mark_bitemporal_state(
+                    target_source_id,
+                    valid_to=eff_close_vt,
+                    tx_to=None if correction_type == "state_transition" else res.get("tx_time"),
+                    is_current=(correction_type == "state_transition"),
+                    tenant_context=ctx,
+                )
+            if correction_type != "retraction":
+                ent_names = [e.name for e in extraction.entities if getattr(e, "name", None)]
+                emb_payload_corr: dict[str, tuple[list[float], str]] = {}
+                if vector_store is not None:
+                    emb_payload_corr = vector_store.upsert_record_embeddings(
+                        [corr_dict],
+                        entities_by_source_id={corr_sid: ent_names},
+                        tenant_context=ctx,
+                    )
+                else:
+                    from app.retrieval.embeddings import SemanticVectorEmbedder
+
+                    vecs, mtag = SemanticVectorEmbedder().embed_texts(
+                        [(f"{corr_dict.get('title') or ''} {corr_dict.get('text') or ''}".strip(), ent_names)],
+                        prefer_ollama=False,
+                    )
+                    emb_payload_corr = {corr_sid: (vecs[0], mtag)}
+                upd_fn = getattr(graph_store, "update_source_embeddings", None)
+                if emb_payload_corr and callable(upd_fn):
+                    upd_fn(emb_payload_corr, **_filter_supported_kwargs(upd_fn, {"tenant_context": ctx}))
+        except Exception as exc:
+            logger.warning(
+                "Bitemporal correction vector update failed non-fatally: %s",
+                type(exc).__name__,
+                extra={"event": "correction.embedding.warning", "context": {"error_type": type(exc).__name__}},
+            )
+
+        return {
+            **res,
+            "correlation_id": ctx.correlation_id if ctx else get_correlation_id(),
+        }

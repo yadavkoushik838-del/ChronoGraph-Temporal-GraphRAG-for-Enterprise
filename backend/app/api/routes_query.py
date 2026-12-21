@@ -58,6 +58,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
             metrics=metrics,
             tenant_context=ctx,
             workspace_settings=services.workspace_settings,
+            vector_store=services.vector_store,
         )
 
     @r.post(
@@ -81,6 +82,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
             metrics=metrics,
             tenant_context=ctx,
             workspace_settings=services.workspace_settings,
+            vector_store=services.vector_store,
         )
 
     @r.get("/conversations")

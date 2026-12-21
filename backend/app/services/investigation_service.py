@@ -21,7 +21,7 @@ from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
-from app.models import ChatTurn, Evidence, QueryRequest, QueryResponse
+from app.models import ChatTurn, ConflictDetail, Evidence, QueryRequest, QueryResponse
 from app.observability import (
     MetricsRegistry,
     get_correlation_id,
@@ -367,6 +367,7 @@ def run_query(
     metrics: MetricsRegistry | None = None,
     tenant_context: TenantContext | None = None,
     workspace_settings: Any | None = None,
+    vector_store: Any | None = None,
 ) -> QueryResponse:
     started_perf = time.monotonic()
     failed = False
@@ -390,10 +391,16 @@ def run_query(
                 conversations,
                 tenant_context=ctx,
             )
-            retrieval = retrieve_temporal_context(effective_request, graph_store)
+            retrieval = retrieve_temporal_context(
+                effective_request,
+                graph_store,
+                tenant_context=ctx,
+                vector_store=vector_store,
+            )
             evidence_rows = retrieval["evidence"]
             subgraph = retrieval["subgraph"]
             query_plan = retrieval["query_plan"]
+            conflict_dicts = retrieval.get("conflicts") or []
 
             synthesis = synthesize_answer(
                 question=request.question,
@@ -404,6 +411,7 @@ def run_query(
                 mode=ws_synthesis_mode,
                 model_name=ws_ollama_model,
                 ollama_manager=ollama_manager,
+                conflicts=conflict_dicts,
             )
 
             evidence_models = [
@@ -413,16 +421,26 @@ def run_query(
                     source_name=row.get("source_name") or row["source_type"].upper(),
                     original_ref=row.get("original_ref") or row["source_id"],
                     timestamp=row["timestamp"],
+                    valid_from=row.get("valid_from") or row["timestamp"],
+                    valid_to=row.get("valid_to"),
+                    tx_from=row.get("tx_from"),
+                    tx_to=row.get("tx_to"),
+                    version=int(row.get("version") or 1),
+                    superseded=bool(row.get("superseded", False)),
+                    superseded_by=row.get("superseded_by"),
                     text=row["text"],
                     author=row.get("author"),
                     team=row.get("team"),
                     entities=row.get("entities", []),
                     relationships=row.get("relationships", []),
                     relevance_reason=row.get("relevance_reason", ""),
+                    retrieval_channels=row.get("retrieval_channels", []),
+                    hybrid_score=row.get("hybrid_score"),
                     metadata=row.get("metadata", {}),
                 )
                 for row in evidence_rows
             ]
+            conflict_models = [ConflictDetail(**c) for c in conflict_dicts]
             evidence_count = len(evidence_models)
             citations = build_citations(evidence_rows)
             followups = suggest_follow_up_questions(request.question, evidence_rows)
@@ -446,6 +464,7 @@ def run_query(
                 citations=citations,
                 subgraph=subgraph,
                 query_plan=query_plan,
+                conflicts=conflict_models,
                 follow_up_questions=followups,
                 session_id=request.session_id,
                 graph_available=graph_store.available,
@@ -512,6 +531,7 @@ def stream_query(
     metrics: MetricsRegistry | None = None,
     tenant_context: TenantContext | None = None,
     workspace_settings: Any | None = None,
+    vector_store: Any | None = None,
 ) -> StreamingResponse:
     started_perf = time.monotonic()
     ctx = tenant_context or get_current_tenant_context()
@@ -531,10 +551,16 @@ def stream_query(
             conversations,
             tenant_context=ctx,
         )
-        retrieval = retrieve_temporal_context(effective_request, graph_store)
+        retrieval = retrieve_temporal_context(
+            effective_request,
+            graph_store,
+            tenant_context=ctx,
+            vector_store=vector_store,
+        )
         evidence_rows = retrieval["evidence"]
         subgraph = retrieval["subgraph"]
         query_plan = retrieval["query_plan"]
+        conflict_dicts = retrieval.get("conflicts") or []
         followups = suggest_follow_up_questions(request.question, evidence_rows)
         cid = ctx.correlation_id if ctx else get_correlation_id()
 
@@ -550,6 +576,7 @@ def stream_query(
                 "citations": [c.model_dump() for c in build_citations(evidence_rows)],
                 "subgraph": subgraph,
                 "query_plan": query_plan.model_dump(),
+                "conflicts": conflict_dicts,
                 "follow_up_questions": followups,
                 "graph_available": graph_store.available,
                 "correlation_id": cid,
@@ -566,6 +593,7 @@ def stream_query(
                 mode=ws_synthesis_mode,
                 model_name=ws_ollama_model,
                 ollama_manager=ollama_manager,
+                conflicts=conflict_dicts,
             ):
                 if chunk["type"] == "token":
                     yield f"data: {json.dumps(chunk)}\n\n"
@@ -584,6 +612,7 @@ def stream_query(
                             **final_payload,
                             "evidence": evidence_rows,
                             "subgraph": subgraph,
+                            "conflicts": conflict_dicts,
                             "follow_up_questions": followups,
                             "query_plan": query_plan.model_dump(),
                         },
@@ -595,6 +624,7 @@ def stream_query(
                 else:
                     final_payload["session_id"] = None
                 final_payload["graph_available"] = graph_store.available
+                final_payload["conflicts"] = conflict_dicts
                 final_payload["follow_up_questions"] = followups
                 final_payload["correlation_id"] = cid
                 yield f"data: {json.dumps(final_payload)}\n\n"
