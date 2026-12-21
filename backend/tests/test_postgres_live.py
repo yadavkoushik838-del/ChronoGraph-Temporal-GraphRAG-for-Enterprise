@@ -8,7 +8,7 @@ import time
 import uuid
 
 import pytest
-from sqlalchemy import and_, inspect, select
+from sqlalchemy import MetaData, and_, create_engine, inspect, select, text
 
 from app.auth import (
     ROLE_ANALYST,
@@ -39,9 +39,21 @@ def _pg_url() -> str:
     return url
 
 
+def _reset_db(pg_url: str) -> None:
+    """Drop all tables cleanly so prior 0003-only fixtures do not block 0003->0002 downgrades."""
+    eng = create_engine(pg_url)
+    try:
+        md = MetaData()
+        md.reflect(bind=eng)
+        if md.tables:
+            md.drop_all(bind=eng)
+    finally:
+        eng.dispose()
+
+
 def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
     pg_url = _pg_url()
-    downgrade_database(pg_url, "base")
+    _reset_db(pg_url)
     assert get_current_revision(pg_url) is None
 
     upgrade_database(pg_url, "0001_identity_rbac")
@@ -51,21 +63,104 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
     assert get_current_revision(pg_url) == "0002_tenant_persistence"
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        # Populate conversations & messages at 0002 before upgrading to 0003
-        bootstrap = IdentityStore(tmpdir, database_url=pg_url, app_env="development")
-        org = bootstrap.create_organization(slug="pg-mig-org", name="PG Mig Org")
-        ws = bootstrap.create_workspace(org_id=org["org_id"], slug="pg-mig-ws", name="PG Mig WS")
+        # Populate schema directly at 0002 via SQL (never metadata.create_all at 0003) before upgrading to 0003
+        org_id = "org-pg-mig"
+        ws_id = "ws-pg-mig"
+        sess_id = "sess-pg-mig"
+        now_iso = "2026-12-21T00:00:00Z"
+        seed_engine = create_engine(pg_url)
+        try:
+            with seed_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO organizations (org_id, slug, name, status, created_at, updated_at) "
+                        "VALUES (:org_id, :slug, :name, :status, :created_at, :updated_at)"
+                    ),
+                    {
+                        "org_id": org_id,
+                        "slug": "pg-mig-org",
+                        "name": "PG Mig Org",
+                        "status": "active",
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    },
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO workspaces "
+                        "(workspace_id, org_id, slug, name, classification, status, created_at, updated_at) "
+                        "VALUES (:ws_id, :org_id, :slug, :name, :cls, :status, :created_at, :updated_at)"
+                    ),
+                    {
+                        "ws_id": ws_id,
+                        "org_id": org_id,
+                        "slug": "pg-mig-ws",
+                        "name": "PG Mig WS",
+                        "cls": "standard",
+                        "status": "active",
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    },
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO conversations "
+                        "(session_id, org_id, workspace_id, created_by_user_id, visibility, title, created_at, updated_at) "
+                        "VALUES (:sid, :org_id, :ws_id, :uid, :vis, :title, :created_at, :updated_at)"
+                    ),
+                    {
+                        "sid": sess_id,
+                        "org_id": org_id,
+                        "ws_id": ws_id,
+                        "uid": "pg-mig-user",
+                        "vis": "workspace",
+                        "title": "Before 0003 question",
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    },
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO conversation_messages "
+                        "(message_id, session_id, org_id, workspace_id, seq_index, role, content, timestamp, metadata_json) "
+                        "VALUES (:mid, :sid, :org_id, :ws_id, :seq, :role, :content, :ts, :meta)"
+                    ),
+                    [
+                        {
+                            "mid": "msg-pg-0",
+                            "sid": sess_id,
+                            "org_id": org_id,
+                            "ws_id": ws_id,
+                            "seq": 0,
+                            "role": "user",
+                            "content": "Before 0003 question",
+                            "ts": now_iso,
+                            "meta": "{}",
+                        },
+                        {
+                            "mid": "msg-pg-1",
+                            "sid": sess_id,
+                            "org_id": org_id,
+                            "ws_id": ws_id,
+                            "seq": 1,
+                            "role": "assistant",
+                            "content": "Before 0003 answer",
+                            "ts": now_iso,
+                            "meta": "{}",
+                        },
+                    ],
+                )
+        finally:
+            seed_engine.dispose()
+
         ctx = RBACService.build_tenant_context(
-            org_id=org["org_id"],
-            workspace_id=ws["workspace_id"],
+            org_id=org_id,
+            workspace_id=ws_id,
             principal_id="pg-mig-user",
             principal_type="user",
             org_role=ROLE_ORG_OWNER,
             ws_role=ROLE_ANALYST,
         )
-        conv = ConversationStore(tmpdir, engine=bootstrap.engine, auto_migrate=False)
-        created_sess = conv.append_turn(None, "Before 0003 question", {"answer": "Before 0003 answer"}, tenant_context=ctx)
-        bootstrap.close()
 
         upgrade_database(pg_url, "head")
         assert get_current_revision(pg_url) == "0003_security_persistence"
@@ -81,7 +176,7 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
             assert "uq_conv_messages_tenant_seq" in uq_names
 
             conv2 = ConversationStore(tmpdir, engine=store.engine, auto_migrate=False)
-            reloaded = conv2.get_session(created_sess["session_id"], tenant_context=ctx)
+            reloaded = conv2.get_session(sess_id, tenant_context=ctx)
             assert reloaded is not None and len(reloaded["messages"]) == 2
         finally:
             store.close()
@@ -89,6 +184,21 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
         # Verify reversible downgrade 0003 -> 0002 preserves existing conversation rows
         downgrade_database(pg_url, "0002_tenant_persistence")
         assert get_current_revision(pg_url) == "0002_tenant_persistence"
+        verify_engine = create_engine(pg_url)
+        try:
+            with verify_engine.connect() as conn:
+                c_cnt = conn.execute(
+                    text("SELECT count(*) FROM conversations WHERE session_id = :sid"),
+                    {"sid": sess_id},
+                ).scalar_one()
+                m_cnt = conn.execute(
+                    text("SELECT count(*) FROM conversation_messages WHERE session_id = :sid"),
+                    {"sid": sess_id},
+                ).scalar_one()
+                assert int(c_cnt) == 1
+                assert int(m_cnt) == 2
+        finally:
+            verify_engine.dispose()
         downgrade_database(pg_url, "base")
         assert get_current_revision(pg_url) is None
 
@@ -98,7 +208,7 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
 
 def test_postgres_transaction_rollback_and_varchar_bounds() -> None:
     pg_url = _pg_url()
-    downgrade_database(pg_url, "base")
+    _reset_db(pg_url)
     upgrade_database(pg_url, "head")
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -148,7 +258,7 @@ def test_postgres_transaction_rollback_and_varchar_bounds() -> None:
 
 def test_postgres_concurrent_identity_bootstrap_and_last_owner() -> None:
     pg_url = _pg_url()
-    downgrade_database(pg_url, "base")
+    _reset_db(pg_url)
     upgrade_database(pg_url, "head")
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -216,7 +326,7 @@ def test_postgres_concurrent_identity_bootstrap_and_last_owner() -> None:
 
 def test_postgres_concurrent_conversation_seq_and_tenant_isolation() -> None:
     pg_url = _pg_url()
-    downgrade_database(pg_url, "base")
+    _reset_db(pg_url)
     upgrade_database(pg_url, "head")
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -295,7 +405,7 @@ def test_postgres_concurrent_conversation_seq_and_tenant_isolation() -> None:
 
 def test_postgres_distributed_token_revocation_and_workspace_settings() -> None:
     pg_url = _pg_url()
-    downgrade_database(pg_url, "base")
+    _reset_db(pg_url)
     upgrade_database(pg_url, "head")
 
     with tempfile.TemporaryDirectory() as tmpdir:
