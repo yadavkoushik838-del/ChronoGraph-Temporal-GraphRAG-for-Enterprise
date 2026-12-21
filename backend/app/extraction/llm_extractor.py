@@ -17,7 +17,7 @@ from app.extraction.models import (
     LLMExtractionPayload,
     LLMRelationshipItem,
 )
-from app.extraction.ollama_client import OllamaClientManager
+from app.extraction.ollama_client import OllamaClientManager, resolve_manager_active_model
 
 
 _SYSTEM_PROMPT = """You are a precise enterprise forensic knowledge-graph extractor.
@@ -115,9 +115,11 @@ def _evidence_matches(evidence: str, text: str) -> bool:
 def extract_with_ollama(
     record: dict[str, Any],
     ollama_manager: OllamaClientManager | None = None,
+    *,
+    model_name: str | None = None,
 ) -> ExtractionResult:
     manager = ollama_manager or OllamaClientManager()
-    available, active_model, _, error = manager.resolve_active_model()
+    available, active_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
     if not available or not active_model:
         raise RuntimeError(error or "Ollama service or model unavailable.")
 

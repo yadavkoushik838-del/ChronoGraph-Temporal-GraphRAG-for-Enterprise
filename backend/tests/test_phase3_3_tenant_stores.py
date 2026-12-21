@@ -102,11 +102,24 @@ def test_conversation_store_tenant_partitioning_visibility_and_legacy_backfill()
             assert priv_a["session_id"] not in listed_a2
             assert conv.get_session(priv_a["session_id"], tenant_context=ctx_a2) is None
 
-            # Cross-tenant read, append, and delete fail closed
+            # Cross-tenant read, append, and delete never expose or modify Tenant A sessions (zero existence oracle)
             assert conv.get_session(shared_a["session_id"], tenant_context=ctx_b) is None
             assert conv.delete_session(shared_a["session_id"], tenant_context=ctx_b) is False
-            with pytest.raises(PermissionError, match="does not belong to workspace"):
-                conv.append_turn(shared_a["session_id"], "Hijack", {"answer": "x"}, tenant_context=ctx_b)
+            non_oracle_b = conv.append_turn(shared_a["session_id"], "Probe", {"answer": "b"}, tenant_context=ctx_b)
+            assert non_oracle_b["session_id"] != shared_a["session_id"]
+            assert non_oracle_b["workspace_id"] == ctx_b.workspace_id
+            assert conv.get_session(shared_a["session_id"], tenant_context=ctx_a1)["messages"] == []
+
+            # Identical custom session_ids across tenants never collide
+            s_a = conv.create_session("Tenant A Custom", session_id="custom-shared-sid", tenant_context=ctx_a1)
+            s_b = conv.create_session("Tenant B Custom", session_id="custom-shared-sid", tenant_context=ctx_b)
+            assert s_a["session_id"] == s_b["session_id"] == "custom-shared-sid"
+            assert conv.get_session("custom-shared-sid", tenant_context=ctx_a1)["title"] == "Tenant A Custom"
+            assert conv.get_session("custom-shared-sid", tenant_context=ctx_b)["title"] == "Tenant B Custom"
+
+            # Same-workspace private session remains protected against other users in the same workspace
+            with pytest.raises(PermissionError, match="private conversation"):
+                conv.append_turn(priv_a["session_id"], "Sneak", {"answer": "x"}, tenant_context=ctx_a2)
 
             # Re-open same DB simulates restart durability
             conv2 = ConversationStore(tmpdir, engine=istore.engine)

@@ -507,7 +507,7 @@ def test_migrate_default_tenant_all_stores_end_to_end_idempotency() -> None:
             storage_dir=tmp,
             app_env="test",
         )
-        assert rep1["database_current_revision"] == "0002_tenant_persistence"
+        assert rep1["database_current_revision"] == "0003_security_persistence"
         assert rep1["conversations_imported"] == 1
         assert rep1["connector_watermarks_imported"] == 1
         assert rep1["local_graph_migrated"]["migrated"] is True
@@ -519,8 +519,8 @@ def test_migrate_default_tenant_all_stores_end_to_end_idempotency() -> None:
             storage_dir=tmp,
             app_env="test",
         )
-        assert rep2["database_previous_revision"] == "0002_tenant_persistence"
-        assert rep2["database_current_revision"] == "0002_tenant_persistence"
+        assert rep2["database_previous_revision"] == "0003_security_persistence"
+        assert rep2["database_current_revision"] == "0003_security_persistence"
         assert rep2["conversations_imported"] == 0
         assert rep2["connector_watermarks_imported"] == 0
         assert rep2["local_graph_migrated"]["migrated"] is False

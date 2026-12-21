@@ -17,6 +17,7 @@ def extract_structured_record(
     record: dict[str, Any] | NormalizedRecord,
     mode: str | None = None,
     ollama_manager: OllamaClientManager | None = None,
+    model_name: str | None = None,
 ) -> ExtractionResult:
     """Extract entities and temporal relationships using LlamaIndex + Ollama or heuristic fallback."""
     payload = record.model_dump() if isinstance(record, NormalizedRecord) else dict(record)
@@ -24,7 +25,7 @@ def extract_structured_record(
 
     if selected_mode in {"auto", "ollama"}:
         try:
-            result = extract_with_ollama(payload, ollama_manager=ollama_manager)
+            result = extract_with_ollama(payload, ollama_manager=ollama_manager, model_name=model_name)
             # Ensure baseline date entity is attached if LLM omitted it
             if result.timestamp and not any(e.type == "Date" for e in result.entities):
                 from app.extraction.models import ExtractedEntity

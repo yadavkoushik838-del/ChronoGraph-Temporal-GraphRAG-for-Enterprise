@@ -140,6 +140,8 @@ class WorkspaceSettingsStore:
         tbl = self.tables["workspace_settings"]
         now = _now_iso()
         clean_model = (ollama_model or "").strip() or None if ollama_model is not None else None
+        if clean_model is not None and len(clean_model) > 128:
+            raise ValueError("ollama_model exceeds maximum length of 128 characters.")
         actor = updated_by_user_id
         if actor is None and tenant_context is not None:
             actor = tenant_context.principal_id
@@ -235,17 +237,22 @@ class AuditLogStore:
         safe_meta = redact_secrets(safe_meta_raw)
         tbl = self.tables["audit_events"]
 
+        def _clip(val: str | None, max_len: int) -> str | None:
+            if val is None:
+                return None
+            return str(val)[:max_len]
+
         row = {
             "audit_id": aid,
-            "org_id": org_id,
-            "workspace_id": workspace_id,
-            "actor_principal_id": actor_principal_id,
-            "actor_type": actor_type,
-            "action": action,
-            "resource_type": resource_type,
-            "resource_id": resource_id,
-            "outcome": outcome,
-            "correlation_id": cid or None,
+            "org_id": _clip(org_id, 64),
+            "workspace_id": _clip(workspace_id, 64),
+            "actor_principal_id": _clip(actor_principal_id or "", 128) or "",
+            "actor_type": _clip(actor_type or "user", 32) or "user",
+            "action": _clip(action or "", 128) or "",
+            "resource_type": _clip(resource_type or "authz", 64) or "authz",
+            "resource_id": _clip(resource_id or "", 128) or "",
+            "outcome": _clip(outcome or "", 32) or "",
+            "correlation_id": _clip(cid, 64) or None,
             "metadata_json": safe_meta,
             "created_at": now,
         }

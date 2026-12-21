@@ -8,6 +8,7 @@ from sqlalchemy import (
     Index,
     Integer,
     MetaData,
+    PrimaryKeyConstraint,
     String,
     Table,
     Text,
@@ -103,7 +104,7 @@ def build_control_plane_metadata() -> tuple[MetaData, dict[str, Table]]:
     conversations = Table(
         "conversations",
         md,
-        Column("session_id", String(64), primary_key=True),
+        Column("session_id", String(64), nullable=False),
         Column("org_id", String(64), nullable=False),
         Column("workspace_id", String(64), nullable=False),
         Column("created_by_user_id", String(64), nullable=True),
@@ -111,6 +112,7 @@ def build_control_plane_metadata() -> tuple[MetaData, dict[str, Table]]:
         Column("title", String(256), nullable=False),
         Column("created_at", String(40), nullable=False),
         Column("updated_at", String(40), nullable=False),
+        PrimaryKeyConstraint("org_id", "workspace_id", "session_id", name="pk_conversations_tenant_session"),
         ForeignKeyConstraint(
             ["org_id", "workspace_id"],
             ["workspaces.org_id", "workspaces.workspace_id"],
@@ -123,12 +125,7 @@ def build_control_plane_metadata() -> tuple[MetaData, dict[str, Table]]:
         "conversation_messages",
         md,
         Column("message_id", String(64), primary_key=True),
-        Column(
-            "session_id",
-            String(64),
-            ForeignKey("conversations.session_id", ondelete="CASCADE"),
-            nullable=False,
-        ),
+        Column("session_id", String(64), nullable=False),
         Column("org_id", String(64), nullable=False),
         Column("workspace_id", String(64), nullable=False),
         Column("seq_index", Integer, nullable=False),
@@ -136,7 +133,13 @@ def build_control_plane_metadata() -> tuple[MetaData, dict[str, Table]]:
         Column("content", Text, nullable=False),
         Column("timestamp", String(40), nullable=False),
         Column("metadata_json", Text, nullable=False, default="{}"),
-        Index("ix_conv_messages_session_seq", "session_id", "seq_index"),
+        ForeignKeyConstraint(
+            ["org_id", "workspace_id", "session_id"],
+            ["conversations.org_id", "conversations.workspace_id", "conversations.session_id"],
+            name="fk_conv_messages_conversation",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("org_id", "workspace_id", "session_id", "seq_index", name="uq_conv_messages_tenant_seq"),
         Index("ix_conv_messages_tenant", "org_id", "workspace_id"),
     )
 
@@ -146,7 +149,7 @@ def build_control_plane_metadata() -> tuple[MetaData, dict[str, Table]]:
         Column("org_id", String(64), primary_key=True),
         Column("workspace_id", String(64), primary_key=True),
         Column("provider", String(32), primary_key=True),
-        Column("cursor", String(128), nullable=True),
+        Column("cursor", Text, nullable=True),
         Column("target_cursors_json", Text, nullable=False, default="{}"),
         Column("last_sync_at", String(40), nullable=True),
         Column("last_attempt_at", String(40), nullable=True),
@@ -197,6 +200,15 @@ def build_control_plane_metadata() -> tuple[MetaData, dict[str, Table]]:
         Index("ix_audit_events_corr", "correlation_id"),
     )
 
+    revoked_tokens = Table(
+        "revoked_tokens",
+        md,
+        Column("jti", String(256), primary_key=True),
+        Column("expires_at", Float, nullable=False),
+        Column("revoked_at", Float, nullable=False),
+        Index("ix_revoked_tokens_expires_at", "expires_at"),
+    )
+
     return md, {
         "organizations": organizations,
         "users": users,
@@ -208,4 +220,5 @@ def build_control_plane_metadata() -> tuple[MetaData, dict[str, Table]]:
         "connector_watermarks": connector_watermarks,
         "workspace_settings": workspace_settings,
         "audit_events": audit_events,
+        "revoked_tokens": revoked_tokens,
     }

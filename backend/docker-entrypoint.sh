@@ -34,12 +34,17 @@ fi
 
 # Run Alembic migrations deterministically when PostgreSQL is configured
 if [ "${ALEMBIC_RUN_ON_START:-auto}" != "false" ] && [ -f "/app/alembic.ini" ]; then
-  case "${IDENTITY_DATABASE_URL:-}" in
-    postgres://*|postgresql://*|postgresql+*)
-      echo "Applying PostgreSQL control-plane Alembic migrations..."
-      python -m alembic -c /app/alembic.ini upgrade head
-      ;;
-  esac
+  if [ -n "${CHRONOGRAPH_POSTGRES_HOST:-}" ] || [ -n "${POSTGRES_HOST:-}" ]; then
+    echo "Applying PostgreSQL control-plane Alembic migrations..."
+    python -m alembic -c /app/alembic.ini upgrade head
+  else
+    case "${IDENTITY_DATABASE_URL:-}" in
+      postgres://*|postgresql://*|postgresql+*)
+        echo "Applying PostgreSQL control-plane Alembic migrations..."
+        python -m alembic -c /app/alembic.ini upgrade head
+        ;;
+    esac
+  fi
 fi
 
 exec "$@"

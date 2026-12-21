@@ -5,7 +5,7 @@ import re
 from typing import Any, Iterator
 
 from app.config import settings
-from app.extraction.ollama_client import OllamaClientManager
+from app.extraction.ollama_client import OllamaClientManager, resolve_manager_active_model
 from app.models import ChatTurn, CitationDetail, QueryPlanSummary, StructuredAnswerSections
 
 logger = logging.getLogger(__name__)
@@ -253,6 +253,7 @@ def synthesize_answer(
     conversation_history: list[ChatTurn] | None = None,
     query_plan: QueryPlanSummary | None = None,
     mode: str | None = None,
+    model_name: str | None = None,
     ollama_manager: OllamaClientManager | None = None,
 ) -> dict[str, Any]:
     """Generate a citation-verified historical explanation using Ollama or deterministic fallback."""
@@ -276,7 +277,7 @@ def synthesize_answer(
             from llama_index.core.llms import ChatMessage
 
             manager = ollama_manager or OllamaClientManager()
-            available, active_model, _, error = manager.resolve_active_model()
+            available, active_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
             if not available or not active_model:
                 raise RuntimeError(error or "Ollama unavailable")
 
@@ -325,6 +326,7 @@ def stream_synthesize_answer(
     conversation_history: list[ChatTurn] | None = None,
     query_plan: QueryPlanSummary | None = None,
     mode: str | None = None,
+    model_name: str | None = None,
     ollama_manager: OllamaClientManager | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield incremental answer tokens and final verified metadata for SSE streaming."""
@@ -350,7 +352,7 @@ def stream_synthesize_answer(
             from llama_index.core.llms import ChatMessage
 
             manager = ollama_manager or OllamaClientManager()
-            available, active_model, _, error = manager.resolve_active_model()
+            available, active_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
             if not available or not active_model:
                 raise RuntimeError(error or "Ollama unavailable")
 

@@ -73,6 +73,11 @@ def test_docker_compose_and_dockerfiles_valid():
     }.issubset(set(services.keys()))
     assert services["airflow-webserver"]["profiles"] == ["with-airflow"]
     assert services["airflow-scheduler"]["profiles"] == ["with-airflow"]
+    assert services["airflow-webserver"]["depends_on"]["postgres"]["condition"] == "service_healthy"
+    assert services["airflow-webserver"]["depends_on"]["backend"]["condition"] == "service_healthy"
+    assert services["airflow-scheduler"]["depends_on"]["postgres"]["condition"] == "service_healthy"
+    assert services["airflow-scheduler"]["depends_on"]["backend"]["condition"] == "service_healthy"
+    assert services["backend"]["environment"]["POSTGRES_HOST"] == "postgres"
 
     volumes = compose.get("volumes", {})
     assert {"neo4j_data", "backend_state", "ollama_data", "airflow_db_data", "airflow_logs"}.issubset(
@@ -97,6 +102,7 @@ def test_ci_workflow_valid():
     assert {
         "backend-ci",
         "neo4j-integration-ci",
+        "postgres-integration-ci",
         "frontend-ci",
         "security-and-compose-ci",
     }.issubset(set(jobs.keys()))
@@ -108,6 +114,10 @@ def test_ci_workflow_valid():
         "compileall",
         "python -m pytest",
         "test_neo4j_live.py",
+        "test_postgres_live.py",
+        "postgres:16-alpine",
+        "CHRONOGRAPH_TEST_POSTGRES_URL",
+        "with-keycloak",
         "neo4j:5",
         "npm run typecheck",
         "npm run lint",

@@ -12,6 +12,10 @@ import httpx
 import jwt
 from jwt import PyJWK
 from jwt.exceptions import InvalidTokenError
+from sqlalchemy import and_, delete, select
+from sqlalchemy.dialects import postgresql as pg_dialect
+from sqlalchemy.dialects import sqlite as sqlite_dialect
+from sqlalchemy.engine import Connection, Engine
 
 from app.observability import write_json_atomic
 
@@ -67,13 +71,64 @@ class VerifiedTokenClaims:
 
 
 class TokenRevocationStore:
-    """Thread-safe denylist tracking revoked token JTIs until their expiration."""
+    """Thread-safe, PostgreSQL-backed (or dev/test SQLite/JSON) denylist tracking revoked JTIs."""
 
-    def __init__(self, storage_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        storage_dir: str | Path | None = None,
+        *,
+        engine: Engine | None = None,
+        database_url: str | None = None,
+        app_env: str | None = None,
+    ) -> None:
+        from app.config import settings
+        from app.db.database import (
+            SQLITE_ALLOWED_ENVS,
+            create_control_plane_engine,
+            resolve_control_plane_database_url,
+        )
+        from app.db.schema import build_control_plane_metadata
+
         self._lock = threading.Lock()
-        self._file_path = (Path(storage_dir) / "revoked_tokens.json") if storage_dir else None
+        self._owns_engine = False
+        self.engine: Engine | None = None
+        self._tables: dict[str, Any] = {}
+        self._file_path: Path | None = None
         self._revoked: dict[str, float] = {}
-        self._load()
+
+        env = (app_env if app_env is not None else settings.app_env or "development").strip().lower()
+        if engine is not None:
+            self.engine = engine
+        elif (database_url or "").strip():
+            resolved_url = resolve_control_plane_database_url(
+                database_url=database_url,
+                storage_dir=storage_dir,
+                app_env=env,
+            )
+            self.engine = create_control_plane_engine(resolved_url)
+            self._owns_engine = True
+        elif env not in SQLITE_ALLOWED_ENVS:
+            # In production, try resolving configured PostgreSQL URL before failing closed.
+            resolved_url = resolve_control_plane_database_url(
+                database_url=None,
+                storage_dir=storage_dir,
+                app_env=env,
+            )
+            self.engine = create_control_plane_engine(resolved_url)
+            self._owns_engine = True
+
+        if self.engine is not None:
+            metadata, tables = build_control_plane_metadata()
+            self._tables = tables
+            if self._owns_engine and env in SQLITE_ALLOWED_ENVS:
+                metadata.create_all(self.engine)
+        else:
+            self._file_path = (Path(storage_dir) / "revoked_tokens.json") if storage_dir else None
+            self._load()
+
+    def close(self) -> None:
+        if self._owns_engine and self.engine is not None:
+            self.engine.dispose()
 
     def _load(self) -> None:
         if not self._file_path or not self._file_path.exists():
@@ -100,9 +155,39 @@ class TokenRevocationStore:
         clean = (jti or "").strip()
         if not clean:
             raise ValueError("jti is required to revoke an individual token.")
-        expires_at = float(exp) if exp is not None else (time.time() + 86400.0)
+        now = time.time()
+        expires_at = float(exp) if exp is not None else (now + 86400.0)
+        if expires_at <= now:
+            raise ValueError("Token revocation expiration must be in the future.")
+
+        if self.engine is not None:
+            from app.db.database import run_db_write_tx, sqlite_lock_scope
+
+            tbl = self._tables["revoked_tokens"]
+
+            def _tx(conn: Connection) -> None:
+                conn.execute(delete(tbl).where(tbl.c.expires_at <= now))
+                insert_fn = (
+                    pg_dialect.insert(tbl)
+                    if getattr(conn.dialect, "name", "") == "postgresql"
+                    else sqlite_dialect.insert(tbl)
+                )
+                stmt = insert_fn.values(
+                    jti=clean,
+                    expires_at=expires_at,
+                    revoked_at=now,
+                ).on_conflict_do_update(
+                    index_elements=[tbl.c.jti],
+                    set_={"expires_at": expires_at, "revoked_at": now},
+                )
+                conn.execute(stmt)
+
+            with sqlite_lock_scope(self._lock, self.engine):
+                run_db_write_tx(self.engine, _tx)
+            return
+
         with self._lock:
-            self._prune_unlocked(time.time())
+            self._prune_unlocked(now)
             self._revoked[clean] = expires_at
             self._save_unlocked()
 
@@ -111,6 +196,26 @@ class TokenRevocationStore:
         if not clean:
             return False
         now = time.time()
+        if self.engine is not None:
+            from app.db.database import run_db_write_tx, sqlite_lock_scope
+
+            tbl = self._tables["revoked_tokens"]
+            with sqlite_lock_scope(self._lock, self.engine):
+                with self.engine.connect() as conn:
+                    row = conn.execute(
+                        select(tbl.c.expires_at).where(tbl.c.jti == clean)
+                    ).first()
+                if row is None:
+                    return False
+                exp_val = float(row[0])
+                if exp_val <= now:
+                    def _cleanup(conn: Connection) -> None:
+                        conn.execute(delete(tbl).where(and_(tbl.c.jti == clean, tbl.c.expires_at <= now)))
+
+                    run_db_write_tx(self.engine, _cleanup)
+                    return False
+                return True
+
         with self._lock:
             exp = self._revoked.get(clean)
             if exp is None:

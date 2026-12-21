@@ -51,6 +51,34 @@ except ImportError:  # pragma: no cover - lightweight stub for non-Airflow test 
             return other
 
 
+def _resolve_dag_tenant_context(
+    context: dict[str, Any],
+    *,
+    org_id: str | None = None,
+    workspace_id: str | None = None,
+    correlation_id: str | None = None,
+):
+    from app.auth import ROLE_WS_ADMIN, RBACService
+    from app.config import settings
+
+    dag_run = context.get("dag_run")
+    conf = getattr(dag_run, "conf", None) if dag_run is not None else None
+    conf_dict = conf if isinstance(conf, dict) else {}
+    eff_org = (org_id or conf_dict.get("org_id") or settings.default_org_id or "default-org").strip()
+    eff_ws = (
+        workspace_id or conf_dict.get("workspace_id") or settings.default_workspace_id or "default-workspace"
+    ).strip()
+    return RBACService.build_tenant_context(
+        org_id=eff_org,
+        workspace_id=eff_ws,
+        principal_id="airflow:scheduler",
+        principal_type="service_account",
+        org_role=None,
+        ws_role=ROLE_WS_ADMIN,
+        correlation_id=correlation_id or "airflow-dag",
+    )
+
+
 def _on_task_failure(context: dict[str, Any]) -> None:
     from app.observability import redact_secrets
 
@@ -72,11 +100,19 @@ def task_load_sources(**context) -> list[dict[str, Any]]:
     return records
 
 
-def task_validate_and_normalize(graph_store: Any = None, **context) -> dict[str, Any]:
+def task_validate_and_normalize(
+    graph_store: Any = None,
+    *,
+    org_id: str | None = None,
+    workspace_id: str | None = None,
+    **context,
+) -> dict[str, Any]:
     """Validate, normalize UTC timestamps, and incrementally deduplicate against the graph store."""
+    from app.auth import tenant_context_scope
     from app.graph.neo4j_store import GraphStore
     from app.ingestion.pipeline import IngestionPipeline
 
+    ctx = _resolve_dag_tenant_context(context, org_id=org_id, workspace_id=workspace_id)
     ti = context.get("ti")
     raw_records = ti.xcom_pull(task_ids="load_staged_sample_datasets") if ti else None
     if raw_records is None:
@@ -85,13 +121,14 @@ def task_validate_and_normalize(graph_store: Any = None, **context) -> dict[str,
     owns_store = graph_store is None
     store = graph_store or GraphStore()
     try:
-        if hasattr(store, "get_seen_id_hashes"):
-            seen_id_hashes = store.get_seen_id_hashes()
-            seen_ids = set(seen_id_hashes.keys())
-            seen_hashes = {h for h in seen_id_hashes.values() if h}
-        else:
-            seen_ids, seen_hashes = store.get_seen_keys()
-            seen_id_hashes = {}
+        with tenant_context_scope(ctx):
+            if hasattr(store, "get_seen_id_hashes"):
+                seen_id_hashes = store.get_seen_id_hashes(tenant_context=ctx)
+                seen_ids = set(seen_id_hashes.keys())
+                seen_hashes = {h for h in seen_id_hashes.values() if h}
+            else:
+                seen_ids, seen_hashes = store.get_seen_keys(tenant_context=ctx)
+                seen_id_hashes = {}
     finally:
         if owns_store:
             store.close()
@@ -106,14 +143,18 @@ def task_validate_and_normalize(graph_store: Any = None, **context) -> dict[str,
         dataset_name="airflow_synthetic_sample_sync",
     )
     logger.info(
-        "Validated batch %s: valid=%d, duplicates=%d, failed=%d",
+        "Validated batch %s for workspace %s/%s: valid=%d, duplicates=%d, failed=%d",
         batch.run_id,
+        ctx.org_id,
+        ctx.workspace_id,
         batch.records_valid,
         batch.records_duplicates,
         batch.records_failed,
     )
     return {
         "run_id": batch.run_id,
+        "org_id": ctx.org_id,
+        "workspace_id": ctx.workspace_id,
         "dataset_name": batch.dataset_name,
         "records_received": batch.records_received,
         "records_valid": batch.records_valid,
@@ -130,9 +171,13 @@ def task_validate_and_normalize(graph_store: Any = None, **context) -> dict[str,
 def task_extract_and_load_graph(
     graph_store: Any = None,
     extraction_mode: str | None = None,
+    *,
+    org_id: str | None = None,
+    workspace_id: str | None = None,
     **context,
 ) -> dict[str, Any]:
     """Persist full source provenance/metadata and extracted temporal graph triples."""
+    from app.auth import tenant_context_scope
     from app.graph.neo4j_store import GraphStore
     from app.observability import correlation_context, redact_secrets
     from app.services.ingestion_service import persist_normalized_records
@@ -144,10 +189,21 @@ def task_extract_and_load_graph(
     store = graph_store or GraphStore()
     try:
         if payload is None:
-            payload = task_validate_and_normalize(graph_store=store)
+            payload = task_validate_and_normalize(
+                graph_store=store,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                **context,
+            )
 
         run_id = payload.get("run_id", "airflow-manual")
-        with correlation_context(run_id):
+        ctx = _resolve_dag_tenant_context(
+            context,
+            org_id=org_id or payload.get("org_id"),
+            workspace_id=workspace_id or payload.get("workspace_id"),
+            correlation_id=run_id,
+        )
+        with correlation_context(run_id), tenant_context_scope(ctx):
             normalized = payload.get("records", [])
             persisted = persist_normalized_records(
                 normalized,
@@ -163,6 +219,7 @@ def task_extract_and_load_graph(
                 completed_at=payload.get("completed_at", ""),
                 extraction_mode=extraction_mode,
                 updated_record_ids=set(payload.get("updated_record_ids", [])),
+                tenant_context=ctx,
             )
             if persisted.get("records_failed", 0) > 0:
                 raise RuntimeError(
@@ -173,7 +230,9 @@ def task_extract_and_load_graph(
             entities_count = persisted["entities_extracted"]
             relationships_count = persisted["relationships_extracted"]
             logger.info(
-                "Completed graph persistence: processed=%d neo4j_stored=%d entities=%d relationships=%d",
+                "Completed graph persistence for %s/%s: processed=%d neo4j_stored=%d entities=%d relationships=%d",
+                ctx.org_id,
+                ctx.workspace_id,
                 persisted.get("records_valid", len(normalized)),
                 stored_count,
                 entities_count,
@@ -181,6 +240,8 @@ def task_extract_and_load_graph(
             )
 
             return {
+                "org_id": ctx.org_id,
+                "workspace_id": ctx.workspace_id,
                 "processed": persisted.get("records_valid", len(normalized)),
                 "duplicates_skipped": persisted.get("records_duplicates", payload.get("records_duplicates", 0)),
                 "stored_in_neo4j": stored_count,
@@ -193,26 +254,43 @@ def task_extract_and_load_graph(
             store.close()
 
 
-def task_sync_configured_connectors(graph_store: Any = None, **context) -> dict[str, Any]:
+def task_sync_configured_connectors(
+    graph_store: Any = None,
+    *,
+    org_id: str | None = None,
+    workspace_id: str | None = None,
+    **context,
+) -> dict[str, Any]:
     """Incrementally sync configured Slack, GitHub, and Jira connectors (no-op if unconfigured)."""
+    from app.auth import tenant_context_scope
     from app.connectors.manager import ConnectorManager
     from app.graph.neo4j_store import GraphStore
     from app.observability import correlation_context, redact_secrets
 
+    ctx = _resolve_dag_tenant_context(
+        context,
+        org_id=org_id,
+        workspace_id=workspace_id,
+        correlation_id="airflow-connectors",
+    )
     owns_store = graph_store is None
     store = graph_store or GraphStore()
     manager = ConnectorManager()
     results: dict[str, Any] = {}
     failures: list[str] = []
     try:
-        with correlation_context("airflow-connectors"):
+        with correlation_context("airflow-connectors"), tenant_context_scope(ctx):
             for provider, connector in manager.connectors.items():
                 if not connector.is_configured():
                     logger.info("Skipping %s connector sync: credentials not configured.", provider)
                     results[provider] = {"skipped": True, "reason": "not_configured"}
                     continue
                 try:
-                    sync_res = manager.sync_connector(provider, graph_store=store)
+                    sync_res = manager.sync_connector(
+                        provider,
+                        graph_store=store,
+                        tenant_context=ctx,
+                    )
                     results[provider] = sync_res
                     if sync_res.get("records_failed", 0) > 0 or sync_res.get("target_errors"):
                         failures.append(

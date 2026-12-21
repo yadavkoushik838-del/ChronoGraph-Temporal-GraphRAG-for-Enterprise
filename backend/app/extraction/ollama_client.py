@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import threading
@@ -16,6 +17,24 @@ from app.observability import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_manager_active_model(
+    manager: Any,
+    model_name: str | None = None,
+) -> tuple[bool, str | None, list[str], str | None]:
+    """Invoke manager.resolve_active_model, forwarding `model_name` only when supported."""
+    if model_name:
+        try:
+            sig = inspect.signature(manager.resolve_active_model)
+            accepts_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_kw or "model_name" in sig.parameters:
+                return manager.resolve_active_model(model_name=model_name)
+        except (ValueError, TypeError):
+            pass
+    return manager.resolve_active_model()
 
 
 class OllamaClientManager:
@@ -104,6 +123,7 @@ class OllamaClientManager:
         self,
         use_cache: bool = True,
         probe_timeout: float = 2.5,
+        model_name: str | None = None,
     ) -> tuple[bool, str | None, list[str], str | None]:
         available, models, error = self.list_models(probe_timeout=probe_timeout, use_cache=use_cache)
         if not available:
@@ -111,12 +131,13 @@ class OllamaClientManager:
         if not models:
             return True, None, [], "Ollama is running but has no pulled models."
 
+        target_model = (model_name or "").strip() or self.preferred_model
         # Exact match first
-        if self.preferred_model in models:
-            return True, self.preferred_model, models, None
+        if target_model in models:
+            return True, target_model, models, None
 
         # Match prefix (e.g. llama3 matches llama3:instruct or llama3:latest)
-        pref_base = self.preferred_model.split(":")[0].lower()
+        pref_base = target_model.split(":")[0].lower()
         for candidate in models:
             if candidate.lower().startswith(pref_base):
                 return True, candidate, models, None
@@ -134,17 +155,20 @@ class OllamaClientManager:
         *,
         use_cache: bool = False,
         probe_timeout: float = 2.5,
+        model_name: str | None = None,
     ) -> dict[str, Any]:
         """Return structured Ollama connectivity and model-readiness telemetry."""
+        target_model = (model_name or "").strip() or self.preferred_model
         available, active_model, models, error = self.resolve_active_model(
             use_cache=use_cache,
             probe_timeout=probe_timeout,
+            model_name=target_model,
         )
         return {
             "available": available,
             "ready": bool(available and active_model),
             "base_url": self.base_url,
-            "configured_model": self.preferred_model,
+            "configured_model": target_model,
             "active_model": active_model,
             "models": models,
             "error": error,

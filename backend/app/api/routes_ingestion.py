@@ -40,12 +40,12 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
         services: ServiceContainer = Depends(get_services),
     ) -> IngestResponse:
         records = load_all_sample_records() if include_all else load_sample_records()
-        ws_ext_mode = (
-            services.workspace_settings.get(tenant_context=ctx).get("extraction_mode")
+        ws_cfg = (
+            services.workspace_settings.get(tenant_context=ctx)
             if services.workspace_settings is not None
-            else settings.extraction_mode
+            else {}
         )
-        effective_mode = extraction_mode or ws_ext_mode or settings.extraction_mode
+        effective_mode = extraction_mode or ws_cfg.get("extraction_mode") or settings.extraction_mode
         res = ingest_records_batch(
             raw_records=records,
             graph_store=graph_store,
@@ -55,6 +55,7 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
             allow_overwrite=force_reingest,
             metrics=metrics,
             tenant_context=ctx,
+            model_name=ws_cfg.get("ollama_model"),
         )
         return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
@@ -69,8 +70,18 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
         graph_store: GraphStore = Depends(get_graph_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
         metrics: MetricsRegistry = Depends(get_metrics),
+        services: ServiceContainer = Depends(get_services),
     ) -> IngestResponse:
-        mode = None if request.use_llm_extraction else "heuristic"
+        ws_cfg = (
+            services.workspace_settings.get(tenant_context=ctx)
+            if services.workspace_settings is not None
+            else {}
+        )
+        mode = (
+            "heuristic"
+            if not request.use_llm_extraction
+            else (ws_cfg.get("extraction_mode") or settings.extraction_mode)
+        )
         res = ingest_records_batch(
             raw_records=request.records,
             graph_store=graph_store,
@@ -80,6 +91,7 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
             allow_content_updates=True,
             metrics=metrics,
             tenant_context=ctx,
+            model_name=ws_cfg.get("ollama_model"),
         )
         return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
@@ -95,6 +107,7 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
         graph_store: GraphStore = Depends(get_graph_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
         metrics: MetricsRegistry = Depends(get_metrics),
+        services: ServiceContainer = Depends(get_services),
     ) -> IngestResponse:
         if not file.filename or not file.filename.lower().endswith(".json"):
             raise HTTPException(status_code=400, detail="Only .json files are supported.")
@@ -113,15 +126,22 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
         else:
             raise HTTPException(status_code=400, detail="JSON root must be an object or an array of objects.")
 
+        ws_cfg = (
+            services.workspace_settings.get(tenant_context=ctx)
+            if services.workspace_settings is not None
+            else {}
+        )
+        effective_mode = extraction_mode or ws_cfg.get("extraction_mode") or settings.extraction_mode
         res = ingest_records_batch(
             raw_records=records,
             graph_store=graph_store,
             ollama_manager=ollama_manager,
             dataset_name=file.filename,
-            extraction_mode=extraction_mode,
+            extraction_mode=effective_mode,
             allow_content_updates=True,
             metrics=metrics,
             tenant_context=ctx,
+            model_name=ws_cfg.get("ollama_model"),
         )
         return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 

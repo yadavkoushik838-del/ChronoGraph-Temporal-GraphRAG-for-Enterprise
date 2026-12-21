@@ -236,7 +236,8 @@ class GraphStore:
                 WHERE s.org_id IS NULL OR s.workspace_id IS NULL OR s.scoped_id IS NULL
                 SET s.org_id = coalesce(s.org_id, $org_id),
                     s.workspace_id = coalesce(s.workspace_id, $workspace_id),
-                    s.scoped_id = coalesce(s.org_id, $org_id) + '::' + coalesce(s.workspace_id, $workspace_id) + '::' + coalesce(s.id, '')
+                    s.id = coalesce(nullif(s.id, ''), 'legacy-src-' + elementId(s)),
+                    s.scoped_id = coalesce(s.org_id, $org_id) + '::' + coalesce(s.workspace_id, $workspace_id) + '::' + coalesce(nullif(s.id, ''), 'legacy-src-' + elementId(s))
                 RETURN count(s) AS c
                 """,
                 org_id=def_org,
@@ -248,7 +249,8 @@ class GraphStore:
                 WHERE e.org_id IS NULL OR e.workspace_id IS NULL OR e.scoped_canonical_key IS NULL
                 SET e.org_id = coalesce(e.org_id, $org_id),
                     e.workspace_id = coalesce(e.workspace_id, $workspace_id),
-                    e.scoped_canonical_key = coalesce(e.org_id, $org_id) + '::' + coalesce(e.workspace_id, $workspace_id) + '::' + coalesce(e.canonical_key, '')
+                    e.canonical_key = coalesce(nullif(e.canonical_key, ''), 'legacy-ent-' + elementId(e)),
+                    e.scoped_canonical_key = coalesce(e.org_id, $org_id) + '::' + coalesce(e.workspace_id, $workspace_id) + '::' + coalesce(nullif(e.canonical_key, ''), 'legacy-ent-' + elementId(e))
                 RETURN count(e) AS c
                 """,
                 org_id=def_org,
@@ -260,7 +262,8 @@ class GraphStore:
                 WHERE t.org_id IS NULL OR t.workspace_id IS NULL OR t.scoped_iso_date IS NULL
                 SET t.org_id = coalesce(t.org_id, $org_id),
                     t.workspace_id = coalesce(t.workspace_id, $workspace_id),
-                    t.scoped_iso_date = coalesce(t.org_id, $org_id) + '::' + coalesce(t.workspace_id, $workspace_id) + '::' + coalesce(t.iso_date, '1970-01-01')
+                    t.iso_date = coalesce(nullif(t.iso_date, ''), 'legacy-ts-' + elementId(t)),
+                    t.scoped_iso_date = coalesce(t.org_id, $org_id) + '::' + coalesce(t.workspace_id, $workspace_id) + '::' + coalesce(nullif(t.iso_date, ''), 'legacy-ts-' + elementId(t))
                 RETURN count(t) AS c
                 """,
                 org_id=def_org,
@@ -272,7 +275,8 @@ class GraphStore:
                 WHERE st.org_id IS NULL OR st.workspace_id IS NULL OR st.scoped_source_id IS NULL
                 SET st.org_id = coalesce(st.org_id, $org_id),
                     st.workspace_id = coalesce(st.workspace_id, $workspace_id),
-                    st.scoped_source_id = coalesce(st.org_id, $org_id) + '::' + coalesce(st.workspace_id, $workspace_id) + '::' + coalesce(st.source_id, '')
+                    st.source_id = coalesce(nullif(st.source_id, ''), 'legacy-state-' + elementId(st)),
+                    st.scoped_source_id = coalesce(st.org_id, $org_id) + '::' + coalesce(st.workspace_id, $workspace_id) + '::' + coalesce(nullif(st.source_id, ''), 'legacy-state-' + elementId(st))
                 RETURN count(st) AS c
                 """,
                 org_id=def_org,
@@ -284,7 +288,8 @@ class GraphStore:
                 WHERE r.org_id IS NULL OR r.workspace_id IS NULL OR r.scoped_run_id IS NULL
                 SET r.org_id = coalesce(r.org_id, $org_id),
                     r.workspace_id = coalesce(r.workspace_id, $workspace_id),
-                    r.scoped_run_id = coalesce(r.org_id, $org_id) + '::' + coalesce(r.workspace_id, $workspace_id) + '::' + coalesce(r.run_id, '')
+                    r.run_id = coalesce(nullif(r.run_id, ''), 'legacy-run-' + elementId(r)),
+                    r.scoped_run_id = coalesce(r.org_id, $org_id) + '::' + coalesce(r.workspace_id, $workspace_id) + '::' + coalesce(nullif(r.run_id, ''), 'legacy-run-' + elementId(r))
                 RETURN count(r) AS c
                 """,
                 org_id=def_org,

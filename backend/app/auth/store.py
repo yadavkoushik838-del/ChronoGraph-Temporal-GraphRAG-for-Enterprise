@@ -23,7 +23,9 @@ from app.config import settings
 from app.db.database import (
     SQLITE_ALLOWED_ENVS,
     create_control_plane_engine,
+    ensure_default_workspace_rows,
     resolve_control_plane_database_url,
+    sqlite_lock_scope,
 )
 from app.db.migrations import upgrade_database
 from app.db.schema import build_control_plane_metadata
@@ -109,6 +111,7 @@ class IdentityStore:
                 "connector_watermarks",
                 "workspace_settings",
                 "audit_events",
+                "revoked_tokens",
                 "alembic_version",
             )
             missing = [tbl for tbl in required_tables if not inspector.has_table(tbl)]
@@ -121,7 +124,7 @@ class IdentityStore:
         self.ensure_default_tenant()
 
     def close(self) -> None:
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             self.engine.dispose()
 
     def _run_write_tx(self, fn: Callable[[Connection], _T]) -> _T:
@@ -146,56 +149,12 @@ class IdentityStore:
         raise RuntimeError("Exceeded retry budget executing identity write transaction.")
 
     def ensure_default_tenant(self) -> None:
-        now = _now_iso()
-        orgs = self.tables["organizations"]
-        workspaces = self.tables["workspaces"]
-        with self._lock:
-            try:
-                def _tx(conn: Connection) -> None:
-                    existing_org = conn.execute(
-                        _for_update(select(orgs).where(orgs.c.org_id == self.default_org_id), conn)
-                    ).first()
-                    if existing_org is None:
-                        conn.execute(
-                            orgs.insert().values(
-                                org_id=self.default_org_id,
-                                slug=self.default_org_id,
-                                name="Default Organization",
-                                status="active",
-                                created_at=now,
-                                updated_at=now,
-                            )
-                        )
-                    existing_ws = conn.execute(
-                        _for_update(
-                            select(workspaces).where(workspaces.c.workspace_id == self.default_workspace_id),
-                            conn,
-                        )
-                    ).first()
-                    if existing_ws is None:
-                        conn.execute(
-                            workspaces.insert().values(
-                                workspace_id=self.default_workspace_id,
-                                org_id=self.default_org_id,
-                                slug=self.default_workspace_id,
-                                name="Default Workspace",
-                                classification="standard",
-                                status="active",
-                                created_at=now,
-                                updated_at=now,
-                            )
-                        )
-
-                self._run_write_tx(_tx)
-            except IntegrityError:
-                # Concurrent worker startup may insert the default tenant simultaneously.
-                with self.engine.connect() as conn:
-                    org_row = conn.execute(select(orgs).where(orgs.c.org_id == self.default_org_id)).first()
-                    ws_row = conn.execute(
-                        select(workspaces).where(workspaces.c.workspace_id == self.default_workspace_id)
-                    ).first()
-                if org_row is None or ws_row is None:
-                    raise
+        with sqlite_lock_scope(self._lock, self.engine):
+            ensure_default_workspace_rows(
+                self.engine,
+                default_org_id=self.default_org_id,
+                default_workspace_id=self.default_workspace_id,
+            )
 
     # ------------------------------------------------------------------
     # Global Users (Keyed strictly by (oidc_issuer, oidc_sub))
@@ -207,7 +166,7 @@ class IdentityStore:
         if not iss or not sub:
             return None
         users = self.tables["users"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 row = conn.execute(
                     select(users).where(and_(users.c.oidc_issuer == iss, users.c.oidc_sub == sub))
@@ -216,7 +175,7 @@ class IdentityStore:
 
     def get_user(self, user_id: str) -> dict[str, Any] | None:
         users = self.tables["users"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 row = conn.execute(select(users).where(users.c.user_id == user_id)).first()
                 return _row_dict(row)
@@ -244,7 +203,7 @@ class IdentityStore:
         now = _now_iso()
         uid = (user_id or f"usr-{uuid.uuid4().hex[:12]}").strip()
         users = self.tables["users"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any]:
                 conn.execute(
                     users.insert().values(
@@ -287,7 +246,7 @@ class IdentityStore:
         users = self.tables["users"]
         clean_email = (email or "").strip() or None
         clean_name = (display_name or "").strip() or None
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx_lookup_or_update(conn: Connection) -> dict[str, Any] | None:
                 existing = _row_dict(
                     conn.execute(
@@ -344,7 +303,7 @@ class IdentityStore:
         if status not in {"active", "disabled", "deleted"}:
             raise ValueError(f"Unsupported user status: {status!r}")
         users = self.tables["users"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any] | None:
                 existing = _row_dict(
                     conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
@@ -363,7 +322,7 @@ class IdentityStore:
         if platform_role is not None and platform_role not in PLATFORM_ROLES:
             raise ValueError(f"Unsupported platform_role: {platform_role!r}")
         users = self.tables["users"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any] | None:
                 existing = _row_dict(
                     conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
@@ -381,7 +340,7 @@ class IdentityStore:
 
     def bump_tokens_valid_after(self, user_id: str, *, cutoff: float | None = None) -> dict[str, Any] | None:
         users = self.tables["users"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any] | None:
                 existing = _row_dict(
                     conn.execute(_for_update(select(users).where(users.c.user_id == user_id), conn)).first()
@@ -425,7 +384,7 @@ class IdentityStore:
         oid = (org_id or "").strip() or f"org-{uuid.uuid4().hex[:12]}"
         now = _now_iso()
         orgs = self.tables["organizations"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any]:
                 conn.execute(
                     orgs.insert().values(
@@ -450,7 +409,7 @@ class IdentityStore:
 
     def get_organization(self, org_id: str) -> dict[str, Any] | None:
         orgs = self.tables["organizations"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 return _row_dict(conn.execute(select(orgs).where(orgs.c.org_id == org_id)).first())
 
@@ -458,7 +417,7 @@ class IdentityStore:
         if status not in {"provisioning", "active", "suspended", "pending_deletion", "deleted"}:
             raise ValueError(f"Unsupported organization status: {status!r}")
         orgs = self.tables["organizations"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any] | None:
                 existing = _row_dict(
                     conn.execute(_for_update(select(orgs).where(orgs.c.org_id == org_id), conn)).first()
@@ -495,7 +454,7 @@ class IdentityStore:
         now = _now_iso()
         orgs = self.tables["organizations"]
         workspaces = self.tables["workspaces"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any]:
                 org = _row_dict(
                     conn.execute(_for_update(select(orgs).where(orgs.c.org_id == org_id), conn)).first()
@@ -531,7 +490,7 @@ class IdentityStore:
 
     def get_workspace(self, workspace_id: str) -> dict[str, Any] | None:
         workspaces = self.tables["workspaces"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 return _row_dict(
                     conn.execute(select(workspaces).where(workspaces.c.workspace_id == workspace_id)).first()
@@ -539,7 +498,7 @@ class IdentityStore:
 
     def list_org_workspaces(self, org_id: str) -> list[dict[str, Any]]:
         workspaces = self.tables["workspaces"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 rows = conn.execute(
                     select(workspaces)
@@ -552,7 +511,7 @@ class IdentityStore:
         if status not in {"active", "archived", "pending_deletion", "deleted"}:
             raise ValueError(f"Unsupported workspace status: {status!r}")
         workspaces = self.tables["workspaces"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any] | None:
                 existing = _row_dict(
                     conn.execute(
@@ -595,7 +554,7 @@ class IdentityStore:
         org_mem = self.tables["organization_memberships"]
         ws_mem = self.tables["workspace_memberships"]
         now = _now_iso()
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any]:
                 # Lock parent organization row so owner-count checks serialize across processes.
                 org = _row_dict(
@@ -684,7 +643,7 @@ class IdentityStore:
         org_mem = self.tables["organization_memberships"]
         ws_mem = self.tables["workspace_memberships"]
         now = _now_iso()
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any] | None:
                 _ = conn.execute(_for_update(select(orgs.c.org_id).where(orgs.c.org_id == org_id), conn)).first()
                 existing = _row_dict(
@@ -746,7 +705,7 @@ class IdentityStore:
 
     def get_org_membership(self, org_id: str, user_id: str) -> dict[str, Any] | None:
         org_mem = self.tables["organization_memberships"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 return _row_dict(
                     conn.execute(
@@ -757,7 +716,7 @@ class IdentityStore:
     def list_user_org_memberships(self, user_id: str) -> list[dict[str, Any]]:
         org_mem = self.tables["organization_memberships"]
         orgs = self.tables["organizations"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 rows = conn.execute(
                     select(
@@ -793,7 +752,7 @@ class IdentityStore:
         org_mem = self.tables["organization_memberships"]
         ws_mem = self.tables["workspace_memberships"]
         now = _now_iso()
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             def _tx(conn: Connection) -> dict[str, Any]:
                 ws = _row_dict(
                     conn.execute(
@@ -884,7 +843,7 @@ class IdentityStore:
 
     def get_workspace_membership(self, workspace_id: str, user_id: str) -> dict[str, Any] | None:
         ws_mem = self.tables["workspace_memberships"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 return _row_dict(
                     conn.execute(
@@ -899,7 +858,7 @@ class IdentityStore:
         org_mem = self.tables["organization_memberships"]
         workspaces = self.tables["workspaces"]
         orgs = self.tables["organizations"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 rows = conn.execute(
                     select(
@@ -948,7 +907,7 @@ class IdentityStore:
         orgs = self.tables["organizations"]
         org_mem = self.tables["organization_memberships"]
         ws_mem = self.tables["workspace_memberships"]
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 if getattr(conn.dialect, "name", "") == "postgresql":
                     conn = conn.execution_options(isolation_level="REPEATABLE READ")

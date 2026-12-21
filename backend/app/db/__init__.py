@@ -7,6 +7,7 @@ from app.db.database import (
     normalize_database_url,
     resolve_control_plane_database_url,
     run_db_write_tx,
+    sqlite_lock_scope,
 )
 from app.db.migrations import (
     downgrade_database,
@@ -32,5 +33,6 @@ __all__ = [
     "normalize_database_url",
     "resolve_control_plane_database_url",
     "run_db_write_tx",
+    "sqlite_lock_scope",
     "upgrade_database",
 ]

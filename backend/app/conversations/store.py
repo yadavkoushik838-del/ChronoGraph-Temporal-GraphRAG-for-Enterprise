@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import and_, delete, select, update
+from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.engine import Connection, Engine
 
 from app.auth.context import TenantContext, resolve_tenant_scope
@@ -20,8 +20,15 @@ from app.db.database import (
     ensure_default_workspace_rows,
     resolve_control_plane_database_url,
     run_db_write_tx,
+    sqlite_lock_scope,
 )
 from app.db.schema import build_control_plane_metadata
+
+
+def _for_update(stmt: Any, conn: Connection) -> Any:
+    if getattr(conn.dialect, "name", "") == "postgresql":
+        return stmt.with_for_update()
+    return stmt
 
 
 class ConversationStore:
@@ -96,7 +103,13 @@ class ConversationStore:
                 if not sid:
                     continue
                 existing = conn.execute(
-                    select(conv_tbl.c.session_id).where(conv_tbl.c.session_id == sid)
+                    select(conv_tbl.c.session_id).where(
+                        and_(
+                            conv_tbl.c.org_id == self.default_org_id,
+                            conv_tbl.c.workspace_id == self.default_workspace_id,
+                            conv_tbl.c.session_id == sid,
+                        )
+                    )
                 ).first()
                 if existing is not None:
                     continue
@@ -139,7 +152,7 @@ class ConversationStore:
                 count += 1
             return count
 
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             imported = run_db_write_tx(self.engine, _tx)
         return imported
 
@@ -202,21 +215,18 @@ class ConversationStore:
 
         conv_tbl = self.tables["conversations"]
         msg_tbl = self.tables["conversation_messages"]
-        with self._lock, self.engine.connect() as conn:
+        with sqlite_lock_scope(self._lock, self.engine), self.engine.connect() as conn:
             sess_rows = conn.execute(
                 select(conv_tbl)
                 .where(and_(conv_tbl.c.org_id == eff_org, conv_tbl.c.workspace_id == eff_ws))
                 .order_by(conv_tbl.c.updated_at.desc())
             ).all()
-            msg_rows = conn.execute(
-                select(msg_tbl.c.session_id).where(
-                    and_(msg_tbl.c.org_id == eff_org, msg_tbl.c.workspace_id == eff_ws)
-                )
+            count_rows = conn.execute(
+                select(msg_tbl.c.session_id, func.count(msg_tbl.c.message_id))
+                .where(and_(msg_tbl.c.org_id == eff_org, msg_tbl.c.workspace_id == eff_ws))
+                .group_by(msg_tbl.c.session_id)
             ).all()
-        counts: dict[str, int] = {}
-        for mr in msg_rows:
-            sid = str(mr[0])
-            counts[sid] = counts.get(sid, 0) + 1
+        counts = {str(mr[0]): int(mr[1]) for mr in count_rows}
 
         items: list[dict[str, Any]] = []
         for row in sess_rows:
@@ -242,6 +252,7 @@ class ConversationStore:
         self,
         title: str = "New Investigation",
         *,
+        session_id: str | None = None,
         visibility: Literal["workspace", "private"] = "workspace",
         created_by_user_id: str | None = None,
         org_id: str | None = None,
@@ -263,7 +274,10 @@ class ConversationStore:
         owner_id = created_by_user_id if created_by_user_id is not None else (ctx.principal_id if ctx else None)
         eff_vis = visibility if visibility in {"workspace", "private"} else "workspace"
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        sid = f"chat-{uuid.uuid4().hex[:10]}"
+        custom_sid = (session_id or "").strip()
+        if custom_sid and len(custom_sid) > 64:
+            raise ValueError("session_id exceeds maximum length of 64 characters.")
+        sid = custom_sid or f"chat-{uuid.uuid4().hex[:10]}"
         conv_tbl = self.tables["conversations"]
 
         def _tx(conn: Connection) -> None:
@@ -280,7 +294,7 @@ class ConversationStore:
                 )
             )
 
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             run_db_write_tx(self.engine, _tx)
 
         return {
@@ -318,7 +332,7 @@ class ConversationStore:
 
         conv_tbl = self.tables["conversations"]
         msg_tbl = self.tables["conversation_messages"]
-        with self._lock, self.engine.connect() as conn:
+        with sqlite_lock_scope(self._lock, self.engine), self.engine.connect() as conn:
             row = conn.execute(
                 select(conv_tbl).where(
                     and_(
@@ -357,6 +371,56 @@ class ConversationStore:
             "messages": [self._message_to_dict(dict(m._mapping)) for m in msgs],
         }
 
+    def validate_session_access(
+        self,
+        session_id: str | None,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any] | None:
+        """Verify tenant-scoped session access before generating or streaming responses.
+
+        Lookups are strictly bounded to `(org_id, workspace_id)` to avoid cross-tenant
+        session existence oracles, while failing closed on unauthorized private sessions
+        inside the caller's own workspace before any LLM output or SSE chunks are emitted.
+        """
+        target_sid = (session_id or "").strip()
+        if not target_sid:
+            return None
+        eff_org, eff_ws = resolve_tenant_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+            default_org_id=self.default_org_id,
+            default_workspace_id=self.default_workspace_id,
+        )
+        ctx = tenant_context
+        if ctx is None:
+            from app.auth.context import get_current_tenant_context
+
+            ctx = get_current_tenant_context()
+
+        conv_tbl = self.tables["conversations"]
+        with sqlite_lock_scope(self._lock, self.engine), self.engine.connect() as conn:
+            row = conn.execute(
+                select(conv_tbl).where(
+                    and_(
+                        conv_tbl.c.org_id == eff_org,
+                        conv_tbl.c.workspace_id == eff_ws,
+                        conv_tbl.c.session_id == target_sid,
+                    )
+                )
+            ).first()
+        if row is None:
+            return None
+        sess = dict(row._mapping)
+        if not self._can_view_session(sess, ctx):
+            raise PermissionError(
+                "Principal lacks access to append to this private conversation."
+            )
+        return sess
+
     def append_turn(
         self,
         session_id: str | None,
@@ -387,21 +451,30 @@ class ConversationStore:
         title_snippet = (question[:56] + ("..." if len(question) > 56 else ""))[:250]
 
         def _tx(conn: Connection) -> str:
-            target_sid = session_id
+            target_sid = (session_id or "").strip() or None
             existing_row = None
             if target_sid:
-                any_row = conn.execute(select(conv_tbl).where(conv_tbl.c.session_id == target_sid)).first()
-                if any_row is not None:
-                    any_dict = dict(any_row._mapping)
-                    if any_dict["org_id"] != eff_org or any_dict["workspace_id"] != eff_ws:
+                # Strictly tenant-scoped lookup + row lock to serialize concurrent turns
+                # and prevent cross-tenant existence oracles.
+                scoped_row = conn.execute(
+                    _for_update(
+                        select(conv_tbl).where(
+                            and_(
+                                conv_tbl.c.org_id == eff_org,
+                                conv_tbl.c.workspace_id == eff_ws,
+                                conv_tbl.c.session_id == target_sid,
+                            )
+                        ),
+                        conn,
+                    )
+                ).first()
+                if scoped_row is not None:
+                    scoped_dict = dict(scoped_row._mapping)
+                    if not self._can_view_session(scoped_dict, ctx):
                         raise PermissionError(
-                            f"Conversation {target_sid!r} does not belong to workspace {eff_ws!r}."
+                            "Principal lacks access to append to this private conversation."
                         )
-                    if not self._can_view_session(any_dict, ctx):
-                        raise PermissionError(
-                            f"Principal lacks access to append to private conversation {target_sid!r}."
-                        )
-                    existing_row = any_dict
+                    existing_row = scoped_dict
 
             if existing_row is None:
                 target_sid = f"chat-{uuid.uuid4().hex[:10]}"
@@ -419,18 +492,29 @@ class ConversationStore:
                 )
                 next_seq = 0
             else:
-                existing_msgs = conn.execute(
-                    select(msg_tbl.c.seq_index)
-                    .where(msg_tbl.c.session_id == target_sid)
-                    .order_by(msg_tbl.c.seq_index.desc())
-                    .limit(1)
-                ).first()
-                next_seq = (int(existing_msgs[0]) + 1) if existing_msgs is not None else 0
+                max_seq = conn.execute(
+                    select(func.max(msg_tbl.c.seq_index)).where(
+                        and_(
+                            msg_tbl.c.org_id == eff_org,
+                            msg_tbl.c.workspace_id == eff_ws,
+                            msg_tbl.c.session_id == target_sid,
+                        )
+                    )
+                ).scalar()
+                next_seq = (int(max_seq) + 1) if max_seq is not None else 0
                 update_vals: dict[str, Any] = {"updated_at": now}
-                if existing_msgs is None:
+                if max_seq is None:
                     update_vals["title"] = title_snippet
                 conn.execute(
-                    update(conv_tbl).where(conv_tbl.c.session_id == target_sid).values(**update_vals)
+                    update(conv_tbl)
+                    .where(
+                        and_(
+                            conv_tbl.c.org_id == eff_org,
+                            conv_tbl.c.workspace_id == eff_ws,
+                            conv_tbl.c.session_id == target_sid,
+                        )
+                    )
+                    .values(**update_vals)
                 )
 
             assistant_meta = {
@@ -470,7 +554,7 @@ class ConversationStore:
             )
             return target_sid
 
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             resolved_sid = run_db_write_tx(self.engine, _tx)
 
         session = self.get_session(
@@ -544,5 +628,5 @@ class ConversationStore:
             )
             return bool(res.rowcount and res.rowcount > 0)
 
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             return run_db_write_tx(self.engine, _tx)

@@ -186,14 +186,16 @@ def _build_settings_response(
     tenant_context: TenantContext | None = None,
 ) -> dict[str, Any]:
     neo4j_status = graph_store.check_health(attempt_reconnect=False)
-    ollama_status = ollama_manager.check_health()
     config_summary = settings.public_summary()
+    ws_model: str | None = None
     if workspace_settings is not None:
         ws_cfg = workspace_settings.get(tenant_context=tenant_context)
-        config_summary["ollama_model"] = ws_cfg["ollama_model"]
+        ws_model = ws_cfg.get("ollama_model")
+        config_summary["ollama_model"] = ws_model
         config_summary["extraction_mode"] = ws_cfg["extraction_mode"]
         config_summary["synthesis_mode"] = ws_cfg["synthesis_mode"]
         config_summary["workspace_id"] = ws_cfg["workspace_id"]
+    ollama_status = ollama_manager.check_health(model_name=ws_model)
     return {
         "config": config_summary,
         "status": {
@@ -308,10 +310,16 @@ def create_workspace_admin_router(prefix: str = "/api") -> APIRouter:
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
         connector_manager: ConnectorManager = Depends(get_connector_manager),
         metrics: MetricsRegistry = Depends(get_metrics),
+        services: ServiceContainer = Depends(get_services),
     ) -> dict[str, Any]:
         req = request or ConnectorSyncRequest()
         try:
-            mode = None if req.use_llm_extraction else "heuristic"
+            ws_cfg = (
+                services.workspace_settings.get(tenant_context=ctx)
+                if services.workspace_settings is not None
+                else {}
+            )
+            mode = "heuristic" if not req.use_llm_extraction else ws_cfg.get("extraction_mode")
             return connector_manager.sync_connector(
                 provider,
                 graph_store=graph_store,
@@ -320,6 +328,7 @@ def create_workspace_admin_router(prefix: str = "/api") -> APIRouter:
                 targets=req.targets or None,
                 limit=req.limit,
                 extraction_mode=mode,
+                model_name=ws_cfg.get("ollama_model"),
                 metrics=metrics,
                 tenant_context=ctx,
             )

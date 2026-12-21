@@ -281,6 +281,7 @@ class ConnectorManager:
         targets: list[str] | None = None,
         limit: int = 100,
         extraction_mode: str | None = None,
+        model_name: str | None = None,
         metrics: MetricsRegistry | None = None,
         tenant_context: TenantContext | None = None,
     ) -> dict[str, Any]:
@@ -394,6 +395,7 @@ class ConnectorManager:
                 ollama_manager=ollama_manager,
                 dataset_name=f"connector_{provider_key}",
                 extraction_mode=extraction_mode,
+                model_name=model_name,
                 allow_content_updates=True,
                 metrics=metrics,
                 tenant_context=ctx,

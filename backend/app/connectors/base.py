@@ -21,6 +21,7 @@ from app.db.database import (
     ensure_default_workspace_rows,
     resolve_control_plane_database_url,
     run_db_write_tx,
+    sqlite_lock_scope,
 )
 from app.db.schema import build_control_plane_metadata
 from app.ingestion.normalizer import format_utc_timestamp as format_utc_cursor
@@ -161,7 +162,7 @@ class ConnectorStateStore:
                 count += 1
             return count
 
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             return run_db_write_tx(self.engine, _tx)
 
     @staticmethod
@@ -203,7 +204,7 @@ class ConnectorStateStore:
             default_workspace_id=self.default_workspace_id,
         )
         tbl = self.tables["connector_watermarks"]
-        with self._lock, self.engine.connect() as conn:
+        with sqlite_lock_scope(self._lock, self.engine), self.engine.connect() as conn:
             row = conn.execute(
                 select(tbl).where(
                     and_(
@@ -349,7 +350,7 @@ class ConnectorStateStore:
                 merged_state=cur,
             )
 
-        with self._lock:
+        with sqlite_lock_scope(self._lock, self.engine):
             return run_db_write_tx(self.engine, _tx)
 
 

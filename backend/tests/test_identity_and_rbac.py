@@ -1379,12 +1379,14 @@ def test_auth_mode_enforcement_https_discovery_and_oidc_health_metrics(tmp_path)
             h_json = h_res.json()
             assert h_json["backend"]["api_auth_enabled"] is True
             assert h_json["connectors"] == []
+            assert h_json["connectors_configured"] == {}
             assert h_json["neo4j_error"] is None
             assert h_json["ollama_error"] is None
 
             r_res = client.get("/api/ready?allow_demo=true")
             assert r_res.status_code == 200
             assert r_res.json()["connectors"] == []
+            assert r_res.json()["connectors_configured"] == {}
 
             # /api/metrics calls OIDC verification once per request and authorizes Platform Support
             verify_calls = {"count": 0}

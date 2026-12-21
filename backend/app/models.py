@@ -203,7 +203,7 @@ class SummarizeResponse(BaseModel):
 
 
 class SettingsUpdateRequest(BaseModel):
-    ollama_model: str | None = None
+    ollama_model: str | None = Field(default=None, max_length=128)
     extraction_mode: Literal["auto", "ollama", "heuristic"] | None = None
     synthesis_mode: Literal["auto", "ollama", "heuristic"] | None = None
 

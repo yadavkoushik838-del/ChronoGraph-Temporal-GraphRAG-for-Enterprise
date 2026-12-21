@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import time
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.api.deps import (
@@ -11,20 +12,24 @@ from app.api.deps import (
     get_revocation_store,
     get_services,
     require_org_permission,
+    require_permission,
     require_platform_permission,
     require_workspace_membership_manager,
     resolve_request_principal,
 )
 from app.auth import (
+    PERM_ORG_AUDIT_READ,
     PERM_ORG_MEMBER_MANAGE_NON_OWNER,
     PERM_ORG_MEMBER_MANAGE_OWNER,
     PERM_ORG_WORKSPACE_ARCHIVE,
     PERM_ORG_WORKSPACE_CREATE,
     PERM_ORG_WORKSPACE_LIST_ALL,
+    PERM_PLATFORM_AUDIT_SUPPORT,
     PERM_PLATFORM_HEALTH_READ,
     PERM_PLATFORM_ORG_PROVISION,
     PERM_PLATFORM_ORG_SUSPEND,
     PERM_PLATFORM_ROLE_ASSIGN,
+    PERM_WS_AUDIT_READ,
     ROLE_ORG_OWNER,
     IdentityStore,
     RBACService,
@@ -44,9 +49,9 @@ router = APIRouter(prefix="/api/v1", tags=["identity-and-rbac"])
 class OrgProvisionRequest(BaseModel):
     slug: str = Field(min_length=2, max_length=64)
     name: str = Field(min_length=1, max_length=160)
-    org_id: str | None = None
-    allowed_oidc_issuer: str | None = None
-    allowed_entra_tid: str | None = None
+    org_id: str | None = Field(default=None, max_length=64)
+    allowed_oidc_issuer: str | None = Field(default=None, max_length=512)
+    allowed_entra_tid: str | None = Field(default=None, max_length=128)
 
 
 class StatusChangeRequest(BaseModel):
@@ -56,7 +61,7 @@ class StatusChangeRequest(BaseModel):
 class WorkspaceCreateRequest(BaseModel):
     slug: str = Field(min_length=2, max_length=64)
     name: str = Field(min_length=1, max_length=160)
-    workspace_id: str | None = None
+    workspace_id: str | None = Field(default=None, max_length=64)
     classification: Literal["standard", "restricted", "incident"] = "standard"
 
 
@@ -160,6 +165,9 @@ def revoke_access_token(
             status_code=403,
             detail="Legacy static API key cannot invoke user token revocation.",
         )
+    default_ttl = 86400.0
+    now = time.time()
+    trusted_exp = now + default_ttl
     if principal.principal_type == "user":
         own_jti = principal.token_claims.jti if principal.token_claims else None
         platform_role = (principal.user or {}).get("platform_role")
@@ -168,7 +176,11 @@ def revoke_access_token(
                 status_code=403,
                 detail="Only Platform Administrator may revoke another session's token.",
             )
-    revocation_store.revoke_token(body.jti, exp=body.exp)
+        if own_jti == body.jti and principal.token_claims is not None:
+            claims_exp = float(principal.token_claims.exp or 0.0)
+            trusted_exp = claims_exp if claims_exp > now else (now + default_ttl)
+    # Never trust caller-supplied body.exp; bind revocation lifetime strictly to verified claims or server TTL.
+    revocation_store.revoke_token(body.jti, exp=trusted_exp)
     log_authz_event(
         action="revoke_token",
         decision="allow",
@@ -176,7 +188,7 @@ def revoke_access_token(
         principal_type=principal.principal_type,
         correlation_id=get_correlation_id(),
     )
-    return {"revoked": True, "jti": body.jti}
+    return {"revoked": True, "jti": body.jti, "expires_at": trusted_exp}
 
 
 @router.get("/platform/health-summary")
@@ -508,3 +520,65 @@ def assign_workspace_membership(
         correlation_id=ctx.correlation_id,
     )
     return res
+
+
+@router.get("/platform/audit-events")
+def list_platform_audit_events(
+    org_id: str | None = Query(default=None, max_length=64),
+    workspace_id: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=100, ge=1, le=500),
+    _principal: ResolvedPrincipal = Depends(require_platform_permission(PERM_PLATFORM_AUDIT_SUPPORT)),
+    services: ServiceContainer = Depends(get_services),
+) -> dict[str, Any]:
+    """Authorized audit-event retrieval for Platform Support and Platform Administrators."""
+    events = (
+        services.audit_log_store.list_events(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            limit=limit,
+        )
+        if services.audit_log_store is not None
+        else []
+    )
+    return {"events": events, "total": len(events)}
+
+
+@router.get("/orgs/{org_id}/audit-events")
+def list_org_audit_events(
+    org_id: str,
+    workspace_id: str | None = Query(default=None, max_length=64),
+    limit: int = Query(default=100, ge=1, le=500),
+    _org_ctx: dict[str, Any] = Depends(require_org_permission(PERM_ORG_AUDIT_READ)),
+    services: ServiceContainer = Depends(get_services),
+) -> dict[str, Any]:
+    """Organization-scoped audit log retrieval (enforces org boundary & identity pinning)."""
+    events = (
+        services.audit_log_store.list_events(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            limit=limit,
+        )
+        if services.audit_log_store is not None
+        else []
+    )
+    return {"org_id": org_id, "events": events, "total": len(events)}
+
+
+@router.get("/workspaces/{workspace_id}/audit-events")
+def list_workspace_audit_events(
+    workspace_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    ctx: TenantContext = Depends(require_permission(PERM_WS_AUDIT_READ)),
+    services: ServiceContainer = Depends(get_services),
+) -> dict[str, Any]:
+    """Workspace-scoped audit log retrieval bound strictly to resolved TenantContext."""
+    events = (
+        services.audit_log_store.list_events(
+            org_id=ctx.org_id,
+            workspace_id=ctx.workspace_id,
+            limit=limit,
+        )
+        if services.audit_log_store is not None
+        else []
+    )
+    return {"org_id": ctx.org_id, "workspace_id": ctx.workspace_id, "events": events, "total": len(events)}

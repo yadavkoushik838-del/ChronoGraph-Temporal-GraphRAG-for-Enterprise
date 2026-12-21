@@ -102,7 +102,9 @@ def build_health_report(
 
     ollama_required = (extraction_mode != "heuristic") or (synthesis_mode != "heuristic")
     connector_statuses = connector_manager.list_statuses()
-    connectors_configured = {c["provider"]: bool(c["configured"]) for c in connector_statuses}
+    connectors_configured = (
+        {} if auth_enabled else {c["provider"]: bool(c["configured"]) for c in connector_statuses}
+    )
     public_connectors = _sanitize_public_connectors(
         connector_statuses,
         auth_enabled=auth_enabled,
@@ -364,6 +366,7 @@ def run_query(
     ollama_manager: OllamaClientManager,
     metrics: MetricsRegistry | None = None,
     tenant_context: TenantContext | None = None,
+    workspace_settings: Any | None = None,
 ) -> QueryResponse:
     started_perf = time.monotonic()
     failed = False
@@ -374,6 +377,11 @@ def run_query(
     can_persist = ctx is None or ctx.has_permission(PERM_WS_INVESTIGATION_CREATE)
     if request.session_id is not None and not can_persist:
         raise PermissionError("Current role cannot modify or persist conversation sessions.")
+    conversations.validate_session_access(request.session_id, tenant_context=ctx)
+
+    ws_cfg = workspace_settings.get(tenant_context=ctx) if workspace_settings is not None else {}
+    ws_synthesis_mode = ws_cfg.get("synthesis_mode")
+    ws_ollama_model = ws_cfg.get("ollama_model")
 
     with tenant_context_scope(ctx):
         try:
@@ -393,6 +401,8 @@ def run_query(
                 subgraph=subgraph,
                 conversation_history=history,
                 query_plan=query_plan,
+                mode=ws_synthesis_mode,
+                model_name=ws_ollama_model,
                 ollama_manager=ollama_manager,
             )
 
@@ -501,6 +511,7 @@ def stream_query(
     ollama_manager: OllamaClientManager,
     metrics: MetricsRegistry | None = None,
     tenant_context: TenantContext | None = None,
+    workspace_settings: Any | None = None,
 ) -> StreamingResponse:
     started_perf = time.monotonic()
     ctx = tenant_context or get_current_tenant_context()
@@ -508,6 +519,11 @@ def stream_query(
     can_persist = ctx is None or ctx.has_permission(PERM_WS_INVESTIGATION_CREATE)
     if request.session_id is not None and not can_persist:
         raise PermissionError("Current role cannot modify or persist conversation sessions.")
+    conversations.validate_session_access(request.session_id, tenant_context=ctx)
+
+    ws_cfg = workspace_settings.get(tenant_context=ctx) if workspace_settings is not None else {}
+    ws_synthesis_mode = ws_cfg.get("synthesis_mode")
+    ws_ollama_model = ws_cfg.get("ollama_model")
 
     with tenant_context_scope(ctx):
         effective_request, history = _resolve_effective_request(
@@ -547,6 +563,8 @@ def stream_query(
                 subgraph=subgraph,
                 conversation_history=history,
                 query_plan=query_plan,
+                mode=ws_synthesis_mode,
+                model_name=ws_ollama_model,
                 ollama_manager=ollama_manager,
             ):
                 if chunk["type"] == "token":

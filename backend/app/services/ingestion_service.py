@@ -173,6 +173,7 @@ def persist_normalized_records(
     allow_content_updates: bool = False,
     record_indices: dict[str, int] | None = None,
     tenant_context: TenantContext | None = None,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
     """Extract entities/relationships and persist atomic source+graph state for normalized records.
 
@@ -270,6 +271,7 @@ def persist_normalized_records(
                         record_dict,
                         mode=extraction_mode,
                         ollama_manager=ollama_manager,
+                        model_name=model_name,
                     )
                 except Exception as exc:
                     msg = f"extraction_error: {redact_secrets(str(exc))}"
@@ -412,6 +414,7 @@ def ingest_records_batch(
     allow_content_updates: bool = False,
     metrics: MetricsRegistry | None = None,
     tenant_context: TenantContext | None = None,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
     """Validate, deduplicate/reconcile, extract structured knowledge, and persist with failure-safe state."""
     ctx = tenant_context or get_current_tenant_context()
@@ -471,6 +474,7 @@ def ingest_records_batch(
             allow_content_updates=allow_content_updates,
             record_indices=record_indices,
             tenant_context=ctx,
+            model_name=model_name,
         )
 
         combined_errors = [e.model_dump() for e in batch.errors] + persisted["processing_errors"]

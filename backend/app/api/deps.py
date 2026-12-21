@@ -126,6 +126,54 @@ def resolve_request_principal(
     return authenticate_request(request, services)
 
 
+def _enforce_org_identity_pinning(
+    *,
+    org: dict[str, Any],
+    user: dict[str, Any],
+    principal: ResolvedPrincipal,
+    action: str,
+    permission: str | None,
+    cid: str,
+    workspace_id: str | None = None,
+) -> None:
+    """Enforce allowed OIDC issuer and Entra ID tenant pinning consistently across org & workspace routes."""
+    allowed_issuer = (org.get("allowed_oidc_issuer") or "").strip().rstrip("/")
+    if allowed_issuer and user.get("oidc_issuer") != allowed_issuer:
+        log_authz_event(
+            action=action,
+            decision="deny",
+            principal_id=user["user_id"],
+            principal_type="user",
+            org_id=org["org_id"],
+            workspace_id=workspace_id,
+            permission=permission,
+            reason="org_issuer_mismatch",
+            correlation_id=cid,
+        )
+        raise HTTPException(status_code=403, detail="OIDC issuer is not permitted for this organization.")
+
+    allowed_tid = (org.get("allowed_entra_tid") or "").strip()
+    if allowed_tid:
+        token_tid = (
+            (principal.token_claims.tid or "").strip()
+            if principal.token_claims is not None
+            else ""
+        )
+        if token_tid != allowed_tid:
+            log_authz_event(
+                action=action,
+                decision="deny",
+                principal_id=user["user_id"],
+                principal_type="user",
+                org_id=org["org_id"],
+                workspace_id=workspace_id,
+                permission=permission,
+                reason="org_entra_tid_mismatch",
+                correlation_id=cid,
+            )
+            raise HTTPException(status_code=403, detail="External tenant ID does not match organization policy.")
+
+
 def _resolve_workspace_tenant_context(
     request: Request,
     services: ServiceContainer,
@@ -227,26 +275,15 @@ def _resolve_workspace_tenant_context(
             )
             raise HTTPException(status_code=403, detail="Access denied for requested workspace.")
 
-        if org.get("allowed_oidc_issuer") and user["oidc_issuer"] != org["allowed_oidc_issuer"]:
-            log_authz_event(
-                action="workspace_access",
-                decision="deny",
-                principal_id=user["user_id"],
-                principal_type="user",
-                org_id=org["org_id"],
-                workspace_id=workspace_id,
-                permission=required_permission,
-                reason="org_issuer_mismatch",
-                correlation_id=cid,
-            )
-            raise HTTPException(status_code=403, detail="OIDC issuer is not permitted for this organization.")
-
-        if (
-            org.get("allowed_entra_tid")
-            and principal.token_claims is not None
-            and principal.token_claims.tid != org["allowed_entra_tid"]
-        ):
-            raise HTTPException(status_code=403, detail="External tenant ID does not match organization policy.")
+        _enforce_org_identity_pinning(
+            org=org,
+            user=user,
+            principal=principal,
+            action="workspace_access",
+            permission=required_permission,
+            cid=cid,
+            workspace_id=workspace_id,
+        )
 
         if org_mem is None or org_mem.get("status") != "active":
             log_authz_event(
@@ -306,17 +343,18 @@ def _resolve_workspace_tenant_context(
         )
 
     if enforce_data_plane and ctx.workspace_id != settings.default_workspace_id:
-        log_authz_event(
-            action="data_plane_guard",
-            decision="deny",
-            principal_id=ctx.principal_id,
-            principal_type=ctx.principal_type,
-            org_id=ctx.org_id,
-            workspace_id=ctx.workspace_id,
-            permission=required_permission,
-            reason="non_default_workspace_not_partitioned",
-            correlation_id=cid,
-        )
+        if not getattr(settings, "multi_tenant_data_plane_enabled", False):
+            log_authz_event(
+                action="data_plane_guard",
+                decision="deny",
+                principal_id=ctx.principal_id,
+                principal_type=ctx.principal_type,
+                org_id=ctx.org_id,
+                workspace_id=ctx.workspace_id,
+                permission=required_permission,
+                reason="non_default_workspace_not_partitioned",
+                correlation_id=cid,
+            )
         enforce_default_workspace_data_plane(
             ctx,
             default_workspace_id=settings.default_workspace_id,
@@ -355,15 +393,15 @@ def _resolve_workspace_membership_manager_context(
     if ws is None or ws.get("status") != "active" or org is None or org.get("status") != "active":
         raise HTTPException(status_code=403, detail="Workspace membership management denied.")
 
-    if org.get("allowed_oidc_issuer") and user["oidc_issuer"] != org["allowed_oidc_issuer"]:
-        raise HTTPException(status_code=403, detail="OIDC issuer is not permitted for this organization.")
-
-    if (
-        org.get("allowed_entra_tid")
-        and principal.token_claims is not None
-        and principal.token_claims.tid != org["allowed_entra_tid"]
-    ):
-        raise HTTPException(status_code=403, detail="External tenant ID does not match organization policy.")
+    _enforce_org_identity_pinning(
+        org=org,
+        user=user,
+        principal=principal,
+        action="ws_membership_manage_auth",
+        permission=PERM_WS_MEMBER_MANAGE,
+        cid=cid,
+        workspace_id=workspace_id,
+    )
 
     if org_mem is None or org_mem.get("status") != "active":
         raise HTTPException(status_code=403, detail="Workspace membership management denied.")
@@ -557,6 +595,15 @@ def require_org_permission(permission: str) -> Callable[..., dict[str, object]]:
                 correlation_id=cid,
             )
             raise HTTPException(status_code=403, detail="Access denied for requested organization.")
+
+        _enforce_org_identity_pinning(
+            org=org,
+            user=user,
+            principal=principal,
+            action="org_access",
+            permission=permission,
+            cid=cid,
+        )
 
         perms = RBACService.evaluate_org_permissions(
             org_mem["org_role"],

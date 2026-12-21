@@ -76,7 +76,10 @@ class ServiceContainer:
             )
         set_audit_event_sink(lambda payload: self.audit_log_store.record_event(**payload))
         if self.revocation_store is None:
-            self.revocation_store = TokenRevocationStore(storage_dir=settings.storage_dir)
+            self.revocation_store = TokenRevocationStore(
+                storage_dir=settings.storage_dir,
+                engine=self.identity_store.engine,
+            )
         if self.oidc_authenticator is None:
             self.oidc_authenticator = _build_oidc_authenticator(self.revocation_store)
         self._lifecycle_lock = threading.Lock()
@@ -197,6 +200,11 @@ class ServiceContainer:
                 self.connector_manager.close()
             except Exception as exc:
                 errors.append(f"connector_manager.close:{type(exc).__name__}")
+            if self.revocation_store is not None:
+                try:
+                    self.revocation_store.close()
+                except Exception as exc:
+                    errors.append(f"revocation_store.close:{type(exc).__name__}")
             if self.identity_store is not None:
                 try:
                     self.identity_store.close()
@@ -304,7 +312,6 @@ def validate_runtime_security() -> None:
 def build_services(storage_dir: str | None = None) -> ServiceContainer:
     """Instantiate runtime stores and managers without module-level import side effects."""
     resolved_storage = storage_dir or settings.storage_dir
-    revocation_store = TokenRevocationStore(storage_dir=resolved_storage)
     identity_store = IdentityStore(
         storage_dir=resolved_storage,
         database_url=settings.identity_database_url,
@@ -312,6 +319,10 @@ def build_services(storage_dir: str | None = None) -> ServiceContainer:
         default_workspace_id=settings.default_workspace_id,
     )
     shared_engine = identity_store.engine
+    revocation_store = TokenRevocationStore(
+        storage_dir=resolved_storage,
+        engine=shared_engine,
+    )
     return ServiceContainer(
         graph_store=GraphStore(storage_dir=resolved_storage),
         conversations=ConversationStore(

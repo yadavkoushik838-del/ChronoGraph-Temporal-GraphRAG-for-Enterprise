@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import os
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Iterator, TypeVar
 
-from sqlalchemy import create_engine, event, select
-from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy import create_engine, event
+from sqlalchemy.dialects import postgresql as pg_dialect
+from sqlalchemy.dialects import sqlite as sqlite_dialect
+from sqlalchemy.engine import URL, Connection, Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import StaticPool
 
 from app.config import settings
@@ -36,6 +41,30 @@ def is_postgresql_url(database_url: str | None) -> bool:
     return lowered.startswith("postgresql://") or lowered.startswith("postgresql+") or lowered.startswith("postgres://")
 
 
+def build_postgres_url_from_env() -> str:
+    """Construct a properly escaped postgresql+psycopg URL from discrete POSTGRES_* variables."""
+    pg_host = (os.getenv("CHRONOGRAPH_POSTGRES_HOST") or os.getenv("POSTGRES_HOST") or "").strip()
+    if not pg_host:
+        return ""
+    pg_user = (os.getenv("POSTGRES_USER") or "chronograph").strip() or "chronograph"
+    pg_password = os.getenv("POSTGRES_PASSWORD") or ""
+    pg_db = (os.getenv("POSTGRES_DB") or "chronograph").strip() or "chronograph"
+    raw_port = (os.getenv("POSTGRES_PORT") or "5432").strip()
+    try:
+        pg_port = int(raw_port)
+    except ValueError:
+        pg_port = 5432
+    url = URL.create(
+        drivername="postgresql+psycopg",
+        username=pg_user,
+        password=pg_password or None,
+        host=pg_host,
+        port=pg_port,
+        database=pg_db,
+    )
+    return url.render_as_string(hide_password=False)
+
+
 def resolve_control_plane_database_url(
     *,
     database_url: str | None = None,
@@ -45,6 +74,8 @@ def resolve_control_plane_database_url(
     """Resolve and validate the control-plane SQLAlchemy database URL.
 
     - PostgreSQL is required in production and any non-development/test environment.
+    - Supports safe component assembly via POSTGRES_HOST / POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB
+      so passwords containing reserved URI characters never corrupt DSN parsing.
     - Implicit SQLite fallback (`<storage_dir>/identity.db`) and explicit `sqlite:` URLs
       are permitted only in explicit development and test environments.
     """
@@ -53,6 +84,8 @@ def resolve_control_plane_database_url(
 
     raw = database_url if database_url is not None else settings.identity_database_url
     normalized = normalize_database_url(raw)
+    if not normalized and database_url is None:
+        normalized = build_postgres_url_from_env()
 
     if not normalized:
         if not sqlite_allowed:
@@ -141,13 +174,29 @@ def run_db_write_tx(engine: Engine, fn: Callable[[Connection], _T], *, max_attem
     raise RuntimeError("Exceeded retry budget executing transactional DB write.")
 
 
+@contextmanager
+def sqlite_lock_scope(lock: threading.RLock | threading.Lock, engine: Engine) -> Iterator[None]:
+    """Serialize SQLite transactions in-process without bottlenecking pooled PostgreSQL connections."""
+    if getattr(engine.dialect, "name", "") == "sqlite":
+        with lock:
+            yield
+    else:
+        yield
+
+
+def _dialect_insert(conn: Connection, table: Any) -> Any:
+    if getattr(conn.dialect, "name", "") == "postgresql":
+        return pg_dialect.insert(table)
+    return sqlite_dialect.insert(table)
+
+
 def ensure_default_workspace_rows(
     engine: Engine,
     *,
     default_org_id: str,
     default_workspace_id: str,
 ) -> None:
-    """Idempotently ensure default organization and workspace rows exist for standalone store init."""
+    """Idempotently and atomically ensure default organization and workspace rows exist."""
     from app.db.schema import build_control_plane_metadata
 
     _, tables = build_control_plane_metadata()
@@ -156,41 +205,32 @@ def ensure_default_workspace_rows(
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def _tx(conn: Connection) -> None:
-        if conn.execute(select(orgs.c.org_id).where(orgs.c.org_id == default_org_id)).first() is None:
-            conn.execute(
-                orgs.insert().values(
-                    org_id=default_org_id,
-                    slug=default_org_id,
-                    name="Default Organization",
-                    status="active",
-                    created_at=now,
-                    updated_at=now,
-                )
+        conn.execute(
+            _dialect_insert(conn, orgs)
+            .values(
+                org_id=default_org_id,
+                slug=default_org_id,
+                name="Default Organization",
+                status="active",
+                created_at=now,
+                updated_at=now,
             )
-        if (
-            conn.execute(select(workspaces.c.workspace_id).where(workspaces.c.workspace_id == default_workspace_id)).first()
-            is None
-        ):
-            conn.execute(
-                workspaces.insert().values(
-                    workspace_id=default_workspace_id,
-                    org_id=default_org_id,
-                    slug=default_workspace_id,
-                    name="Default Workspace",
-                    classification="standard",
-                    status="active",
-                    created_at=now,
-                    updated_at=now,
-                )
+            .on_conflict_do_nothing()
+        )
+        conn.execute(
+            _dialect_insert(conn, workspaces)
+            .values(
+                workspace_id=default_workspace_id,
+                org_id=default_org_id,
+                slug=default_workspace_id,
+                name="Default Workspace",
+                classification="standard",
+                status="active",
+                created_at=now,
+                updated_at=now,
             )
+            .on_conflict_do_nothing()
+        )
 
-    try:
-        run_db_write_tx(engine, _tx)
-    except IntegrityError:
-        with engine.connect() as conn:
-            has_ws = conn.execute(
-                select(workspaces.c.workspace_id).where(workspaces.c.workspace_id == default_workspace_id)
-            ).first()
-            if has_ws is None:
-                raise
+    run_db_write_tx(engine, _tx)
 

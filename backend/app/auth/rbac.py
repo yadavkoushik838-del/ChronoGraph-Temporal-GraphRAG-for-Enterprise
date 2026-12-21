@@ -249,8 +249,21 @@ def log_authz_event(
                     "metadata": {"permission": permission, "reason": reason},
                 }
             )
-        except Exception:
-            audit_logger.debug("Audit sink persistence skipped due to transient DB error.", exc_info=True)
+        except Exception as exc:
+            audit_logger.error(
+                "Audit sink persistence failed: %s",
+                type(exc).__name__,
+                exc_info=True,
+                extra={
+                    "event": "audit.persistence.failed",
+                    "context": {
+                        "action": action,
+                        "org_id": org_id,
+                        "workspace_id": workspace_id,
+                        "error_type": type(exc).__name__,
+                    },
+                },
+            )
 
 
 class RBACService:

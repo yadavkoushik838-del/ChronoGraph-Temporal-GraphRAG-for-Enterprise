@@ -80,8 +80,11 @@ def test_alembic_upgrade_downgrade_upgrade_cycle_is_deterministic() -> None:
         upgrade_database(db_url, "0001_identity_rbac")
         assert get_current_revision(db_url) == "0001_identity_rbac"
 
-        upgrade_database(db_url, "head")
+        upgrade_database(db_url, "0002_tenant_persistence")
         assert get_current_revision(db_url) == "0002_tenant_persistence"
+
+        upgrade_database(db_url, "head")
+        assert get_current_revision(db_url) == "0003_security_persistence"
 
         engine = create_engine(db_url)
         try:
@@ -98,6 +101,7 @@ def test_alembic_upgrade_downgrade_upgrade_cycle_is_deterministic() -> None:
                 "connector_watermarks",
                 "workspace_settings",
                 "audit_events",
+                "revoked_tokens",
                 "alembic_version",
             }.issubset(tables)
             ws_indexes = {idx["name"] for idx in inspector.get_indexes("workspaces")}
@@ -132,13 +136,14 @@ def test_alembic_upgrade_downgrade_upgrade_cycle_is_deterministic() -> None:
                     "connector_watermarks",
                     "workspace_settings",
                     "audit_events",
+                    "revoked_tokens",
                 }
             )
         finally:
             engine_after_down.dispose()
 
         upgrade_database(db_url, "head")
-        assert get_current_revision(db_url) == "0002_tenant_persistence"
+        assert get_current_revision(db_url) == "0003_security_persistence"
 
         store = IdentityStore(database_url=db_url, app_env="test")
         try:
@@ -171,7 +176,7 @@ def test_live_postgres_migrations_and_store_when_configured() -> None:
 
     downgrade_database(pg_url, "base")
     upgrade_database(pg_url, "head")
-    assert get_current_revision(pg_url) == "0002_tenant_persistence"
+    assert get_current_revision(pg_url) == "0003_security_persistence"
 
     store = IdentityStore(database_url=pg_url, app_env="production")
     try:

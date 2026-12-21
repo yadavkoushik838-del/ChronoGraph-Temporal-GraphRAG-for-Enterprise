@@ -9,6 +9,7 @@ from app.api.deps import (
     get_graph_store,
     get_metrics,
     get_ollama_manager,
+    get_services,
     require_permission,
 )
 from app.auth import (
@@ -24,6 +25,7 @@ from app.graph.neo4j_store import GraphStore
 from app.models import QueryRequest, QueryResponse, SummarizeRequest, SummarizeResponse
 from app.observability import MetricsRegistry
 from app.security import rate_limiter
+from app.services.container import ServiceContainer
 from app.services.investigation_service import run_query, stream_query
 from app.summarization.summarizer import summarize_graph_scope
 
@@ -46,6 +48,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
         conversations: ConversationStore = Depends(get_conversation_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
         metrics: MetricsRegistry = Depends(get_metrics),
+        services: ServiceContainer = Depends(get_services),
     ) -> QueryResponse:
         return run_query(
             request,
@@ -54,6 +57,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
             ollama_manager=ollama_manager,
             metrics=metrics,
             tenant_context=ctx,
+            workspace_settings=services.workspace_settings,
         )
 
     @r.post(
@@ -67,6 +71,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
         conversations: ConversationStore = Depends(get_conversation_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
         metrics: MetricsRegistry = Depends(get_metrics),
+        services: ServiceContainer = Depends(get_services),
     ):
         return stream_query(
             request,
@@ -75,6 +80,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
             ollama_manager=ollama_manager,
             metrics=metrics,
             tenant_context=ctx,
+            workspace_settings=services.workspace_settings,
         )
 
     @r.get("/conversations")
@@ -124,12 +130,14 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
         ctx: TenantContext = Depends(require_permission(PERM_WS_SUMMARIZE_EXECUTE)),
         graph_store: GraphStore = Depends(get_graph_store),
         ollama_manager: OllamaClientManager = Depends(get_ollama_manager),
+        services: ServiceContainer = Depends(get_services),
     ) -> SummarizeResponse:
         return summarize_graph_scope(
             request,
             graph_store,
             ollama_manager=ollama_manager,
             tenant_context=ctx,
+            workspace_settings=services.workspace_settings,
         )
 
     return r
