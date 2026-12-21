@@ -23,6 +23,11 @@ class NormalizedRecord(BaseModel):
     references: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     content_hash: str = Field(min_length=16, max_length=128)
+    valid_from: str | None = Field(default=None, max_length=64)
+    valid_to: str | None = Field(default=None, max_length=64)
+    transaction_time: str | None = Field(default=None, max_length=64)
+    supersedes_source_id: str | None = Field(default=None, max_length=200)
+    correction_type: Literal["amendment", "retraction", "state_transition"] | None = None
 
 
 class IngestionError(BaseModel):

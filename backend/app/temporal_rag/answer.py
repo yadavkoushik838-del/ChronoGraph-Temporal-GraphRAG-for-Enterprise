@@ -143,6 +143,7 @@ def _format_evidence_prompt(
     subgraph: dict[str, Any] | None = None,
     conversation_history: list[ChatTurn] | None = None,
     query_plan: QueryPlanSummary | None = None,
+    conflicts: list[dict[str, Any]] | None = None,
 ) -> str:
     sampled_evidence = _sample_chronological_evidence(evidence, max_items=10)
     ev_lines = []
@@ -150,17 +151,28 @@ def _format_evidence_prompt(
         ents = ", ".join(item.get("entities", [])[:4]) or "none"
         snippet = _escape_evidence_delimiter(item["text"][:180])
         ts_label = str(item.get("timestamp") or "unknown")[:10] or "unknown"
+        bitemp_tags: list[str] = []
+        if item.get("valid_to"):
+            bitemp_tags.append(f"valid_to={str(item['valid_to'])[:10]}")
+        if item.get("superseded_by"):
+            bitemp_tags.append(f"superseded_by={item['superseded_by']}")
+        channels = item.get("retrieval_channels") or []
+        if channels:
+            bitemp_tags.append(f"via={'+'.join(channels)}")
+        meta_suffix = f" | {' '.join(bitemp_tags)}" if bitemp_tags else ""
         ev_lines.append(
             f"- [{item['source_id']}] ({ts_label} | {item['source_type']} | "
-            f"author={item.get('author') or 'unknown'} | entities={ents}): {snippet}"
+            f"author={item.get('author') or 'unknown'} | entities={ents}{meta_suffix}): {snippet}"
         )
 
     edges = (subgraph or {}).get("edges") or []
-    edge_lines = [
-        f"- ({e['source'].split(':', 1)[-1]}) -[{e['relation']}]-> ({e['target'].split(':', 1)[-1]}) "
-        f"@ {str(e.get('timestamp', ''))[:10]} [{e.get('source_id', '')}]"
-        for e in edges[:8]
-    ]
+    edge_lines = []
+    for e in edges[:10]:
+        uncertain_tag = " [inferred_connection]" if e.get("uncertain") else ""
+        edge_lines.append(
+            f"- ({e['source'].split(':', 1)[-1]}) -[{e['relation']}]-> ({e['target'].split(':', 1)[-1]}) "
+            f"@ {str(e.get('timestamp', ''))[:10]} [{e.get('source_id', '')}]{uncertain_tag}"
+        )
 
     hist_block = ""
     if conversation_history:
@@ -168,8 +180,23 @@ def _format_evidence_prompt(
         hist_block = f"Recent context:\n{turns}\n\n"
 
     plan_note = ""
-    if query_plan and (query_plan.start_date or query_plan.end_date):
-        plan_note = f"Time filter: start={query_plan.start_date or 'any'}, end={query_plan.end_date or 'any'}\n"
+    if query_plan and (
+        query_plan.start_date or query_plan.end_date or query_plan.valid_at or query_plan.tx_as_of
+    ):
+        plan_note = (
+            f"Time filter: start={query_plan.start_date or 'any'}, end={query_plan.end_date or 'any'}, "
+            f"valid_at={query_plan.valid_at or 'any'}, tx_as_of={query_plan.tx_as_of or 'current'}\n"
+        )
+
+    conflict_block = ""
+    if conflicts:
+        c_lines = [
+            f"- {c.get('kind', 'conflict')} on {c.get('topic', 'record')}: "
+            f"[{c.get('earlier_source_id', '')}] -> [{c.get('later_source_id', '')}] "
+            f"({c.get('resolution', '')})"
+            for c in conflicts[:4]
+        ]
+        conflict_block = "Detected Conflicts / Corrections:\n" + "\n".join(c_lines) + "\n\n"
 
     return (
         f"{hist_block}"
@@ -178,11 +205,17 @@ def _format_evidence_prompt(
         "<HISTORICAL_EVIDENCE>\n"
         "Records:\n" + "\n".join(ev_lines) + "\n\n"
         "Graph Edges:\n" + ("\n".join(edge_lines) if edge_lines else "None") + "\n"
+        f"{conflict_block}"
         "</HISTORICAL_EVIDENCE>"
     )
 
 
-def _deterministic_synthesis(question: str, evidence: list[dict[str, Any]], subgraph: dict[str, Any] | None = None) -> str:
+def _deterministic_synthesis(
+    question: str,
+    evidence: list[dict[str, Any]],
+    subgraph: dict[str, Any] | None = None,
+    conflicts: list[dict[str, Any]] | None = None,
+) -> str:
     if not evidence:
         return (
             "### Confirmed Facts\n"
@@ -193,12 +226,16 @@ def _deterministic_synthesis(question: str, evidence: list[dict[str, Any]], subg
             "- Ingest sample or enterprise records first, or broaden entity names and date filters."
         )
 
-    fact_lines = [
-        f"- **{item['timestamp'][:10]}** ({item['source_type']}): {item['text']} [{item['source_id']}]"
-        for item in evidence
-    ]
+    fact_lines = []
+    for item in evidence:
+        sup_note = f" *(superseded by [{item['superseded_by']}])*" if item.get("superseded_by") else ""
+        fact_lines.append(
+            f"- **{item['timestamp'][:10]}** ({item['source_type']}): {item['text']}{sup_note} [{item['source_id']}]"
+        )
 
     edges = (subgraph or {}).get("edges") or []
+    certain_edges = [e for e in edges if not e.get("uncertain")]
+    inferred_edges = [e for e in edges if e.get("uncertain")]
     interp_lines: list[str] = []
     concerns = [item for item in evidence if any(w in item["text"].lower() for w in ("concern", "argued against", "incident", "exhaustion", "spikes"))]
     proposals = [item for item in evidence if any(w in item["text"].lower() for w in ("proposed", "recommend", "decided", "approved"))]
@@ -219,8 +256,23 @@ def _deterministic_synthesis(question: str, evidence: list[dict[str, Any]], subg
         interp_lines.append(
             f"- Engineering execution and follow-up remediation commits materialized the decision in code {i_refs}."
         )
-    if not interp_lines and edges:
-        sample_e = edges[0]
+    if conflicts:
+        top_c = conflicts[0]
+        earlier_id = top_c.get("earlier_source_id") or evidence[0]["source_id"]
+        later_id = top_c.get("later_source_id") or evidence[-1]["source_id"]
+        c_kind = str(top_c.get("kind") or "conflict").replace("_", " ")
+        interp_lines.append(
+            f"- Historical {c_kind} identified on {top_c.get('topic', 'the subject')}: "
+            f"[{earlier_id}] was followed by [{later_id}] ({top_c.get('resolution', 'resolved')})."
+        )
+    if inferred_edges:
+        inf_e = inferred_edges[0]
+        interp_lines.append(
+            f"- Inferred co-occurrence/low-confidence link connects {inf_e['source'].split(':', 1)[-1]} via "
+            f"{inf_e['relation']} to {inf_e['target'].split(':', 1)[-1]} [{inf_e.get('source_id', evidence[0]['source_id'])}]."
+        )
+    if not interp_lines and (certain_edges or edges):
+        sample_e = (certain_edges or edges)[0]
         interp_lines.append(
             f"- Graph relationships connect {sample_e['source'].split(':', 1)[-1]} via "
             f"{sample_e['relation']} to {sample_e['target'].split(':', 1)[-1]} [{sample_e.get('source_id', evidence[0]['source_id'])}]."
@@ -255,6 +307,7 @@ def synthesize_answer(
     mode: str | None = None,
     model_name: str | None = None,
     ollama_manager: OllamaClientManager | None = None,
+    conflicts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Generate a citation-verified historical explanation using Ollama or deterministic fallback."""
     if not evidence:
@@ -288,6 +341,7 @@ def synthesize_answer(
                 subgraph=subgraph,
                 conversation_history=conversation_history,
                 query_plan=query_plan,
+                conflicts=conflicts,
             )
             resp = llm.chat(
                 [
@@ -308,7 +362,7 @@ def synthesize_answer(
         except Exception as exc:
             logger.info("Using deterministic forensic synthesis fallback: %s", exc)
 
-    fallback_answer = _deterministic_synthesis(question, evidence, subgraph)
+    fallback_answer = _deterministic_synthesis(question, evidence, subgraph, conflicts=conflicts)
     return {
         "answer": fallback_answer,
         "sections": parse_structured_sections(fallback_answer),
@@ -328,6 +382,7 @@ def stream_synthesize_answer(
     mode: str | None = None,
     model_name: str | None = None,
     ollama_manager: OllamaClientManager | None = None,
+    conflicts: list[dict[str, Any]] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield incremental answer tokens and final verified metadata for SSE streaming."""
     if not evidence:
@@ -363,6 +418,7 @@ def stream_synthesize_answer(
                 subgraph=subgraph,
                 conversation_history=conversation_history,
                 query_plan=query_plan,
+                conflicts=conflicts,
             )
             chunks: list[str] = []
             try:
@@ -399,7 +455,7 @@ def stream_synthesize_answer(
         except Exception as exc:
             logger.info("Streaming fallback due to Ollama unavailability: %s", exc)
 
-    fallback = _deterministic_synthesis(question, evidence, subgraph)
+    fallback = _deterministic_synthesis(question, evidence, subgraph, conflicts=conflicts)
     words = fallback.split(" ")
     for idx in range(0, len(words), 6):
         chunk = " ".join(words[idx : idx + 6])

@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import os
+import uuid
 
 import pytest
 
 from app.extraction.extractor import extract_structured_record
 from app.graph.neo4j_store import GraphStore
 from app.ingestion.loader import load_sample_records
+from app.ingestion.normalizer import next_transaction_timestamp
 from app.ingestion.pipeline import IngestionPipeline
 from app.models import QueryRequest
+from app.retrieval.embeddings import SemanticVectorEmbedder
 from app.retrieval.temporal import retrieve_temporal_context
+from app.services.ingestion_service import execute_bitemporal_correction, ingest_records_batch
 from app.temporal_rag.answer import synthesize_answer
 
 
@@ -436,3 +440,116 @@ def test_live_neo4j_multi_tenant_isolation_and_backfill(tmp_path):
                 orgs=[org_a, org_b],
             )
         store.close()
+
+
+@pytest.mark.skipif(
+    not NEO4J_LIVE,
+    reason="Live Neo4j 5 Bolt endpoint is not reachable in this environment.",
+)
+def test_neo4j_live_bitemporal_versions_and_hybrid_vector_search(tmp_path):
+    uid = uuid.uuid4().hex[:8]
+    dyn_entity = f"NovaMesh{uid}"
+    v1_id = f"bt-live-{uid}-v1"
+    v2_id = f"bt-live-{uid}-v2"
+
+    # 1. Ingest initial record and verify dynamic entity + vector embedding persistence
+    store1 = GraphStore(storage_dir=str(tmp_path / "bt1"))
+    try:
+        assert store1.available is True
+        ingest_records_batch(
+            [
+                {
+                    "id": v1_id,
+                    "source_type": "slack",
+                    "timestamp": "2023-03-10T10:00:00Z",
+                    "valid_from": "2023-03-10T10:00:00Z",
+                    "author": "Alice",
+                    "text": f"Alice noted {dyn_entity} egress billing was $95000 on AWS.",
+                }
+            ],
+            graph_store=store1,
+            extraction_mode="heuristic",
+        )
+    finally:
+        store1.close()
+
+    tx_before_fix = next_transaction_timestamp()
+
+    # 2. Apply non-destructive bitemporal amendment in fresh store connection
+    store2 = GraphStore(storage_dir=str(tmp_path / "bt2"))
+    try:
+        assert store2.available is True
+        corr = execute_bitemporal_correction(
+            target_source_id=v1_id,
+            correction_source_id=v2_id,
+            correction_type="amendment",
+            timestamp="2023-03-10T10:00:00Z",
+            valid_from="2023-03-10T10:00:00Z",
+            reason="Billing ledger correction",
+            author="Alice",
+            text=f"Correction: {dyn_entity} egress billing was $42000 after GCP cutover.",
+            extraction_mode="heuristic",
+            graph_store=store2,
+        )
+        assert corr["target_version"] == 2
+        assert corr["correction_source_id"] == v2_id
+    finally:
+        store2.close()
+
+    # 3. Verify SourceVersion history, tx_as_of time travel, dynamic entity linking, and vector recall after restart
+    store3 = GraphStore(storage_dir=str(tmp_path / "bt3"))
+    try:
+        hist = store3.get_source_history(v1_id)
+        assert hist is not None
+        assert hist["superseded_by"] == v2_id
+        assert hist["is_current"] is False
+        assert len(hist["versions"]) >= 1
+
+        before_res = retrieve_temporal_context(
+            QueryRequest(
+                question=f"What happened with {dyn_entity} billing?",
+                tx_as_of=tx_before_fix,
+                retrieval_mode="hybrid",
+            ),
+            store3,
+        )
+        assert [r["source_id"] for r in before_res["evidence"]] == [v1_id]
+
+        current_res = retrieve_temporal_context(
+            QueryRequest(
+                question=f"What happened with {dyn_entity} billing?",
+                retrieval_mode="hybrid",
+            ),
+            store3,
+        )
+        assert [r["source_id"] for r in current_res["evidence"]] == [v2_id]
+
+        full_hist_res = retrieve_temporal_context(
+            QueryRequest(
+                question=f"What happened with {dyn_entity} billing?",
+                include_history=True,
+                retrieval_mode="hybrid",
+            ),
+            store3,
+        )
+        assert {r["source_id"] for r in full_hist_res["evidence"]} == {v1_id, v2_id}
+        assert len(full_hist_res["conflicts"]) >= 1
+
+        q_vec = SemanticVectorEmbedder().embed_local(f"{dyn_entity} billing cutover")
+        v_hits = store3.vector_search_sources(q_vec, limit=5, include_history=True)
+        assert any(h["source_id"] in {v1_id, v2_id} for h in v_hits)
+    finally:
+        with store3.driver.session() as session:
+            session.run(
+                "MATCH (v:SourceVersion) WHERE v.source_id IN $ids DETACH DELETE v",
+                ids=[v1_id, v2_id],
+            )
+            session.run(
+                "MATCH (s:Source) WHERE s.id IN $ids DETACH DELETE s",
+                ids=[v1_id, v2_id],
+            )
+            session.run(
+                "MATCH (e:Entity) WHERE toLower(e.name) = toLower($nm) DETACH DELETE e",
+                nm=dyn_entity,
+            )
+        store3.close()

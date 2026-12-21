@@ -20,6 +20,8 @@ class ExtractedRelationship(BaseModel):
     target: str = Field(min_length=1, max_length=120)
     target_type: EntityTypeLiteral
     timestamp: str
+    valid_from: str | None = None
+    valid_to: str | None = None
     source_id: str
     evidence: str = Field(min_length=1, max_length=1000)
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)

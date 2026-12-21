@@ -8,8 +8,9 @@ from app.extraction.ollama_client import OllamaClientManager
 from app.ingestion.normalizer import normalize_bound_timestamp
 from app.models import SummarizeRequest, SummarizeResponse
 from app.observability import get_correlation_id
+from app.retrieval.hybrid import detect_evidence_conflicts
 from app.retrieval.query_planner import min_utc_bound, validate_time_range
-from app.retrieval.temporal import _build_filtered_subgraph
+from app.retrieval.temporal import _build_filtered_subgraph, _query_store_temporal
 from app.temporal_rag.answer import build_citations, synthesize_answer
 
 
@@ -45,6 +46,9 @@ def _summarize_graph_scope_impl(
     norm_start = normalize_bound_timestamp(req.start_date, end_of_day=False)
     norm_end = normalize_bound_timestamp(req.end_date, end_of_day=True)
     norm_as_of = normalize_bound_timestamp(getattr(req, "as_of", None), end_of_day=True)
+    norm_valid_at = normalize_bound_timestamp(getattr(req, "valid_at", None), end_of_day=True)
+    norm_tx_as_of = normalize_bound_timestamp(getattr(req, "tx_as_of", None), end_of_day=True)
+    include_history = bool(getattr(req, "include_history", False))
     effective_end = min_utc_bound(norm_end, norm_as_of)
     validate_time_range(norm_start, norm_end)
     validate_time_range(norm_start, effective_end)
@@ -56,9 +60,13 @@ def _summarize_graph_scope_impl(
     subgraph: dict[str, Any] = {"nodes": [], "edges": [], "highlighted_node_ids": [], "highlighted_edge_ids": []}
 
     if req.target_type == "period":
-        res = graph_store.query_temporal(
+        res = _query_store_temporal(
+            graph_store,
             start_date=norm_start,
             end_date=effective_end,
+            valid_at=norm_valid_at,
+            tx_as_of=norm_tx_as_of,
+            include_history=include_history,
             limit=25,
             tenant_context=ctx,
         )
@@ -81,10 +89,14 @@ def _summarize_graph_scope_impl(
         members = chosen["members"] if chosen else []
         target_label = f"Community #{chosen['community_id']} ({', '.join(members[:4])})" if chosen else "Empty Community"
         res = (
-            graph_store.query_temporal(
+            _query_store_temporal(
+                graph_store,
                 entities=members,
                 start_date=norm_start,
                 end_date=effective_end,
+                valid_at=norm_valid_at,
+                tx_as_of=norm_tx_as_of,
+                include_history=include_history,
                 limit=25,
                 tenant_context=ctx,
             )
@@ -96,10 +108,14 @@ def _summarize_graph_scope_impl(
         prompt_q = f"Summarize the shared history and relationships of graph community: {', '.join(members)}."
     else:
         entity_name = req.target_name or ""
-        res = graph_store.query_temporal(
+        res = _query_store_temporal(
+            graph_store,
             entities=[entity_name] if entity_name else None,
             start_date=norm_start,
             end_date=effective_end,
+            valid_at=norm_valid_at,
+            tx_as_of=norm_tx_as_of,
+            include_history=include_history,
             limit=25,
             tenant_context=ctx,
         )
@@ -110,7 +126,16 @@ def _summarize_graph_scope_impl(
             f"covering key actions, decisions, relationships, and outcomes."
         )
 
-    evidence, subgraph = _build_filtered_subgraph(subgraph, evidence, norm_start, effective_end)
+    evidence, subgraph = _build_filtered_subgraph(
+        subgraph,
+        evidence,
+        norm_start,
+        effective_end,
+        valid_at=norm_valid_at,
+        tx_as_of=norm_tx_as_of,
+        include_history=include_history,
+    )
+    conflicts = detect_evidence_conflicts(evidence) if evidence else []
 
     synthesis = synthesize_answer(
         question=prompt_q,
@@ -119,6 +144,7 @@ def _summarize_graph_scope_impl(
         mode=synthesis_mode,
         model_name=model_name,
         ollama_manager=ollama_manager,
+        conflicts=conflicts,
     )
 
     milestones = [

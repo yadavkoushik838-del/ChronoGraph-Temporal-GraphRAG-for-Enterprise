@@ -128,6 +128,9 @@ def extract_with_rules(record: dict[str, Any]) -> ExtractionResult:
     for tech in _KNOWN_TECHS:
         if re.search(rf"\b{re.escape(tech)}\b", text, re.I):
             add_entity(tech, "Technology", 0.92)
+    for camel in re.findall(r"\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9_-]{1,30})\b", text):
+        if camel.lower() not in {"github", "chronoGraph".lower(), "chronograph"}:
+            add_entity(camel, "Technology", 0.84)
 
     # 2. Teams & Organizations
     for team in _KNOWN_TEAMS:
@@ -229,6 +232,8 @@ def extract_with_rules(record: dict[str, Any]) -> ExtractionResult:
                 target=tgt.canonical_name,
                 target_type=tgt.type,
                 timestamp=timestamp,
+                valid_from=str(record.get("valid_from") or timestamp) if (record.get("valid_from") or timestamp) else None,
+                valid_to=str(record.get("valid_to")) if record.get("valid_to") else None,
                 source_id=source_id,
                 evidence=text[:450],
                 confidence=confidence,

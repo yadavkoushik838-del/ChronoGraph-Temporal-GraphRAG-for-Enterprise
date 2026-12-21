@@ -15,7 +15,9 @@ from app.extraction.models import ExtractionResult
 from app.graph.schema import make_canonical_key
 from app.ingestion.normalizer import (
     format_utc_timestamp,
+    is_bitemporally_visible,
     is_within_time_window,
+    next_transaction_timestamp,
     normalize_bound_timestamp,
     try_parse_utc_datetime,
     utc_sort_key,
@@ -28,6 +30,8 @@ def _empty_partition() -> dict[str, Any]:
         "sources": {},
         "entities": {},
         "relationships": {},
+        "source_versions": {},
+        "historical_relationships": {},
         "ingestion_runs": [],
         "recent_investigations": [],
         "ingestion_states": {},
@@ -59,6 +63,8 @@ class LocalGraphStore:
         self.ingestion_runs: list[dict[str, Any]] = default_part["ingestion_runs"]
         self.recent_investigations: list[dict[str, Any]] = default_part["recent_investigations"]
         self.ingestion_states: dict[str, dict[str, Any]] = default_part["ingestion_states"]
+        self.source_versions: dict[str, list[dict[str, Any]]] = default_part["source_versions"]
+        self.historical_relationships: dict[str, dict[str, Any]] = default_part["historical_relationships"]
         self._load_state()
 
     def _get_partition_unlocked(self, org_id: str, workspace_id: str) -> dict[str, Any]:
@@ -93,6 +99,8 @@ class LocalGraphStore:
         runs = raw.get("ingestion_runs") if isinstance(raw.get("ingestion_runs"), list) else []
         invs = raw.get("recent_investigations") if isinstance(raw.get("recent_investigations"), list) else []
         states = raw.get("ingestion_states") if isinstance(raw.get("ingestion_states"), dict) else {}
+        src_versions = raw.get("source_versions") if isinstance(raw.get("source_versions"), dict) else {}
+        hist_rels = raw.get("historical_relationships") if isinstance(raw.get("historical_relationships"), dict) else {}
 
         for src in sources.values():
             if isinstance(src, dict):
@@ -121,6 +129,10 @@ class LocalGraphStore:
         part["recent_investigations"][:] = list(invs)
         part["ingestion_states"].clear()
         part["ingestion_states"].update(states)
+        part["source_versions"].clear()
+        part["source_versions"].update(src_versions)
+        part["historical_relationships"].clear()
+        part["historical_relationships"].update(hist_rels)
 
     def _load_state(self) -> None:
         with self._lock:
@@ -196,6 +208,8 @@ class LocalGraphStore:
                         "ingestion_runs": part["ingestion_runs"][-50:],
                         "recent_investigations": part["recent_investigations"][-50:],
                         "ingestion_states": part["ingestion_states"],
+                        "source_versions": part.get("source_versions", {}),
+                        "historical_relationships": part.get("historical_relationships", {}),
                     }
                     for (p_org, p_ws), part in self._partitions.items()
                 },
@@ -216,6 +230,8 @@ class LocalGraphStore:
                     part["sources"].clear()
                     part["entities"].clear()
                     part["relationships"].clear()
+                    part["source_versions"].clear()
+                    part["historical_relationships"].clear()
                     part["ingestion_runs"].clear()
                     part["recent_investigations"].clear()
                     part["ingestion_states"].clear()
@@ -228,6 +244,8 @@ class LocalGraphStore:
                 part["sources"].clear()
                 part["entities"].clear()
                 part["relationships"].clear()
+                part["source_versions"].clear()
+                part["historical_relationships"].clear()
                 part["ingestion_runs"].clear()
                 part["recent_investigations"].clear()
                 part["ingestion_states"].clear()
@@ -524,6 +542,9 @@ class LocalGraphStore:
             )
             sid = str(record["id"])
             existing = dict(part["sources"].get(sid, {}))
+            vf = record.get("valid_from") or record.get("timestamp") or ""
+            vt = record.get("valid_to")
+            tx_now = record.get("transaction_time") or next_transaction_timestamp()
             existing.update(
                 {
                     "source_id": sid,
@@ -533,6 +554,14 @@ class LocalGraphStore:
                     "source_name": record.get("source_name", str(record.get("source", "document")).upper()),
                     "original_ref": record.get("original_ref", sid),
                     "timestamp": record.get("timestamp", ""),
+                    "valid_from": vf,
+                    "valid_to": vt,
+                    "tx_from": existing.get("tx_from") or tx_now,
+                    "tx_to": existing.get("tx_to"),
+                    "version": int(existing.get("version") or 1),
+                    "is_current": existing.get("tx_to") is None,
+                    "supersedes_source_id": record.get("supersedes_source_id") or existing.get("supersedes_source_id"),
+                    "superseded_by": existing.get("superseded_by"),
                     "text": record.get("text", ""),
                     "author": record.get("author"),
                     "team": record.get("team"),
@@ -569,12 +598,82 @@ class LocalGraphStore:
             entities = part["entities"]
             relationships = part["relationships"]
             ingestion_states = part["ingestion_states"]
+            source_versions = part.setdefault("source_versions", {})
+            historical_rels = part.setdefault("historical_relationships", {})
 
             prev_sources = copy.deepcopy(sources)
             prev_entities = copy.deepcopy(entities)
             prev_rels = copy.deepcopy(relationships)
             prev_states = copy.deepcopy(ingestion_states)
+            prev_versions = copy.deepcopy(source_versions)
+            prev_hist_rels = copy.deepcopy(historical_rels)
             try:
+                tx_now = (
+                    str(source_record.get("transaction_time"))
+                    if source_record is not None and source_record.get("transaction_time")
+                    else next_transaction_timestamp()
+                )
+                prior_src = copy.deepcopy(sources.get(sid))
+                prior_rels_snapshot = [
+                    copy.deepcopy(rel)
+                    for rel in relationships.values()
+                    if rel.get("source_id") == sid
+                ]
+                ver_list = source_versions.setdefault(sid, [])
+                if prior_src is not None and not ver_list:
+                    # Backfill v1 snapshot for pre-Phase-3.4 records before closing it cleanly.
+                    seed_ver = {
+                        "version_id": f"{sid}::v1",
+                        "version": 1,
+                        "source_id": sid,
+                        "source_type": prior_src.get("source_type", "document"),
+                        "source_name": prior_src.get("source_name") or "DOCUMENT",
+                        "original_ref": prior_src.get("original_ref") or sid,
+                        "timestamp": prior_src.get("timestamp", ""),
+                        "valid_from": prior_src.get("valid_from") or prior_src.get("timestamp", ""),
+                        "valid_to": prior_src.get("valid_to"),
+                        "tx_from": prior_src.get("tx_from") or prior_src.get("ingested_at") or tx_now,
+                        "tx_to": None,
+                        "is_current": True,
+                        "text": prior_src.get("text", ""),
+                        "author": prior_src.get("author"),
+                        "team": prior_src.get("team"),
+                        "content_hash": prior_src.get("content_hash", ""),
+                        "entities": list(prior_src.get("entities") or []),
+                        "relationships": prior_rels_snapshot,
+                        "metadata": dict(prior_src.get("metadata") or {}),
+                        "change_reason": "Initial version backfill",
+                        "superseded_by": None,
+                    }
+                    ver_list.append(seed_ver)
+
+                is_same_content = (
+                    prior_src is not None
+                    and not replace_source_edges
+                    and source_record is not None
+                    and prior_src.get("content_hash")
+                    and prior_src.get("content_hash") == source_record.get("content_hash")
+                )
+                next_version_num = (
+                    int(ver_list[-1]["version"])
+                    if is_same_content and ver_list
+                    else ((int(ver_list[-1]["version"]) + 1) if ver_list else 1)
+                )
+
+                if ver_list and not is_same_content:
+                    prev_v = ver_list[-1]
+                    if prev_v.get("tx_to") is None:
+                        prev_v["tx_to"] = tx_now
+                        prev_v["is_current"] = False
+                        prev_v["superseded_by"] = f"{sid}::v{next_version_num}"
+                    for r_snap in prior_rels_snapshot:
+                        hk = f"{r_snap['id']}::v{prev_v['version']}"
+                        r_copy = dict(r_snap)
+                        r_copy["tx_to"] = tx_now
+                        r_copy["is_current"] = False
+                        r_copy["version"] = int(prev_v["version"])
+                        historical_rels[hk] = r_copy
+
                 if replace_source_edges:
                     stale_ids = [
                         rel_id
@@ -589,6 +688,16 @@ class LocalGraphStore:
                             ent["source_ids"] = [s for s in sids if s != sid]
 
                 src_entry = dict(sources.get(sid, {}))
+                eff_vf = (
+                    source_record.get("valid_from")
+                    if source_record is not None and source_record.get("valid_from")
+                    else (src_entry.get("valid_from") or extraction.timestamp)
+                )
+                eff_vt = (
+                    source_record.get("valid_to")
+                    if source_record is not None and "valid_to" in source_record
+                    else src_entry.get("valid_to")
+                )
                 if source_record is not None:
                     src_entry.update(
                         {
@@ -602,6 +711,14 @@ class LocalGraphStore:
                             ),
                             "original_ref": source_record.get("original_ref", sid),
                             "timestamp": source_record.get("timestamp", extraction.timestamp),
+                            "valid_from": eff_vf,
+                            "valid_to": eff_vt,
+                            "tx_from": tx_now,
+                            "tx_to": None,
+                            "version": next_version_num,
+                            "is_current": True,
+                            "supersedes_source_id": source_record.get("supersedes_source_id") or src_entry.get("supersedes_source_id"),
+                            "superseded_by": src_entry.get("superseded_by"),
                             "text": source_record.get("text", extraction.text),
                             "author": source_record.get("author"),
                             "team": source_record.get("team"),
@@ -610,6 +727,8 @@ class LocalGraphStore:
                             "references": source_record.get("references", []),
                             "metadata": source_record.get("metadata", {}),
                             "content_hash": source_record.get("content_hash", ""),
+                            "embedding": source_record.get("embedding") or src_entry.get("embedding"),
+                            "embedding_model": source_record.get("embedding_model") or src_entry.get("embedding_model"),
                             "ingested_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         }
                     )
@@ -622,6 +741,12 @@ class LocalGraphStore:
                         "source_name": src_entry.get("source_name") or extraction.source_type.upper(),
                         "original_ref": src_entry.get("original_ref") or sid,
                         "timestamp": extraction.timestamp,
+                        "valid_from": eff_vf,
+                        "valid_to": eff_vt,
+                        "tx_from": src_entry.get("tx_from") or tx_now,
+                        "tx_to": None,
+                        "version": next_version_num,
+                        "is_current": True,
                         "text": extraction.text,
                         "entities": [e.canonical_name for e in extraction.entities if e.type != "Date"],
                         "events": extraction.events,
@@ -667,11 +792,12 @@ class LocalGraphStore:
                         if not cur.get("last_seen") or utc_sort_key(extraction.timestamp) > utc_sort_key(cur.get("last_seen")):
                             cur["last_seen"] = extraction.timestamp
 
+                new_rels_for_version: list[dict[str, Any]] = []
                 for rel in extraction.relationships:
                     src_key = make_canonical_key(rel.source_type, rel.source)
                     tgt_key = make_canonical_key(rel.target_type, rel.target)
                     rel_id = f"{src_key}|{rel.relation}|{tgt_key}|{rel.source_id}"
-                    relationships[rel_id] = {
+                    rel_dict = {
                         "id": rel_id,
                         "org_id": eff_org,
                         "workspace_id": eff_ws,
@@ -683,12 +809,46 @@ class LocalGraphStore:
                         "target_name": rel.target,
                         "target_type": rel.target_type,
                         "timestamp": rel.timestamp,
-                        "valid_from": rel.timestamp,
+                        "valid_from": rel.valid_from or eff_vf or rel.timestamp,
+                        "valid_to": rel.valid_to if rel.valid_to is not None else eff_vt,
+                        "tx_from": tx_now,
+                        "tx_to": None,
+                        "version": next_version_num,
+                        "is_current": True,
                         "source_id": rel.source_id,
                         "evidence": rel.evidence,
                         "confidence": rel.confidence,
                         "uncertain": rel.uncertain,
                     }
+                    relationships[rel_id] = rel_dict
+                    new_rels_for_version.append(copy.deepcopy(rel_dict))
+
+                if not is_same_content or not ver_list:
+                    ver_list.append(
+                        {
+                            "version_id": f"{sid}::v{next_version_num}",
+                            "version": next_version_num,
+                            "source_id": sid,
+                            "source_type": src_entry["source_type"],
+                            "source_name": src_entry["source_name"],
+                            "original_ref": src_entry["original_ref"],
+                            "timestamp": src_entry["timestamp"],
+                            "valid_from": src_entry["valid_from"],
+                            "valid_to": src_entry["valid_to"],
+                            "tx_from": tx_now,
+                            "tx_to": None,
+                            "is_current": True,
+                            "text": src_entry["text"],
+                            "author": src_entry.get("author"),
+                            "team": src_entry.get("team"),
+                            "content_hash": src_entry.get("content_hash", ""),
+                            "entities": list(src_entry.get("entities") or []),
+                            "relationships": new_rels_for_version,
+                            "metadata": dict(src_entry.get("metadata") or {}),
+                            "change_reason": "Record updated" if next_version_num > 1 else "Initial ingestion",
+                            "superseded_by": None,
+                        }
+                    )
 
                 if mark_completed:
                     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -721,7 +881,329 @@ class LocalGraphStore:
                 relationships.update(prev_rels)
                 ingestion_states.clear()
                 ingestion_states.update(prev_states)
+                source_versions.clear()
+                source_versions.update(prev_versions)
+                historical_rels.clear()
+                historical_rels.update(prev_hist_rels)
                 raise
+
+    def apply_bitemporal_correction(
+        self,
+        *,
+        target_source_id: str,
+        correction_extraction: ExtractionResult,
+        correction_record: dict[str, Any],
+        correction_type: str = "amendment",
+        close_valid_to: str | None = None,
+        reason: str = "Historical correction",
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any]:
+        """Non-destructively retire or close valid window on an existing record and record a superseding version."""
+        with self._lock:
+            eff_org, eff_ws, part = self._resolve_partition_unlocked(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+            sources = part["sources"]
+            target_src = sources.get(target_source_id)
+            if target_src is None:
+                raise KeyError(f"Source record {target_source_id!r} not found.")
+
+            corr_sid = correction_extraction.source_id
+            tx_now = correction_record.get("transaction_time") or next_transaction_timestamp()
+            corr_record_enriched = {
+                **correction_record,
+                "transaction_time": tx_now,
+                "supersedes_source_id": target_source_id,
+                "correction_type": correction_type,
+            }
+            self.write_extraction(
+                correction_extraction,
+                source_record=corr_record_enriched,
+                replace_source_edges=False,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+                tenant_context=tenant_context,
+            )
+            sources[corr_sid]["supersedes_source_id"] = target_source_id
+            sources[corr_sid]["tx_from"] = tx_now
+
+            source_versions = part.setdefault("source_versions", {})
+            t_versions = source_versions.setdefault(target_source_id, [])
+            if not t_versions:
+                t_rels = [copy.deepcopy(r) for r in part["relationships"].values() if r.get("source_id") == target_source_id]
+                t_versions.append(
+                    {
+                        "version_id": f"{target_source_id}::v1",
+                        "version": 1,
+                        "source_id": target_source_id,
+                        "source_type": target_src.get("source_type", "document"),
+                        "source_name": target_src.get("source_name") or "DOCUMENT",
+                        "original_ref": target_src.get("original_ref") or target_source_id,
+                        "timestamp": target_src.get("timestamp", ""),
+                        "valid_from": target_src.get("valid_from") or target_src.get("timestamp", ""),
+                        "valid_to": target_src.get("valid_to"),
+                        "tx_from": target_src.get("tx_from") or target_src.get("ingested_at") or tx_now,
+                        "tx_to": None,
+                        "is_current": True,
+                        "text": target_src.get("text", ""),
+                        "author": target_src.get("author"),
+                        "team": target_src.get("team"),
+                        "content_hash": target_src.get("content_hash", ""),
+                        "entities": list(target_src.get("entities") or []),
+                        "relationships": t_rels,
+                        "metadata": dict(target_src.get("metadata") or {}),
+                        "change_reason": "Initial version",
+                        "superseded_by": None,
+                    }
+                )
+
+            latest_target_v = t_versions[-1]
+            target_next_ver = int(latest_target_v["version"]) + 1
+            eff_close_vt = (
+                close_valid_to
+                or (corr_record_enriched.get("valid_from") if correction_type == "state_transition" else None)
+                or target_src.get("valid_to")
+            )
+
+            if correction_type == "state_transition":
+                # Real-world state transition keeps target record believed up to close_valid_to, never deleted.
+                latest_target_v["valid_to"] = eff_close_vt
+                latest_target_v["superseded_by"] = corr_sid
+                target_src["valid_to"] = eff_close_vt
+                target_src["superseded_by"] = corr_sid
+                target_src["version"] = target_next_ver
+                for rel in part["relationships"].values():
+                    if rel.get("source_id") == target_source_id:
+                        rel["valid_to"] = eff_close_vt
+                t_versions.append(
+                    {
+                        **copy.deepcopy(latest_target_v),
+                        "version_id": f"{target_source_id}::v{target_next_ver}",
+                        "version": target_next_ver,
+                        "valid_to": eff_close_vt,
+                        "tx_from": tx_now,
+                        "tx_to": None,
+                        "is_current": True,
+                        "change_reason": reason,
+                        "superseded_by": corr_sid,
+                    }
+                )
+            else:
+                # Amendment / retraction: close transaction window [tx_from, tx_to) on target without deletion.
+                if latest_target_v.get("tx_to") is None:
+                    latest_target_v["tx_to"] = tx_now
+                    latest_target_v["is_current"] = False
+                    latest_target_v["superseded_by"] = corr_sid
+                if eff_close_vt is not None:
+                    target_src["valid_to"] = eff_close_vt
+                target_src["tx_to"] = tx_now
+                target_src["is_current"] = False
+                target_src["superseded_by"] = corr_sid
+                target_src["version"] = target_next_ver
+                for rel in part["relationships"].values():
+                    if rel.get("source_id") == target_source_id and rel.get("tx_to") is None:
+                        rel["tx_to"] = tx_now
+                        rel["is_current"] = False
+                        if eff_close_vt is not None:
+                            rel["valid_to"] = eff_close_vt
+
+            self.save_state()
+            return {
+                "target_source_id": target_source_id,
+                "correction_source_id": corr_sid,
+                "correction_type": correction_type,
+                "target_version": target_next_ver,
+                "tx_time": tx_now,
+                "preserved_previous_versions": len(t_versions),
+            }
+
+    def get_source_history(
+        self,
+        source_id: str,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            _, _, part = self._resolve_partition_unlocked(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+            src = part["sources"].get(source_id)
+            versions = list(part.get("source_versions", {}).get(source_id) or [])
+            if src is None and not versions:
+                return None
+            if not versions and src is not None:
+                versions = [
+                    {
+                        "version_id": f"{source_id}::v1",
+                        "version": int(src.get("version") or 1),
+                        "source_id": source_id,
+                        "text": src.get("text", ""),
+                        "content_hash": src.get("content_hash", ""),
+                        "valid_from": src.get("valid_from") or src.get("timestamp"),
+                        "valid_to": src.get("valid_to"),
+                        "tx_from": src.get("tx_from") or src.get("ingested_at"),
+                        "tx_to": src.get("tx_to"),
+                        "is_current": src.get("tx_to") is None,
+                        "change_reason": "Initial ingestion",
+                        "superseded_by": src.get("superseded_by"),
+                    }
+                ]
+            return {
+                "source_id": source_id,
+                "current_version": int((src or {}).get("version") or len(versions)),
+                "is_current": bool((src or {}).get("is_current", True) and (src or {}).get("tx_to") is None),
+                "superseded_by": (src or {}).get("superseded_by"),
+                "supersedes": (src or {}).get("supersedes_source_id"),
+                "versions": [
+                    {
+                        "version_id": v["version_id"],
+                        "version": int(v["version"]),
+                        "source_id": source_id,
+                        "text": v.get("text", ""),
+                        "content_hash": v.get("content_hash", ""),
+                        "valid_from": v.get("valid_from"),
+                        "valid_to": v.get("valid_to"),
+                        "tx_from": v.get("tx_from"),
+                        "tx_to": v.get("tx_to"),
+                        "is_current": bool(v.get("is_current", v.get("tx_to") is None)),
+                        "change_reason": v.get("change_reason"),
+                        "superseded_by": v.get("superseded_by"),
+                    }
+                    for v in versions
+                ],
+            }
+
+    def resolve_entities(
+        self,
+        question: str,
+        *,
+        as_of: str | None = None,
+        tx_as_of: str | None = None,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> list[str]:
+        """Resolve known entities and aliases dynamically from the workspace graph within temporal visibility."""
+        import re as _re
+
+        with self._lock:
+            _, _, part = self._resolve_partition_unlocked(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+            norm_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
+            as_of_dt = try_parse_utc_datetime(norm_as_of) if norm_as_of else None
+            norm_tx = normalize_bound_timestamp(tx_as_of, end_of_day=True) if tx_as_of else None
+            tx_dt = try_parse_utc_datetime(norm_tx) if norm_tx else None
+            sources_map, _ = self._effective_bitemporal_maps_unlocked(
+                part,
+                tx_as_of_dt=tx_dt,
+                include_history=False,
+            )
+            visible_sids = {
+                sid
+                for sid, src in sources_map.items()
+                if is_bitemporally_visible(
+                    valid_from=src.get("valid_from") or src.get("timestamp"),
+                    valid_to=src.get("valid_to"),
+                    tx_from=src.get("tx_from") or src.get("ingested_at"),
+                    tx_to=src.get("tx_to"),
+                    end_dt=as_of_dt,
+                    tx_as_of_dt=tx_dt,
+                )
+            }
+            matched: list[str] = []
+            q_low = question.lower()
+            for ent in part["entities"].values():
+                if ent.get("type") == "Date":
+                    continue
+                if visible_sids and not (set(ent.get("source_ids") or []) & visible_sids):
+                    if as_of_dt is not None or tx_dt is not None:
+                        continue
+                if as_of_dt is not None:
+                    fs_dt = try_parse_utc_datetime(ent.get("first_seen"))
+                    if fs_dt is not None and fs_dt > as_of_dt:
+                        continue
+                candidates = [ent.get("name", ""), *(ent.get("aliases") or [])]
+                for cand in candidates:
+                    c_clean = str(cand or "").strip()
+                    if len(c_clean) < 2:
+                        continue
+                    if _re.search(rf"\b{_re.escape(c_clean.lower())}\b", q_low):
+                        matched.append(str(ent["name"]))
+                        break
+            return list(dict.fromkeys(matched))
+
+    def migrate_bitemporal_graph(
+        self,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, int]:
+        """Idempotently backfill bitemporal fields and initial SourceVersion snapshots in demo store."""
+        with self._lock:
+            _, _, part = self._resolve_partition_unlocked(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+            versions_created = 0
+            rels_updated = 0
+            source_versions = part.setdefault("source_versions", {})
+            for sid, src in part["sources"].items():
+                vf = src.get("valid_from") or src.get("timestamp")
+                txf = src.get("tx_from") or src.get("ingested_at") or next_transaction_timestamp()
+                src.setdefault("valid_from", vf)
+                src.setdefault("tx_from", txf)
+                src.setdefault("version", 1)
+                src.setdefault("is_current", src.get("tx_to") is None)
+                if sid not in source_versions:
+                    rels_for_sid = [copy.deepcopy(r) for r in part["relationships"].values() if r.get("source_id") == sid]
+                    source_versions[sid] = [
+                        {
+                            "version_id": f"{sid}::v{src['version']}",
+                            "version": int(src["version"]),
+                            "source_id": sid,
+                            "source_type": src.get("source_type", "document"),
+                            "source_name": src.get("source_name") or "DOCUMENT",
+                            "original_ref": src.get("original_ref") or sid,
+                            "timestamp": src.get("timestamp", ""),
+                            "valid_from": vf,
+                            "valid_to": src.get("valid_to"),
+                            "tx_from": txf,
+                            "tx_to": src.get("tx_to"),
+                            "is_current": src.get("is_current", True),
+                            "text": src.get("text", ""),
+                            "author": src.get("author"),
+                            "team": src.get("team"),
+                            "content_hash": src.get("content_hash", ""),
+                            "entities": list(src.get("entities") or []),
+                            "relationships": rels_for_sid,
+                            "metadata": dict(src.get("metadata") or {}),
+                            "change_reason": "Bitemporal schema backfill",
+                            "superseded_by": src.get("superseded_by"),
+                        }
+                    ]
+                    versions_created += 1
+            for rel in part["relationships"].values():
+                if not rel.get("tx_from"):
+                    src = part["sources"].get(rel.get("source_id") or "", {})
+                    rel["valid_from"] = rel.get("valid_from") or rel.get("timestamp")
+                    rel["tx_from"] = src.get("tx_from") or rel.get("timestamp") or next_transaction_timestamp()
+                    rel.setdefault("is_current", rel.get("tx_to") is None)
+                    rels_updated += 1
+            self.save_state()
+            return {"versions_created": versions_created, "relationships_updated": rels_updated}
 
     def write_legacy_fact(
         self,
@@ -799,10 +1281,101 @@ class LocalGraphStore:
         eff_end = format_utc_timestamp(end_dt) if end_dt else None
         return start_dt, end_dt, eff_start, eff_end
 
+    @staticmethod
+    def _resolve_bitemporal_window(
+        start_date: str | None = None,
+        end_date: str | None = None,
+        as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+    ) -> tuple[datetime | None, datetime | None, datetime | None, datetime | None]:
+        start_dt, end_dt, _, _ = LocalGraphStore._resolve_window(start_date, end_date, as_of)
+        norm_vat = normalize_bound_timestamp(valid_at, end_of_day=True) if valid_at else None
+        norm_tx = normalize_bound_timestamp(tx_as_of, end_of_day=True) if tx_as_of else None
+        valid_at_dt = try_parse_utc_datetime(norm_vat) if norm_vat else None
+        tx_as_of_dt = try_parse_utc_datetime(norm_tx) if norm_tx else None
+        return start_dt, end_dt, valid_at_dt, tx_as_of_dt
+
+    @staticmethod
+    def _effective_bitemporal_maps_unlocked(
+        part: dict[str, Any],
+        *,
+        tx_as_of_dt: datetime | None = None,
+        include_history: bool = False,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Reconstruct active or tx_as_of historical view over partition sources and relationships."""
+        raw_sources = part["sources"]
+        raw_rels = part["relationships"]
+        if tx_as_of_dt is None and include_history:
+            combined_rels = {**part.get("historical_relationships", {}), **raw_rels}
+            return raw_sources, combined_rels
+
+        if tx_as_of_dt is None:
+            active_sources = {
+                sid: src
+                for sid, src in raw_sources.items()
+                if not src.get("tx_to")
+            }
+            active_rels = {
+                rid: rel
+                for rid, rel in raw_rels.items()
+                if not rel.get("tx_to") and rel.get("source_id") in active_sources
+            }
+            return active_sources, active_rels
+
+        # Point-in-time transaction overlay reconstructs exact versions believed at tx_as_of_dt
+        src_versions = part.get("source_versions", {})
+        eff_sources: dict[str, dict[str, Any]] = {}
+        eff_rels: dict[str, dict[str, Any]] = {}
+
+        for sid, head_src in raw_sources.items():
+            ver_list = src_versions.get(sid) or []
+            chosen_v: dict[str, Any] | None = None
+            for ver in ver_list:
+                if is_bitemporally_visible(
+                    valid_from=ver.get("valid_from") or ver.get("timestamp"),
+                    valid_to=ver.get("valid_to"),
+                    tx_from=ver.get("tx_from"),
+                    tx_to=ver.get("tx_to"),
+                    tx_as_of_dt=tx_as_of_dt,
+                    include_history=include_history,
+                ):
+                    chosen_v = ver
+            if chosen_v is not None:
+                eff_sources[sid] = {
+                    **head_src,
+                    "text": chosen_v.get("text", head_src.get("text", "")),
+                    "valid_from": chosen_v.get("valid_from", head_src.get("valid_from")),
+                    "valid_to": chosen_v.get("valid_to"),
+                    "tx_from": chosen_v.get("tx_from"),
+                    "tx_to": chosen_v.get("tx_to"),
+                    "version": chosen_v.get("version", 1),
+                    "is_current": chosen_v.get("is_current", False),
+                    "entities": chosen_v.get("entities", head_src.get("entities", [])),
+                    "superseded_by": chosen_v.get("superseded_by"),
+                }
+                for rel in chosen_v.get("relationships") or []:
+                    eff_rels[rel["id"]] = rel
+            elif not ver_list and is_bitemporally_visible(
+                valid_from=head_src.get("valid_from") or head_src.get("timestamp"),
+                valid_to=head_src.get("valid_to"),
+                tx_from=head_src.get("tx_from") or head_src.get("ingested_at"),
+                tx_to=head_src.get("tx_to"),
+                tx_as_of_dt=tx_as_of_dt,
+                include_history=include_history,
+            ):
+                eff_sources[sid] = head_src
+                for rid, rel in raw_rels.items():
+                    if rel.get("source_id") == sid:
+                        eff_rels[rid] = rel
+
+        return eff_sources, eff_rels
+
     def get_decision_anchors(
         self,
         *,
         as_of: str | None = None,
+        tx_as_of: str | None = None,
         org_id: str | None = None,
         workspace_id: str | None = None,
         tenant_context: TenantContext | None = None,
@@ -813,18 +1386,22 @@ class LocalGraphStore:
                 workspace_id=workspace_id,
                 tenant_context=tenant_context,
             )
-            return self._get_decision_anchors_unlocked(part, as_of=as_of)
+            return self._get_decision_anchors_unlocked(part, as_of=as_of, tx_as_of=tx_as_of)
 
     def _get_decision_anchors_unlocked(
         self,
         part: dict[str, Any],
         *,
         as_of: str | None = None,
+        tx_as_of: str | None = None,
     ) -> list[dict[str, str]]:
         norm_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
         cutoff_dt = try_parse_utc_datetime(norm_as_of) if norm_as_of else None
+        norm_tx = normalize_bound_timestamp(tx_as_of, end_of_day=True) if tx_as_of else None
+        tx_dt = try_parse_utc_datetime(norm_tx) if norm_tx else None
+        _, rels_map = self._effective_bitemporal_maps_unlocked(part, tx_as_of_dt=tx_dt)
         anchors: list[dict[str, str]] = []
-        for rel in part["relationships"].values():
+        for rel in rels_map.values():
             if rel["relation"] == "DECIDED":
                 ts = rel.get("valid_from") or rel.get("timestamp")
                 if try_parse_utc_datetime(ts) is None:
@@ -1028,6 +1605,9 @@ class LocalGraphStore:
         end_date: str | None = None,
         limit: int = 120,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         *,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -1048,6 +1628,9 @@ class LocalGraphStore:
                 end_date=end_date,
                 limit=limit,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
             )
 
     def _get_graph_view_unlocked(
@@ -1060,9 +1643,49 @@ class LocalGraphStore:
         end_date: str | None = None,
         limit: int = 120,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
     ) -> dict[str, Any]:
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = self._resolve_bitemporal_window(
+            start_date, end_date, as_of, valid_at, tx_as_of
+        )
+        eff_sources, eff_rels = self._effective_bitemporal_maps_unlocked(
+            part, tx_as_of_dt=tx_as_of_dt, include_history=include_history
+        )
+        bitemp_part = part
+        if valid_at_dt is not None or tx_as_of_dt is not None or include_history or len(eff_sources) != len(part["sources"]):
+            bitemp_part = {
+                **part,
+                "sources": {
+                    sid: src
+                    for sid, src in eff_sources.items()
+                    if is_bitemporally_visible(
+                        valid_from=src.get("valid_from") or src.get("timestamp"),
+                        valid_to=src.get("valid_to"),
+                        tx_from=src.get("tx_from") or src.get("ingested_at"),
+                        tx_to=src.get("tx_to"),
+                        valid_at_dt=valid_at_dt,
+                        tx_as_of_dt=tx_as_of_dt,
+                        include_history=include_history,
+                    )
+                },
+                "relationships": {
+                    rid: rel
+                    for rid, rel in eff_rels.items()
+                    if is_bitemporally_visible(
+                        valid_from=rel.get("valid_from") or rel.get("timestamp"),
+                        valid_to=rel.get("valid_to"),
+                        tx_from=rel.get("tx_from"),
+                        tx_to=rel.get("tx_to"),
+                        valid_at_dt=valid_at_dt,
+                        tx_as_of_dt=tx_as_of_dt,
+                        include_history=include_history,
+                    )
+                },
+            }
         graph = self._build_networkx_graph_unlocked(
-            part,
+            bitemp_part,
             entity_types,
             relation_types,
             start_date,
@@ -1109,10 +1732,14 @@ class LocalGraphStore:
                         "relation": data["relation"],
                         "timestamp": data.get("timestamp"),
                         "valid_from": data.get("valid_from") or data.get("timestamp"),
+                        "valid_to": data.get("valid_to"),
+                        "tx_from": data.get("tx_from"),
+                        "tx_to": data.get("tx_to"),
                         "source_id": data.get("source_id"),
                         "evidence": data.get("evidence"),
                         "confidence": data.get("confidence", 0.8),
                         "uncertain": data.get("uncertain", False),
+                        "is_current": data.get("is_current", data.get("tx_to") is None),
                     }
                 )
 
@@ -1127,6 +1754,9 @@ class LocalGraphStore:
         start_date: str | None = None,
         end_date: str | None = None,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         hops: int = 1,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -1145,6 +1775,9 @@ class LocalGraphStore:
                 start_date=start_date,
                 end_date=end_date,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 hops=hops,
             )
 
@@ -1157,15 +1790,23 @@ class LocalGraphStore:
         start_date: str | None = None,
         end_date: str | None = None,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         hops: int = 1,
     ) -> dict[str, Any] | None:
-        start_dt, end_dt, _, _ = self._resolve_window(start_date, end_date, as_of)
-        has_time_filter = start_dt is not None or end_dt is not None
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = self._resolve_bitemporal_window(
+            start_date, end_date, as_of, valid_at, tx_as_of
+        )
+        has_time_filter = (
+            start_dt is not None or end_dt is not None or valid_at_dt is not None or tx_as_of_dt is not None
+        )
         max_hops = max(1, min(3, int(hops)))
 
         entities = part["entities"]
-        relationships = part["relationships"]
-        sources_map = part["sources"]
+        sources_map, relationships = self._effective_bitemporal_maps_unlocked(
+            part, tx_as_of_dt=tx_as_of_dt, include_history=include_history
+        )
 
         ent = entities.get(node_id)
         if not ent:
@@ -1190,8 +1831,16 @@ class LocalGraphStore:
                 if rel["source"] not in frontier and rel["target"] not in frontier:
                     continue
                 rel_ts = rel.get("valid_from") or rel.get("timestamp")
-                if has_time_filter and not is_within_time_window(
-                    rel_ts, start_dt, end_dt, valid_to=rel.get("valid_to")
+                if not is_bitemporally_visible(
+                    valid_from=rel_ts,
+                    valid_to=rel.get("valid_to"),
+                    tx_from=rel.get("tx_from"),
+                    tx_to=rel.get("tx_to"),
+                    start_dt=start_dt,
+                    end_dt=end_dt,
+                    valid_at_dt=valid_at_dt,
+                    tx_as_of_dt=tx_as_of_dt,
+                    include_history=include_history,
                 ):
                     continue
                 rel_id = rel["id"]
@@ -1260,6 +1909,9 @@ class LocalGraphStore:
         end_date: str | None = None,
         source_types: list[str] | None = None,
         limit: int = 20,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         *,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -1281,6 +1933,9 @@ class LocalGraphStore:
                 end_date=end_date,
                 source_types=source_types,
                 limit=limit,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
             )
 
     def _search_temporal_unlocked(
@@ -1294,9 +1949,14 @@ class LocalGraphStore:
         end_date: str | None = None,
         source_types: list[str] | None = None,
         limit: int = 20,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
     ) -> dict[str, Any]:
-        start_dt, end_dt, _, _ = self._resolve_window(start_date, end_date)
-        has_time_filter = start_dt is not None or end_dt is not None
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = self._resolve_bitemporal_window(
+            start_date, end_date, None, valid_at, tx_as_of
+        )
+        has_time_filter = start_dt is not None or end_dt is not None or valid_at_dt is not None or tx_as_of_dt is not None
         ent_low = [e.lower() for e in (entities or []) if e]
         rel_set = set(relation_types or [])
         term_low = [t.lower() for t in (terms or []) if t]
@@ -1304,22 +1964,41 @@ class LocalGraphStore:
         has_subject_terms = bool(ent_low or (topic_low if topic_terms is not None else term_low))
         src_type_set = {s.lower() for s in (source_types or []) if s}
 
-        sources_map = part["sources"]
+        sources_map, relationships_map = self._effective_bitemporal_maps_unlocked(
+            part, tx_as_of_dt=tx_as_of_dt, include_history=include_history
+        )
         entities_map = part["entities"]
-        relationships_map = part["relationships"]
 
         matched_source_scores: dict[str, tuple[int, list[str]]] = {}
         subject_hit_sids: set[str] = set()
 
         for rel in relationships_map.values():
-            rel_ts = rel.get("valid_from") or rel.get("timestamp")
-            if has_time_filter and not is_within_time_window(
-                rel_ts, start_dt, end_dt, valid_to=rel.get("valid_to")
+            rel_vf = rel.get("valid_from") or rel.get("timestamp")
+            if not is_bitemporally_visible(
+                valid_from=rel_vf,
+                valid_to=rel.get("valid_to"),
+                tx_from=rel.get("tx_from"),
+                tx_to=rel.get("tx_to"),
+                start_dt=start_dt,
+                end_dt=end_dt,
+                valid_at_dt=valid_at_dt,
+                tx_as_of_dt=tx_as_of_dt,
+                include_history=include_history,
             ):
                 continue
             sid = rel.get("source_id")
-            src_record = sources_map.get(sid or "", {})
-            if has_time_filter and not is_within_time_window(src_record.get("timestamp"), start_dt, end_dt):
+            src_record = sources_map.get(sid or "")
+            if src_record is None or not is_bitemporally_visible(
+                valid_from=src_record.get("valid_from") or src_record.get("timestamp"),
+                valid_to=src_record.get("valid_to"),
+                tx_from=src_record.get("tx_from") or src_record.get("ingested_at"),
+                tx_to=src_record.get("tx_to"),
+                start_dt=start_dt,
+                end_dt=end_dt,
+                valid_at_dt=valid_at_dt,
+                tx_as_of_dt=tx_as_of_dt,
+                include_history=include_history,
+            ):
                 continue
             if src_type_set and str(src_record.get("source_type", "")).lower() not in src_type_set:
                 continue
@@ -1341,7 +2020,7 @@ class LocalGraphStore:
             if not has_subject_terms and (has_time_filter or rel_set):
                 if not rel_set or rel["relation"] in rel_set:
                     score += 2
-                    reasons.append(f"Temporal match: {rel['relation']} @ {str(rel_ts or '')[:10]}")
+                    reasons.append(f"Temporal match: {rel['relation']} @ {str(rel_vf or '')[:10]}")
 
             if score > 0 and sid:
                 prev_score, prev_reasons = matched_source_scores.get(sid, (0, []))
@@ -1349,7 +2028,17 @@ class LocalGraphStore:
 
         for sid, src in sources_map.items():
             ts = src.get("timestamp") or ""
-            if has_time_filter and not is_within_time_window(ts, start_dt, end_dt):
+            if not is_bitemporally_visible(
+                valid_from=src.get("valid_from") or ts,
+                valid_to=src.get("valid_to"),
+                tx_from=src.get("tx_from") or src.get("ingested_at"),
+                tx_to=src.get("tx_to"),
+                start_dt=start_dt,
+                end_dt=end_dt,
+                valid_at_dt=valid_at_dt,
+                tx_as_of_dt=tx_as_of_dt,
+                include_history=include_history,
+            ):
                 continue
             if src_type_set and str(src.get("source_type", "")).lower() not in src_type_set:
                 continue
@@ -1429,18 +2118,31 @@ class LocalGraphStore:
                     "source_name": src.get("source_name") or str(src.get("source_type", "document")).upper(),
                     "original_ref": src.get("original_ref") or sid,
                     "timestamp": src.get("timestamp", ""),
+                    "valid_from": src.get("valid_from") or src.get("timestamp", ""),
+                    "valid_to": src.get("valid_to"),
+                    "tx_from": src.get("tx_from") or src.get("ingested_at"),
+                    "tx_to": src.get("tx_to"),
+                    "version": int(src.get("version") or 1),
+                    "superseded": bool(src.get("tx_to") or src.get("superseded_by")),
+                    "superseded_by": src.get("superseded_by"),
                     "text": src.get("text", ""),
                     "author": src.get("author"),
                     "team": src.get("team"),
                     "entities": src.get("entities", []),
                     "relationships": rels_for_sid,
                     "relevance_reason": "; ".join(dict.fromkeys(reasons[:3])),
+                    "retrieval_channels": ["graph"] if any("Graph match" in r or "Relation intent" in r for r in reasons) else ["lexical"],
                     "metadata": src.get("metadata", {}),
                 }
             )
 
         evidence_rows.sort(
-            key=lambda item: (utc_sort_key(item.get("timestamp")), str(item.get("source_id") or ""))
+            key=lambda item: (
+                utc_sort_key(item.get("valid_from") or item.get("timestamp")),
+                utc_sort_key(item.get("tx_from")),
+                int(item.get("version") or 1),
+                str(item.get("source_id") or ""),
+            )
         )
 
         sub_edges = [
@@ -1516,10 +2218,14 @@ class LocalGraphStore:
                 "relation": r["relation"],
                 "timestamp": r.get("timestamp"),
                 "valid_from": r.get("valid_from") or r.get("timestamp"),
+                "valid_to": r.get("valid_to"),
+                "tx_from": r.get("tx_from"),
+                "tx_to": r.get("tx_to"),
                 "source_id": r.get("source_id"),
                 "evidence": r.get("evidence"),
                 "confidence": r.get("confidence", 0.8),
                 "uncertain": r.get("uncertain", False),
+                "is_current": r.get("is_current", r.get("tx_to") is None),
                 "highlighted": True,
             }
             for r in sub_edges
@@ -1545,6 +2251,9 @@ class LocalGraphStore:
         search: str | None = None,
         limit: int = 100,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         *,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -1567,6 +2276,9 @@ class LocalGraphStore:
                 search=search,
                 limit=limit,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
             )
 
     def _get_timeline_unlocked(
@@ -1581,9 +2293,13 @@ class LocalGraphStore:
         search: str | None = None,
         limit: int = 100,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
     ) -> list[dict[str, Any]]:
-        start_dt, end_dt, _, _ = self._resolve_window(start_date, end_date, as_of)
-        has_time_filter = start_dt is not None or end_dt is not None
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = self._resolve_bitemporal_window(
+            start_date, end_date, as_of, valid_at, tx_as_of
+        )
         items: list[dict[str, Any]] = []
         person_low = person.lower().strip() if person else None
         tech_low = technology.lower().strip() if technology else None
@@ -1591,13 +2307,26 @@ class LocalGraphStore:
         src_low = source_type.lower().strip() if source_type else None
         search_low = search.lower().strip() if search else None
 
+        eff_sources, eff_rels = self._effective_bitemporal_maps_unlocked(
+            part, tx_as_of_dt=tx_as_of_dt, include_history=include_history
+        )
         rels_by_source: dict[str, list[dict[str, Any]]] = {}
-        for rel in part["relationships"].values():
+        for rel in eff_rels.values():
             rels_by_source.setdefault(rel["source_id"], []).append(rel)
 
-        for sid, src in part["sources"].items():
+        for sid, src in eff_sources.items():
             ts = src.get("timestamp") or ""
-            if has_time_filter and not is_within_time_window(ts, start_dt, end_dt):
+            if not is_bitemporally_visible(
+                valid_from=src.get("valid_from") or ts,
+                valid_to=src.get("valid_to"),
+                tx_from=src.get("tx_from") or src.get("ingested_at"),
+                tx_to=src.get("tx_to"),
+                start_dt=start_dt,
+                end_dt=end_dt,
+                valid_at_dt=valid_at_dt,
+                tx_as_of_dt=tx_as_of_dt,
+                include_history=include_history,
+            ):
                 continue
             if src_low and str(src.get("source_type", "")).lower() != src_low:
                 continue
@@ -1606,14 +2335,16 @@ class LocalGraphStore:
                 r
                 for r in rels_by_source.get(sid, [])
                 if r["target_type"] != "Date"
-                and (
-                    not has_time_filter
-                    or is_within_time_window(
-                        r.get("valid_from") or r.get("timestamp"),
-                        start_dt,
-                        end_dt,
-                        valid_to=r.get("valid_to"),
-                    )
+                and is_bitemporally_visible(
+                    valid_from=r.get("valid_from") or r.get("timestamp"),
+                    valid_to=r.get("valid_to"),
+                    tx_from=r.get("tx_from"),
+                    tx_to=r.get("tx_to"),
+                    start_dt=start_dt,
+                    end_dt=end_dt,
+                    valid_at_dt=valid_at_dt,
+                    tx_as_of_dt=tx_as_of_dt,
+                    include_history=include_history,
                 )
             ]
             ent_names = src.get("entities", [])
@@ -1652,6 +2383,13 @@ class LocalGraphStore:
                     "original_ref": src.get("original_ref") or sid,
                     "synthetic": bool(src.get("synthetic", False)),
                     "timestamp": ts,
+                    "valid_from": src.get("valid_from") or ts,
+                    "valid_to": src.get("valid_to"),
+                    "tx_from": src.get("tx_from") or src.get("ingested_at"),
+                    "tx_to": src.get("tx_to"),
+                    "version": int(src.get("version") or 1),
+                    "superseded": bool(src.get("tx_to") or src.get("superseded_by")),
+                    "superseded_by": src.get("superseded_by"),
                     "title": src.get("title") or f"{src.get('source_type', '').upper()} · {sid}",
                     "text": src.get("text", ""),
                     "author": src.get("author"),
@@ -1686,7 +2424,11 @@ class LocalGraphStore:
             )
             if source_id not in part["sources"]:
                 return None
-            items = self._get_timeline_unlocked(part, limit=max(500, len(part["sources"]) + 10))
+            items = self._get_timeline_unlocked(
+                part,
+                limit=max(500, len(part["sources"]) + 10),
+                include_history=True,
+            )
             return next((item for item in items if item["source_id"] == source_id), None)
 
     def get_health_totals(

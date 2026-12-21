@@ -36,6 +36,7 @@ RelationTypeLiteral = Literal[
     "RESOLVED",
     "EVALUATED",
     "MENTIONS",
+    "SUPERSEDED_BY",
 ]
 
 
@@ -49,6 +50,10 @@ class QueryRequest(BaseModel):
     session_id: str | None = None
     conversation_history: list[ChatTurn] = Field(default_factory=list)
     as_of: str | None = None
+    valid_at: str | None = None
+    tx_as_of: str | None = None
+    include_history: bool = False
+    retrieval_mode: Literal["hybrid", "graph", "vector"] = "hybrid"
     start_date: str | None = None
     end_date: str | None = None
     source_types: list[str] = Field(default_factory=list)
@@ -62,10 +67,15 @@ class RelationshipEvidence(BaseModel):
     target: str
     target_type: str = "Entity"
     timestamp: str
+    valid_from: str | None = None
+    valid_to: str | None = None
+    tx_from: str | None = None
+    tx_to: str | None = None
     source_id: str
     evidence: str = ""
     confidence: float = 0.8
     uncertain: bool = False
+    is_current: bool = True
 
 
 class Evidence(BaseModel):
@@ -74,12 +84,21 @@ class Evidence(BaseModel):
     source_name: str = ""
     original_ref: str = ""
     timestamp: str
+    valid_from: str | None = None
+    valid_to: str | None = None
+    tx_from: str | None = None
+    tx_to: str | None = None
+    version: int = 1
+    superseded: bool = False
+    superseded_by: str | None = None
     text: str
     author: str | None = None
     team: str | None = None
     entities: list[str] = Field(default_factory=list)
     relationships: list[RelationshipEvidence] = Field(default_factory=list)
     relevance_reason: str = ""
+    retrieval_channels: list[str] = Field(default_factory=list)
+    hybrid_score: float | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -111,10 +130,14 @@ class GraphEdgeDTO(BaseModel):
     relation: str
     timestamp: str | None = None
     valid_from: str | None = None
+    valid_to: str | None = None
+    tx_from: str | None = None
+    tx_to: str | None = None
     source_id: str | None = None
     evidence: str | None = None
     confidence: float = 0.8
     uncertain: bool = False
+    is_current: bool = True
     highlighted: bool = False
 
 
@@ -125,6 +148,18 @@ class SubgraphDTO(BaseModel):
     highlighted_edge_ids: list[str] = Field(default_factory=list)
 
 
+class ConflictDetail(BaseModel):
+    topic: str
+    kind: Literal["correction", "temporal_supersession", "opposing_positions"]
+    earlier_source_id: str
+    earlier_claim: str
+    earlier_timestamp: str
+    later_source_id: str
+    later_claim: str
+    later_timestamp: str
+    resolution: str
+
+
 class QueryPlanSummary(BaseModel):
     rewritten_question: str
     entities: list[str] = Field(default_factory=list)
@@ -132,6 +167,10 @@ class QueryPlanSummary(BaseModel):
     start_date: str | None = None
     end_date: str | None = None
     as_of: str | None = None
+    valid_at: str | None = None
+    tx_as_of: str | None = None
+    include_history: bool = False
+    retrieval_mode: str = "hybrid"
     anchor_timestamp: str | None = None
     temporal_focus: str = "chronological"
 
@@ -147,6 +186,7 @@ class QueryResponse(BaseModel):
     sections: StructuredAnswerSections | None = None
     evidence: list[Evidence] = Field(default_factory=list)
     citations: list[CitationDetail] = Field(default_factory=list)
+    conflicts: list[ConflictDetail] = Field(default_factory=list)
     subgraph: SubgraphDTO = Field(default_factory=SubgraphDTO)
     query_plan: QueryPlanSummary | None = None
     follow_up_questions: list[str] = Field(default_factory=list)
@@ -154,6 +194,7 @@ class QueryResponse(BaseModel):
     graph_available: bool = False
     llm_available: bool = False
     synthesis_mode: str = "heuristic"
+    retrieval_mode: str = "hybrid"
     note: str = ""
     correlation_id: str | None = None
 
@@ -213,3 +254,111 @@ class ConnectorSyncRequest(BaseModel):
     targets: list[str] = Field(default_factory=list)
     limit: int = Field(default=100, ge=1, le=500)
     use_llm_extraction: bool = True
+
+
+class CorrectionRequest(BaseModel):
+    target_source_id: str = Field(min_length=1, max_length=200)
+    correction_source_id: str | None = Field(default=None, max_length=200)
+    correction_type: Literal["amendment", "retraction", "state_transition"] = "amendment"
+    text: str = Field(min_length=1, max_length=20000)
+    timestamp: str | None = Field(default=None, max_length=64)
+    valid_from: str | None = Field(default=None, max_length=64)
+    valid_to: str | None = Field(default=None, max_length=64)
+    close_target_valid_to: str | None = Field(default=None, max_length=64)
+    reason: str = Field(default="Historical correction", max_length=500)
+    use_llm_extraction: bool = False
+    author: str | None = Field(default=None, max_length=120)
+
+
+class CorrectionResponse(BaseModel):
+    target_source_id: str
+    correction_source_id: str
+    correction_type: str
+    target_version: int
+    tx_time: str
+    preserved_previous_versions: int
+    correlation_id: str | None = None
+
+
+class SourceHistoryVersionDTO(BaseModel):
+    version_id: str
+    version: int
+    source_id: str
+    text: str
+    content_hash: str = ""
+    valid_from: str | None = None
+    valid_to: str | None = None
+    tx_from: str | None = None
+    tx_to: str | None = None
+    is_current: bool = True
+    change_reason: str | None = None
+    superseded_by: str | None = None
+
+
+class SourceHistoryResponse(BaseModel):
+    source_id: str
+    current_version: int = 1
+    is_current: bool = True
+    superseded_by: str | None = None
+    supersedes: str | None = None
+    versions: list[SourceHistoryVersionDTO] = Field(default_factory=list)
+
+
+class AsyncIngestRequest(BaseModel):
+    records: list[dict[str, Any]] = Field(min_length=1, max_length=500)
+    source_dataset: str = Field(default="async_api_upload", max_length=128)
+    use_llm_extraction: bool = True
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    max_attempts: int = Field(default=3, ge=1, le=20)
+
+
+class AsyncReindexRequest(BaseModel):
+    source_ids: list[str] = Field(default_factory=list, max_length=500)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    max_attempts: int = Field(default=3, ge=1, le=20)
+
+
+class JobEnqueueResponse(BaseModel):
+    job_id: str
+    org_id: str
+    workspace_id: str
+    job_type: str
+    status: str
+    stage: str
+    deduplicated: bool = False
+    poll_url: str
+    correlation_id: str | None = None
+
+
+class JobAttemptDTO(BaseModel):
+    attempt_id: str
+    attempt_number: int
+    worker_id: str
+    outcome: str
+    stage: str
+    error: str | None = None
+    started_at: str
+    finished_at: str | None = None
+
+
+class JobStatusDTO(BaseModel):
+    job_id: str
+    org_id: str
+    workspace_id: str
+    job_type: str
+    status: str
+    stage: str
+    idempotency_key: str | None = None
+    progress_current: int = 0
+    progress_total: int = 0
+    attempts: int = 0
+    max_attempts: int = 3
+    next_run_at: float | None = None
+    error_summary: str | None = None
+    result: dict[str, Any] | None = None
+    correlation_id: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+    created_at: str
+    updated_at: str
+    attempt_history: list[JobAttemptDTO] = Field(default_factory=list)

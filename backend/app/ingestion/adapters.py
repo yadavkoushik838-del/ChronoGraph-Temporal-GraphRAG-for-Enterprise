@@ -7,6 +7,7 @@ from typing import Any
 from app.ingestion.normalizer import (
     compute_content_hash,
     normalize_timestamp,
+    parse_utc_datetime,
     sanitize_text,
 )
 from app.ingestion.schemas import NormalizedRecord, SupportedSourceType
@@ -375,5 +376,56 @@ class AdapterRegistry:
             raise ValueError("Each record must be a JSON object.")
         for adapter in self.adapters:
             if adapter.can_handle(raw):
-                return adapter.normalize(raw, index)
+                record = adapter.normalize(raw, index)
+                return self._attach_bitemporal_fields(record, raw)
         raise ValueError("No matching adapter found for record.")
+
+    @staticmethod
+    def _attach_bitemporal_fields(record: NormalizedRecord, raw: dict[str, Any]) -> NormalizedRecord:
+        raw_vf = raw.get("valid_from")
+        raw_vt = raw.get("valid_to")
+        raw_tx = raw.get("transaction_time") or raw.get("tx_from")
+        supersedes = str(raw.get("supersedes_source_id") or raw.get("corrects_source_id") or "").strip() or None
+        corr_type_raw = raw.get("correction_type")
+        corr_type = (
+            corr_type_raw
+            if corr_type_raw in {"amendment", "retraction", "state_transition"}
+            else ("amendment" if supersedes else None)
+        )
+
+        valid_from = (
+            normalize_timestamp(raw_vf, preserve_precision=True)
+            if raw_vf not in (None, "")
+            else record.timestamp
+        )
+        valid_to = (
+            normalize_timestamp(raw_vt, preserve_precision=True)
+            if raw_vt not in (None, "")
+            else None
+        )
+        if valid_to is not None and parse_utc_datetime(valid_to) < parse_utc_datetime(valid_from):
+            raise ValueError(f"valid_to ({valid_to}) cannot precede valid_from ({valid_from}).")
+        tx_time = (
+            normalize_timestamp(raw_tx, preserve_precision=True)
+            if raw_tx not in (None, "")
+            else None
+        )
+
+        eff_hash = record.content_hash
+        if raw_vf not in (None, "") or raw_vt not in (None, "") or supersedes:
+            eff_hash = compute_content_hash(
+                record.source,
+                f"{record.timestamp}|{valid_from}|{valid_to or ''}|{supersedes or ''}",
+                record.text,
+            )
+
+        return record.model_copy(
+            update={
+                "valid_from": valid_from,
+                "valid_to": valid_to,
+                "transaction_time": tx_time,
+                "supersedes_source_id": supersedes,
+                "correction_type": corr_type,
+                "content_hash": eff_hash,
+            }
+        )

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import datetime, timezone
+import threading
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -14,6 +15,19 @@ _MULTI_SPACE_RE = re.compile(r"[ \t]+")
 _NUMERIC_EPOCH_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+_TX_CLOCK_LOCK = threading.Lock()
+_LAST_TX_DT: datetime | None = None
+
+
+def next_transaction_timestamp() -> str:
+    """Return a strictly monotonically increasing UTC ISO-8601 timestamp with microsecond precision."""
+    global _LAST_TX_DT
+    with _TX_CLOCK_LOCK:
+        now = datetime.now(timezone.utc)
+        if _LAST_TX_DT is not None and now <= _LAST_TX_DT:
+            now = _LAST_TX_DT + timedelta(microseconds=1)
+        _LAST_TX_DT = now
+        return now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def sanitize_text(text: Any) -> str:
@@ -130,6 +144,47 @@ def is_within_time_window(
             return False
         if ts_dt < start_dt:
             return False
+    return True
+
+
+def is_bitemporally_visible(
+    *,
+    valid_from: Any,
+    valid_to: Any = None,
+    tx_from: Any = None,
+    tx_to: Any = None,
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
+    valid_at_dt: datetime | None = None,
+    tx_as_of_dt: datetime | None = None,
+    include_history: bool = False,
+) -> bool:
+    """Evaluate bitemporal visibility over valid-time [valid_from, valid_to) and tx-time [tx_from, tx_to)."""
+    txf_dt = try_parse_utc_datetime(tx_from) if tx_from is not None else None
+    txt_dt = try_parse_utc_datetime(tx_to) if tx_to is not None else None
+
+    if not include_history:
+        if tx_as_of_dt is not None:
+            if txf_dt is not None and txf_dt > tx_as_of_dt:
+                return False
+            if txt_dt is not None and txt_dt <= tx_as_of_dt:
+                return False
+        else:
+            if txt_dt is not None or (isinstance(tx_to, str) and tx_to.strip()):
+                return False
+    elif tx_as_of_dt is not None and txf_dt is not None and txf_dt > tx_as_of_dt:
+        return False
+
+    if valid_at_dt is not None:
+        vf_dt = try_parse_utc_datetime(valid_from)
+        if vf_dt is None or vf_dt > valid_at_dt:
+            return False
+        vt_dt = try_parse_utc_datetime(valid_to) if valid_to is not None else None
+        if vt_dt is not None and vt_dt <= valid_at_dt:
+            return False
+
+    if start_dt is not None or end_dt is not None:
+        return is_within_time_window(valid_from, start_dt, end_dt, valid_to=valid_to)
     return True
 
 

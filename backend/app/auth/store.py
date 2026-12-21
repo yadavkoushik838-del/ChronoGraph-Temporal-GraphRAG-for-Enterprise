@@ -112,6 +112,9 @@ class IdentityStore:
                 "workspace_settings",
                 "audit_events",
                 "revoked_tokens",
+                "background_jobs",
+                "background_job_attempts",
+                "source_embeddings",
                 "alembic_version",
             )
             missing = [tbl for tbl in required_tables if not inspector.has_table(tbl)]

@@ -237,6 +237,8 @@ def extract_with_ollama(
                         target=tgt_canon,
                         target_type=tgt_type,
                         timestamp=timestamp,
+                        valid_from=str(record.get("valid_from") or timestamp) if (record.get("valid_from") or timestamp) else None,
+                        valid_to=str(record.get("valid_to")) if record.get("valid_to") else None,
                         source_id=source_id,
                         evidence=evidence_text,
                         confidence=conf,

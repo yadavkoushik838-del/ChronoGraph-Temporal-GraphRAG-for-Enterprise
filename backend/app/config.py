@@ -55,6 +55,14 @@ class Settings(BaseSettings):
 
     extraction_mode: Literal["auto", "ollama", "heuristic"] = Field(default="auto")
     synthesis_mode: Literal["auto", "ollama", "heuristic"] = Field(default="auto")
+    embedding_model: str = Field(default="nomic-embed-text")
+    hybrid_retrieval_enabled: bool = Field(default=True)
+    worker_embedded_enabled: bool = Field(default=True)
+    worker_concurrency: int = Field(default=2, ge=1, le=16)
+    worker_poll_interval_seconds: float = Field(default=0.25, ge=0.05, le=10.0)
+    worker_lease_seconds: float = Field(default=60.0, ge=5.0, le=3600.0)
+    worker_default_max_attempts: int = Field(default=3, ge=1, le=20)
+    worker_backoff_base_seconds: float = Field(default=1.0, ge=0.05, le=60.0)
 
     log_level: str = Field(default="INFO")
     log_format: Literal["json", "text"] = Field(default="json")

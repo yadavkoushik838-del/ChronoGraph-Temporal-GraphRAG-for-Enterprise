@@ -207,6 +207,59 @@ class OllamaClientManager:
         with self._lock:
             self.preferred_model = model_name
 
+    def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        model: str | None = None,
+        probe_timeout: float = 5.0,
+    ) -> list[list[float]] | None:
+        """Compute embeddings via Ollama `/api/embed` (or `/api/embeddings`) when model is pulled."""
+        if not texts or self._closed:
+            return None
+        target = (model or settings.embedding_model or "").strip()
+        if not target:
+            return None
+        available, models, _ = self.list_models(probe_timeout=min(probe_timeout, 2.0), use_cache=True)
+        if not available or not models:
+            return None
+        matched_model = next(
+            (m for m in models if m == target or m.lower().startswith(target.split(":")[0].lower())),
+            None,
+        )
+        if not matched_model:
+            return None
+
+        base = self._resolved_base_url or self.base_url
+        timeout_cfg = httpx.Timeout(probe_timeout, connect=min(probe_timeout, 1.5))
+        try:
+            with httpx.Client(timeout=timeout_cfg, transport=self.transport) as client:
+                resp = client.post(
+                    f"{base}/api/embed",
+                    json={"model": matched_model, "input": list(texts)},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    vecs = data.get("embeddings")
+                    if isinstance(vecs, list) and len(vecs) == len(texts):
+                        return [[float(v) for v in vec] for vec in vecs]
+                # Legacy Ollama /api/embeddings fallback (single prompt per call)
+                out: list[list[float]] = []
+                for txt in texts:
+                    r2 = client.post(
+                        f"{base}/api/embeddings",
+                        json={"model": matched_model, "prompt": txt},
+                    )
+                    r2.raise_for_status()
+                    emb = r2.json().get("embedding")
+                    if not isinstance(emb, list) or not emb:
+                        return None
+                    out.append([float(v) for v in emb])
+                return out
+        except Exception as exc:
+            logger.debug("Ollama embedding request unavailable (%s): %s", matched_model, type(exc).__name__)
+            return None
+
     def warm_up_async(
         self,
         context_window: int = 2048,

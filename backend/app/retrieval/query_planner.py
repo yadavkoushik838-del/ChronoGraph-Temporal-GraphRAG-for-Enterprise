@@ -225,13 +225,30 @@ _MONTH_TOKENS = frozenset(_MONTHS.keys())
 _DATE_TOKEN_RE = re.compile(r"20\d{2}(?:-\d{2}(?:-\d{2})?)?")
 
 
-def extract_subject_constraints(question: str) -> tuple[list[str], list[str]]:
+def _merge_dynamic_entities(base_entities: list[str], extra_entities: list[str] | None, text: str) -> list[str]:
+    merged = list(base_entities)
+    existing_lower = {e.lower() for e in merged}
+    for ent in extra_entities or []:
+        clean = str(ent or "").strip()
+        if not clean or clean.lower() in existing_lower:
+            continue
+        if re.search(rf"\b{re.escape(clean)}\b", text, re.I):
+            merged.append(clean)
+            existing_lower.add(clean.lower())
+    return merged
+
+
+def extract_subject_constraints(
+    question: str,
+    extra_entities: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """Return (explicit_entities, non_entity_topic_terms) from the current user question."""
-    explicit_entities = _extract_entities_from_text(question)
+    explicit_entities = _merge_dynamic_entities(_extract_entities_from_text(question), extra_entities, question)
+    known_lower = {k.lower() for k in _KNOWN_ENTITIES} | {str(e).strip().lower() for e in (extra_entities or []) if e}
     matched_known_words = {
         word.lower()
         for ent in explicit_entities
-        if ent.lower() in {k.lower() for k in _KNOWN_ENTITIES}
+        if ent.lower() in known_lower
         for word in re.findall(r"[A-Za-z0-9_-]+", ent)
     }
     raw_tokens = re.findall(r"[A-Za-z0-9_-]+", question)
@@ -291,22 +308,15 @@ def plan_temporal_query(
     explicit_start_date: str | None = None,
     explicit_end_date: str | None = None,
     explicit_as_of: str | None = None,
+    explicit_valid_at: str | None = None,
+    explicit_tx_as_of: str | None = None,
+    explicit_include_history: bool = False,
+    explicit_retrieval_mode: str = "hybrid",
+    extra_entities: list[str] | None = None,
 ) -> tuple[QueryPlanSummary, list[str]]:
-    """Analyze a natural-language question for entities, temporal range, intents, and follow-up context.
-
-    Precedence & Validation Rules:
-    1. Explicit API bounds (`explicit_start_date`, `explicit_end_date`, `explicit_as_of`) are parsed
-       with UTC/offset/fractional-second precision; invalid strings or `start > end` / `start > as_of`
-       raise ValueError (HTTP 400).
-    2. Question-inferred bounds (`parsed_start`, `parsed_end`) fill missing start/end when explicit
-       parameters are absent. If a question specifies a future period starting strictly after
-       `explicit_as_of`, raise ValueError.
-    3. `explicit_as_of` caps upper visibility (`end_date = min(end_date, as_of)`) without silently
-       destroying unresolved relative anchor intent (`before`, `after`, `before_and_after`). Only when
-       the query has no relative anchor focus does `explicit_as_of` set `temporal_focus = "point_in_time"`.
-    """
+    """Analyze a natural-language question for entities, bitemporal bounds, intents, and follow-up context."""
     rewritten = question.strip()
-    entities = _extract_entities_from_text(rewritten)
+    entities = _merge_dynamic_entities(_extract_entities_from_text(rewritten), extra_entities, rewritten)
 
     needs_followup_context = bool(
         conversation_history
@@ -317,13 +327,14 @@ def plan_temporal_query(
     )
     if needs_followup_context and conversation_history:
         prior_entities: list[str] = []
+        known_lookup = list(dict.fromkeys([*_KNOWN_ENTITIES, *(extra_entities or [])]))
         for turn in reversed(conversation_history[-4:]):
             if turn.role == "user":
-                prior_entities.extend(_extract_entities_from_text(turn.content))
+                prior_entities.extend(_merge_dynamic_entities(_extract_entities_from_text(turn.content), extra_entities, turn.content))
             else:
                 prior_entities.extend(
                     ent
-                    for ent in _KNOWN_ENTITIES
+                    for ent in known_lookup
                     if re.search(rf"\b{re.escape(ent)}\b", turn.content, re.I)
                 )
         for pe in prior_entities:
@@ -336,6 +347,8 @@ def plan_temporal_query(
     norm_start = _normalize_bound(explicit_start_date, end_of_day=False)
     norm_end = _normalize_bound(explicit_end_date, end_of_day=True)
     norm_as_of = _normalize_bound(explicit_as_of, end_of_day=True)
+    norm_valid_at = _normalize_bound(explicit_valid_at, end_of_day=True)
+    norm_tx_as_of = _normalize_bound(explicit_tx_as_of, end_of_day=True)
 
     validate_time_range(norm_start, norm_end)
     validate_time_range(norm_start, norm_as_of)
@@ -359,6 +372,8 @@ def plan_temporal_query(
         )
         if not has_unresolved_relative_anchor:
             temporal_focus = "point_in_time"
+    elif (norm_valid_at or norm_tx_as_of) and parsed_focus not in {"before", "after", "before_and_after"}:
+        temporal_focus = "point_in_time"
 
     relation_intents = _infer_relation_intents(question)
 
@@ -371,6 +386,10 @@ def plan_temporal_query(
     if re.search(r"\bPRs?\b", rewritten, re.I):
         search_terms.append("PR")
 
+    retrieval_mode = (explicit_retrieval_mode or "hybrid").strip().lower()
+    if retrieval_mode not in {"hybrid", "graph", "vector"}:
+        retrieval_mode = "hybrid"
+
     plan = QueryPlanSummary(
         rewritten_question=rewritten,
         entities=entities,
@@ -378,6 +397,10 @@ def plan_temporal_query(
         start_date=start_date,
         end_date=end_date,
         as_of=norm_as_of,
+        valid_at=norm_valid_at,
+        tx_as_of=norm_tx_as_of,
+        include_history=bool(explicit_include_history),
+        retrieval_mode=retrieval_mode,
         temporal_focus=temporal_focus,
     )
     return plan, list(dict.fromkeys(search_terms))

@@ -17,6 +17,7 @@ from app.extraction.models import ExtractionResult
 from app.graph.memory_store import LocalGraphStore
 from app.graph.schema import (
     LEGACY_GLOBAL_CONSTRAINT_DROPS,
+    OPTIONAL_HYBRID_INDEX_STATEMENTS,
     SCHEMA_STATEMENTS,
     make_canonical_key,
     make_scoped_key,
@@ -24,7 +25,9 @@ from app.graph.schema import (
     validate_relation_type,
 )
 from app.ingestion.normalizer import (
-    is_within_time_window,
+    format_utc_timestamp,
+    is_bitemporally_visible,
+    next_transaction_timestamp,
     normalize_bound_timestamp,
     normalize_timestamp,
     try_parse_utc_datetime,
@@ -208,6 +211,96 @@ class GraphStore:
         with self.driver.session() as session:
             for stmt in SCHEMA_STATEMENTS:
                 session.run(stmt)
+            for opt_stmt in OPTIONAL_HYBRID_INDEX_STATEMENTS:
+                try:
+                    session.run(opt_stmt)
+                except Exception as exc:
+                    logger.warning("Optional hybrid index statement skipped: %s", type(exc).__name__)
+        self.migrate_bitemporal_graph()
+
+    def migrate_bitemporal_graph(
+        self,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, int]:
+        """Idempotently backfill valid_from/tx_from/version and initial SourceVersion nodes."""
+        if not self.available:
+            return self.local_store.migrate_bitemporal_graph(
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+
+        tx_default = next_transaction_timestamp()
+
+        def _tx_migrate(tx: Any) -> dict[str, int]:
+            s_row = tx.run(
+                """
+                MATCH (s:Source)
+                WHERE s.valid_from IS NULL OR s.tx_from IS NULL OR s.version IS NULL OR s.is_current IS NULL
+                SET s.valid_from = coalesce(s.valid_from, s.timestamp),
+                    s.valid_from_str = coalesce(s.valid_from_str, s.timestamp_str, toString(s.timestamp)),
+                    s.tx_from = coalesce(s.tx_from, CASE WHEN s.ingested_at IS NOT NULL THEN datetime(s.ingested_at) ELSE coalesce(s.timestamp, datetime($tx_default)) END),
+                    s.tx_from_str = coalesce(s.tx_from_str, s.ingested_at, s.timestamp_str, $tx_default),
+                    s.version = coalesce(s.version, 1),
+                    s.is_current = coalesce(s.is_current, s.tx_to IS NULL)
+                RETURN count(s) AS c
+                """,
+                tx_default=tx_default,
+            ).single()
+            r_row = tx.run(
+                """
+                MATCH (a:Entity)-[r]->(b:Entity)
+                WHERE r.valid_from IS NULL OR r.tx_from IS NULL OR r.is_current IS NULL
+                SET r.valid_from = coalesce(r.valid_from, r.timestamp),
+                    r.valid_from_str = coalesce(r.valid_from_str, r.timestamp_str, toString(r.timestamp)),
+                    r.tx_from = coalesce(r.tx_from, coalesce(r.timestamp, datetime($tx_default))),
+                    r.tx_from_str = coalesce(r.tx_from_str, r.timestamp_str, $tx_default),
+                    r.is_current = coalesce(r.is_current, r.tx_to IS NULL)
+                RETURN count(r) AS c
+                """,
+                tx_default=tx_default,
+            ).single()
+            v_row = tx.run(
+                """
+                MATCH (s:Source)
+                WHERE NOT (s)-[:HAS_VERSION]->(:SourceVersion)
+                  AND s.org_id IS NOT NULL AND s.workspace_id IS NOT NULL AND s.id IS NOT NULL
+                WITH s, coalesce(s.version, 1) AS ver, s.scoped_id + '::v' + toString(coalesce(s.version, 1)) AS sv_id
+                MERGE (sv:SourceVersion {scoped_version_id: sv_id})
+                SET sv.version_id = s.id + '::v' + toString(ver),
+                    sv.version = ver,
+                    sv.org_id = s.org_id,
+                    sv.workspace_id = s.workspace_id,
+                    sv.source_id = s.id,
+                    sv.source_type = s.type,
+                    sv.text = coalesce(s.text, ''),
+                    sv.content_hash = coalesce(s.content_hash, ''),
+                    sv.valid_from = coalesce(s.valid_from, s.timestamp),
+                    sv.valid_from_str = coalesce(s.valid_from_str, s.timestamp_str, toString(s.timestamp)),
+                    sv.valid_to = s.valid_to,
+                    sv.valid_to_str = s.valid_to_str,
+                    sv.tx_from = coalesce(s.tx_from, datetime($tx_default)),
+                    sv.tx_from_str = coalesce(s.tx_from_str, $tx_default),
+                    sv.tx_to = s.tx_to,
+                    sv.tx_to_str = s.tx_to_str,
+                    sv.is_current = coalesce(s.is_current, s.tx_to IS NULL),
+                    sv.change_reason = coalesce(sv.change_reason, 'Bitemporal schema backfill')
+                MERGE (s)-[:HAS_VERSION]->(sv)
+                RETURN count(sv) AS c
+                """,
+                tx_default=tx_default,
+            ).single()
+            return {
+                "sources_updated": int(dict(s_row).get("c", 0)) if s_row else 0,
+                "relationships_updated": int(dict(r_row).get("c", 0)) if r_row else 0,
+                "versions_created": int(dict(v_row).get("c", 0)) if v_row else 0,
+            }
+
+        with self.driver.session() as session:
+            return self._execute_write(session, _tx_migrate)
 
     def migrate_default_workspace_graph(
         self,
@@ -1108,9 +1201,62 @@ class GraphStore:
         scoped_sid = make_scoped_key(org_id, workspace_id, extraction.source_id)
         iso_date = extraction.timestamp[:10] if extraction.timestamp else "1970-01-01"
         scoped_iso = make_scoped_key(org_id, workspace_id, iso_date)
+        eff_vf = (
+            str(source_record.get("valid_from"))
+            if source_record is not None and source_record.get("valid_from")
+            else extraction.timestamp
+        )
+        eff_vt = (
+            str(source_record.get("valid_to"))
+            if source_record is not None and source_record.get("valid_to")
+            else None
+        )
+        eff_tx = (
+            str(source_record.get("transaction_time"))
+            if source_record is not None and source_record.get("transaction_time")
+            else next_transaction_timestamp()
+        )
+        embedding = source_record.get("embedding") if source_record is not None else None
+        embedding_model = source_record.get("embedding_model") if source_record is not None else None
+        supersedes_sid = source_record.get("supersedes_source_id") if source_record is not None else None
+        rels_snapshot_json = json.dumps(
+            [
+                {
+                    "id": f"{make_canonical_key(r.source_type, r.source)}|{r.relation}|{make_canonical_key(r.target_type, r.target)}|{r.source_id}",
+                    "source": make_canonical_key(r.source_type, r.source),
+                    "source_name": r.source,
+                    "source_type": r.source_type,
+                    "relation": r.relation,
+                    "target": make_canonical_key(r.target_type, r.target),
+                    "target_name": r.target,
+                    "target_type": r.target_type,
+                    "timestamp": r.timestamp,
+                    "valid_from": r.valid_from or eff_vf or r.timestamp,
+                    "valid_to": r.valid_to if r.valid_to is not None else eff_vt,
+                    "tx_from": eff_tx,
+                    "tx_to": None,
+                    "source_id": r.source_id,
+                    "evidence": r.evidence,
+                    "confidence": r.confidence,
+                    "uncertain": r.uncertain,
+                }
+                for r in extraction.relationships
+            ]
+        )
+        entities_snapshot_json = json.dumps(
+            [e.canonical_name for e in extraction.entities if e.type != "Date"]
+        )
         tx.run(
             """
             MERGE (s:Source {scoped_id: $scoped_source_id})
+            WITH s, coalesce(s.version, 0) AS prev_ver,
+                 (s.id IS NOT NULL AND (coalesce(s.content_hash, '') <> $content_hash OR $replace_edges = true OR coalesce(s.version, 0) = 0)) AS create_new_version
+            WITH s, prev_ver, create_new_version,
+                 CASE
+                     WHEN prev_ver = 0 THEN 1
+                     WHEN create_new_version THEN prev_ver + 1
+                     ELSE prev_ver
+                 END AS next_ver
             SET s.id = $source_id,
                 s.org_id = $org_id,
                 s.workspace_id = $workspace_id,
@@ -1120,6 +1266,17 @@ class GraphStore:
                 s.synthetic = CASE WHEN $has_source_record THEN $synthetic ELSE coalesce(s.synthetic, false) END,
                 s.timestamp = datetime($timestamp),
                 s.timestamp_str = $timestamp,
+                s.valid_from = datetime($valid_from),
+                s.valid_from_str = $valid_from,
+                s.valid_to = CASE WHEN $valid_to IS NOT NULL THEN datetime($valid_to) ELSE s.valid_to END,
+                s.valid_to_str = CASE WHEN $valid_to IS NOT NULL THEN $valid_to ELSE s.valid_to_str END,
+                s.tx_from = CASE WHEN prev_ver = 0 OR create_new_version THEN datetime($tx_from) ELSE coalesce(s.tx_from, datetime($tx_from)) END,
+                s.tx_from_str = CASE WHEN prev_ver = 0 OR create_new_version THEN $tx_from ELSE coalesce(s.tx_from_str, $tx_from) END,
+                s.tx_to = null,
+                s.tx_to_str = null,
+                s.version = next_ver,
+                s.is_current = true,
+                s.supersedes_source_id = coalesce($supersedes_source_id, s.supersedes_source_id),
                 s.text = $text,
                 s.author = CASE WHEN $has_source_record THEN $author ELSE s.author END,
                 s.team = CASE WHEN $has_source_record THEN $team ELSE s.team END,
@@ -1129,11 +1286,46 @@ class GraphStore:
                 s.summary = $summary,
                 s.extraction_mode = $extraction_mode,
                 s.model_used = $model_used,
+                s.embedding = CASE WHEN $embedding IS NOT NULL THEN $embedding ELSE s.embedding END,
+                s.embedding_model = CASE WHEN $embedding_model IS NOT NULL THEN $embedding_model ELSE s.embedding_model END,
                 s.ingestion_status = CASE WHEN $mark_completed THEN 'completed' ELSE coalesce(s.ingestion_status, 'pending') END,
                 s.ingested_at = CASE WHEN $has_source_record THEN $ingested_at ELSE coalesce(s.ingested_at, $ingested_at) END
             MERGE (ts:Timestamp {scoped_iso_date: $scoped_iso_date})
             SET ts.iso_date = $iso_date, ts.org_id = $org_id, ts.workspace_id = $workspace_id
             MERGE (s)-[:OCCURRED_AT]->(ts)
+            WITH s, prev_ver, next_ver, create_new_version
+            OPTIONAL MATCH (s)-[:HAS_VERSION]->(open_sv:SourceVersion)
+            WHERE create_new_version AND open_sv.tx_to IS NULL AND open_sv.version < next_ver
+            SET open_sv.tx_to = datetime($tx_from),
+                open_sv.tx_to_str = $tx_from,
+                open_sv.is_current = false,
+                open_sv.superseded_by = $source_id + '::v' + toString(next_ver)
+            WITH s, next_ver, create_new_version, collect(open_sv) AS prev_svs
+            FOREACH (_ IN CASE WHEN create_new_version OR prev_ver = 0 THEN [1] ELSE [] END |
+                MERGE (new_sv:SourceVersion {scoped_version_id: $scoped_source_id + '::v' + toString(next_ver)})
+                SET new_sv.version_id = $source_id + '::v' + toString(next_ver),
+                    new_sv.version = next_ver,
+                    new_sv.org_id = $org_id,
+                    new_sv.workspace_id = $workspace_id,
+                    new_sv.source_id = $source_id,
+                    new_sv.source_type = $source_type,
+                    new_sv.text = $text,
+                    new_sv.content_hash = $content_hash,
+                    new_sv.valid_from = datetime($valid_from),
+                    new_sv.valid_from_str = $valid_from,
+                    new_sv.valid_to = CASE WHEN $valid_to IS NOT NULL THEN datetime($valid_to) ELSE null END,
+                    new_sv.valid_to_str = $valid_to,
+                    new_sv.tx_from = datetime($tx_from),
+                    new_sv.tx_from_str = $tx_from,
+                    new_sv.tx_to = null,
+                    new_sv.tx_to_str = null,
+                    new_sv.is_current = true,
+                    new_sv.entities_json = $entities_snapshot_json,
+                    new_sv.relationships_json = $rels_snapshot_json,
+                    new_sv.change_reason = CASE WHEN next_ver > 1 THEN 'Record updated' ELSE 'Initial ingestion' END
+                MERGE (s)-[:HAS_VERSION]->(new_sv)
+                FOREACH (psv IN prev_svs | MERGE (psv)-[:SUPERSEDED_BY]->(new_sv))
+            )
             """,
             source_id=extraction.source_id,
             scoped_source_id=scoped_sid,
@@ -1153,6 +1345,10 @@ class GraphStore:
             ),
             synthetic=bool(source_record.get("synthetic", False)) if source_record is not None else False,
             timestamp=extraction.timestamp,
+            valid_from=eff_vf,
+            valid_to=eff_vt,
+            tx_from=eff_tx,
+            supersedes_source_id=supersedes_sid,
             iso_date=iso_date,
             scoped_iso_date=scoped_iso,
             text=extraction.text,
@@ -1164,8 +1360,13 @@ class GraphStore:
             summary=extraction.summary,
             extraction_mode=extraction.extraction_mode,
             model_used=extraction.model_used,
+            embedding=embedding,
+            embedding_model=embedding_model,
             mark_completed=mark_completed,
             ingested_at=ingested_at,
+            replace_edges=replace_source_edges,
+            entities_snapshot_json=entities_snapshot_json,
+            rels_snapshot_json=rels_snapshot_json,
         )
 
         if replace_source_edges:
@@ -1266,6 +1467,8 @@ class GraphStore:
                     "tgt_type": rel.target_type,
                     "source_id": rel.source_id,
                     "timestamp": rel.timestamp,
+                    "valid_from": rel.valid_from or eff_vf or rel.timestamp,
+                    "valid_to": rel.valid_to if rel.valid_to is not None else eff_vt,
                     "evidence": rel.evidence,
                     "confidence": rel.confidence,
                     "uncertain": rel.uncertain,
@@ -1294,11 +1497,22 @@ class GraphStore:
                 SET r.timestamp = datetime($timestamp),
                     r.timestamp_str = row.timestamp,
                     r.valid_from = datetime($timestamp),
+                    r.valid_from_str = row.valid_from,
+                    r.valid_to = CASE WHEN row.valid_to IS NOT NULL THEN datetime(row.valid_to) ELSE null END,
+                    r.valid_to_str = row.valid_to,
+                    r.tx_from = datetime($tx_from),
+                    r.tx_from_str = $tx_from,
+                    r.tx_to = null,
+                    r.tx_to_str = null,
+                    r.is_current = true,
                     r.provenance = row.source_id,
                     r.source_type = $source_type,
                     r.evidence = row.evidence,
                     r.confidence = row.confidence,
                     r.uncertain = row.uncertain
+                FOREACH (_ IN CASE WHEN row.valid_from IS NOT NULL AND row.valid_from <> $timestamp THEN [1] ELSE [] END |
+                    SET r.valid_from = datetime(row.valid_from)
+                )
                 """,
                 rows=rows,
                 source_id=extraction.source_id,
@@ -1306,6 +1520,7 @@ class GraphStore:
                 workspace_id=workspace_id,
                 source_type=extraction.source_type,
                 timestamp=extraction.timestamp,
+                tx_from=eff_tx,
             )
 
         if mark_completed:
@@ -1447,10 +1662,630 @@ class GraphStore:
             self._execute_write(session, lambda tx: tx.run(query, **payload))
         return True
 
+    def apply_bitemporal_correction(
+        self,
+        *,
+        target_source_id: str,
+        correction_extraction: ExtractionResult,
+        correction_record: dict[str, Any],
+        correction_type: str = "amendment",
+        close_valid_to: str | None = None,
+        reason: str = "Historical correction",
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any]:
+        """Non-destructively retire or close valid window on an existing record and write a superseding record."""
+        if not self.available:
+            return self.local_store.apply_bitemporal_correction(
+                target_source_id=target_source_id,
+                correction_extraction=correction_extraction,
+                correction_record=correction_record,
+                correction_type=correction_type,
+                close_valid_to=close_valid_to,
+                reason=reason,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        scoped_target = make_scoped_key(eff_org, eff_ws, target_source_id)
+        corr_sid = correction_extraction.source_id
+        scoped_corr = make_scoped_key(eff_org, eff_ws, corr_sid)
+        tx_now = str(correction_record.get("transaction_time") or next_transaction_timestamp())
+        ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        corr_record_enriched = {
+            **correction_record,
+            "transaction_time": tx_now,
+            "supersedes_source_id": target_source_id,
+            "correction_type": correction_type,
+        }
+        eff_close_vt = (
+            close_valid_to
+            or (corr_record_enriched.get("valid_from") if correction_type == "state_transition" else None)
+        )
+
+        def _tx_correct(tx: Any) -> dict[str, Any]:
+            found = tx.run(
+                """
+                MATCH (t:Source {scoped_id: $scoped_target})
+                WHERE t.org_id = $org_id AND t.workspace_id = $workspace_id
+                RETURN coalesce(t.version, 1) AS ver,
+                       t.valid_to_str AS cur_vt,
+                       t.text AS cur_text,
+                       coalesce(t.valid_from_str, coalesce(t.timestamp_str, toString(t.timestamp))) AS cur_vf,
+                       coalesce(t.tx_from_str, t.ingested_at, $tx_now) AS cur_txf
+                LIMIT 1
+                """,
+                scoped_target=scoped_target,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+                tx_now=tx_now,
+            ).single()
+            if found is None:
+                raise KeyError(f"Source record {target_source_id!r} not found.")
+
+            next_target_ver = int(found["ver"]) + 1
+            final_vt = eff_close_vt or found["cur_vt"]
+
+            # 1. Write superseding correction node + extraction inside the SAME transaction
+            self._tx_write_extraction(
+                tx,
+                correction_extraction,
+                ingested_at,
+                False,
+                corr_record_enriched,
+                True,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            )
+
+            # 2. Close target Source / SourceVersion / relationships non-destructively
+            if correction_type == "state_transition":
+                tx.run(
+                    """
+                    MATCH (t:Source {scoped_id: $scoped_target})
+                    MATCH (c:Source {scoped_id: $scoped_corr})
+                    SET t.valid_to = CASE WHEN $close_vt IS NOT NULL THEN datetime($close_vt) ELSE t.valid_to END,
+                        t.valid_to_str = coalesce($close_vt, t.valid_to_str),
+                        t.superseded_by = $corr_sid,
+                        t.version = $next_ver
+                    MERGE (t)-[sb:SUPERSEDED_BY]->(c)
+                    SET sb.org_id = $org_id, sb.workspace_id = $workspace_id,
+                        sb.tx_time = $tx_now, sb.reason = $reason
+                    WITH t
+                    OPTIONAL MATCH (t)-[:HAS_VERSION]->(open_sv:SourceVersion)
+                    WHERE open_sv.tx_to IS NULL
+                    SET open_sv.valid_to = CASE WHEN $close_vt IS NOT NULL THEN datetime($close_vt) ELSE open_sv.valid_to END,
+                        open_sv.valid_to_str = coalesce($close_vt, open_sv.valid_to_str),
+                        open_sv.superseded_by = $corr_sid,
+                        open_sv.tx_to = datetime($tx_now),
+                        open_sv.tx_to_str = $tx_now,
+                        open_sv.is_current = false
+                    WITH t, collect(open_sv) AS prev_svs
+                    MERGE (sv_new:SourceVersion {scoped_version_id: $scoped_target + '::v' + toString($next_ver)})
+                    SET sv_new.version_id = $target_sid + '::v' + toString($next_ver),
+                        sv_new.version = $next_ver,
+                        sv_new.org_id = $org_id,
+                        sv_new.workspace_id = $workspace_id,
+                        sv_new.source_id = $target_sid,
+                        sv_new.source_type = t.type,
+                        sv_new.text = coalesce(t.text, ''),
+                        sv_new.content_hash = coalesce(t.content_hash, ''),
+                        sv_new.valid_from = t.valid_from,
+                        sv_new.valid_from_str = t.valid_from_str,
+                        sv_new.valid_to = CASE WHEN $close_vt IS NOT NULL THEN datetime($close_vt) ELSE t.valid_to END,
+                        sv_new.valid_to_str = coalesce($close_vt, t.valid_to_str),
+                        sv_new.tx_from = datetime($tx_now),
+                        sv_new.tx_from_str = $tx_now,
+                        sv_new.tx_to = null,
+                        sv_new.tx_to_str = null,
+                        sv_new.is_current = true,
+                        sv_new.superseded_by = $corr_sid,
+                        sv_new.change_reason = $reason
+                    MERGE (t)-[:HAS_VERSION]->(sv_new)
+                    FOREACH (psv IN prev_svs | MERGE (psv)-[:SUPERSEDED_BY]->(sv_new))
+                    """,
+                    scoped_target=scoped_target,
+                    scoped_corr=scoped_corr,
+                    target_sid=target_source_id,
+                    corr_sid=corr_sid,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    close_vt=final_vt,
+                    next_ver=next_target_ver,
+                    tx_now=tx_now,
+                    reason=reason,
+                )
+                if final_vt is not None:
+                    tx.run(
+                        """
+                        MATCH (a:Entity)-[r {source_id: $target_sid}]->(b:Entity)
+                        WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id
+                          AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                          AND r.org_id = $org_id AND r.workspace_id = $workspace_id
+                        SET r.valid_to = datetime($close_vt), r.valid_to_str = $close_vt
+                        """,
+                        target_sid=target_source_id,
+                        org_id=eff_org,
+                        workspace_id=eff_ws,
+                        close_vt=final_vt,
+                    )
+            else:
+                tx.run(
+                    """
+                    MATCH (t:Source {scoped_id: $scoped_target})
+                    MATCH (c:Source {scoped_id: $scoped_corr})
+                    SET t.tx_to = datetime($tx_now),
+                        t.tx_to_str = $tx_now,
+                        t.is_current = false,
+                        t.superseded_by = $corr_sid,
+                        t.version = $next_ver,
+                        t.valid_to = CASE WHEN $close_vt IS NOT NULL THEN datetime($close_vt) ELSE t.valid_to END,
+                        t.valid_to_str = coalesce($close_vt, t.valid_to_str)
+                    MERGE (t)-[sb:SUPERSEDED_BY]->(c)
+                    SET sb.org_id = $org_id, sb.workspace_id = $workspace_id,
+                        sb.tx_time = $tx_now, sb.reason = $reason
+                    WITH t
+                    OPTIONAL MATCH (t)-[:HAS_VERSION]->(open_sv:SourceVersion)
+                    WHERE open_sv.tx_to IS NULL
+                    SET open_sv.tx_to = datetime($tx_now),
+                        open_sv.tx_to_str = $tx_now,
+                        open_sv.is_current = false,
+                        open_sv.superseded_by = $corr_sid
+                    """,
+                    scoped_target=scoped_target,
+                    scoped_corr=scoped_corr,
+                    corr_sid=corr_sid,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    close_vt=final_vt,
+                    next_ver=next_target_ver,
+                    tx_now=tx_now,
+                    reason=reason,
+                )
+                tx.run(
+                    """
+                    MATCH (a:Entity)-[r {source_id: $target_sid}]->(b:Entity)
+                    WHERE a.org_id = $org_id AND a.workspace_id = $workspace_id
+                      AND b.org_id = $org_id AND b.workspace_id = $workspace_id
+                      AND r.org_id = $org_id AND r.workspace_id = $workspace_id
+                      AND r.tx_to IS NULL
+                    SET r.tx_to = datetime($tx_now),
+                        r.tx_to_str = $tx_now,
+                        r.is_current = false,
+                        r.valid_to = CASE WHEN $close_vt IS NOT NULL THEN datetime($close_vt) ELSE r.valid_to END,
+                        r.valid_to_str = coalesce($close_vt, r.valid_to_str)
+                    """,
+                    target_sid=target_source_id,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    tx_now=tx_now,
+                    close_vt=final_vt,
+                )
+
+            ver_cnt_row = tx.run(
+                """
+                MATCH (t:Source {scoped_id: $scoped_target})-[:HAS_VERSION]->(sv:SourceVersion)
+                RETURN count(sv) AS cnt
+                """,
+                scoped_target=scoped_target,
+            ).single()
+            return {
+                "target_source_id": target_source_id,
+                "correction_source_id": corr_sid,
+                "correction_type": correction_type,
+                "target_version": next_target_ver,
+                "tx_time": tx_now,
+                "preserved_previous_versions": int(ver_cnt_row["cnt"]) if ver_cnt_row else next_target_ver,
+            }
+
+        with self.driver.session() as session:
+            return self._execute_write(session, _tx_correct)
+
+    def get_source_history(
+        self,
+        source_id: str,
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.available:
+            return self.local_store.get_source_history(
+                source_id,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        scoped_sid = make_scoped_key(eff_org, eff_ws, source_id)
+        with self.driver.session() as session:
+            head = session.run(
+                """
+                MATCH (s:Source {scoped_id: $scoped_id})
+                WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                RETURN s.id AS source_id,
+                       coalesce(s.version, 1) AS current_version,
+                       coalesce(s.is_current, s.tx_to IS NULL) AS is_current,
+                       s.superseded_by AS superseded_by,
+                       s.supersedes_source_id AS supersedes,
+                       s.text AS text,
+                       coalesce(s.content_hash, '') AS content_hash,
+                       coalesce(s.valid_from_str, coalesce(s.timestamp_str, toString(s.timestamp))) AS valid_from,
+                       s.valid_to_str AS valid_to,
+                       coalesce(s.tx_from_str, s.ingested_at) AS tx_from,
+                       s.tx_to_str AS tx_to
+                LIMIT 1
+                """,
+                scoped_id=scoped_sid,
+                org_id=eff_org,
+                workspace_id=eff_ws,
+            ).single()
+            if not head:
+                return None
+            head_d = dict(head)
+            sv_rows = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (s:Source {scoped_id: $scoped_id})-[:HAS_VERSION]->(sv:SourceVersion)
+                    WHERE sv.org_id = $org_id AND sv.workspace_id = $workspace_id
+                    RETURN sv.version_id AS version_id,
+                           sv.version AS version,
+                           sv.source_id AS source_id,
+                           coalesce(sv.text, '') AS text,
+                           coalesce(sv.content_hash, '') AS content_hash,
+                           coalesce(sv.valid_from_str, toString(sv.valid_from)) AS valid_from,
+                           coalesce(sv.valid_to_str, toString(sv.valid_to)) AS valid_to,
+                           coalesce(sv.tx_from_str, toString(sv.tx_from)) AS tx_from,
+                           coalesce(sv.tx_to_str, toString(sv.tx_to)) AS tx_to,
+                           coalesce(sv.is_current, sv.tx_to IS NULL) AS is_current,
+                           sv.change_reason AS change_reason,
+                           sv.superseded_by AS superseded_by
+                    ORDER BY sv.version ASC
+                    """,
+                    scoped_id=scoped_sid,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                )
+            ]
+        if not sv_rows:
+            sv_rows = [
+                {
+                    "version_id": f"{source_id}::v1",
+                    "version": int(head_d.get("current_version") or 1),
+                    "source_id": source_id,
+                    "text": head_d.get("text", ""),
+                    "content_hash": head_d.get("content_hash", ""),
+                    "valid_from": head_d.get("valid_from"),
+                    "valid_to": head_d.get("valid_to"),
+                    "tx_from": head_d.get("tx_from"),
+                    "tx_to": head_d.get("tx_to"),
+                    "is_current": bool(head_d.get("is_current", True)),
+                    "change_reason": "Initial ingestion",
+                    "superseded_by": head_d.get("superseded_by"),
+                }
+            ]
+        return {
+            "source_id": source_id,
+            "current_version": int(head_d.get("current_version") or len(sv_rows)),
+            "is_current": bool(head_d.get("is_current", True)),
+            "superseded_by": head_d.get("superseded_by"),
+            "supersedes": head_d.get("supersedes"),
+            "versions": sv_rows,
+        }
+
+    def resolve_entities(
+        self,
+        question: str,
+        *,
+        as_of: str | None = None,
+        tx_as_of: str | None = None,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> list[str]:
+        if not self.available:
+            return self.local_store.resolve_entities(
+                question,
+                as_of=as_of,
+                tx_as_of=tx_as_of,
+                org_id=org_id,
+                workspace_id=workspace_id,
+                tenant_context=tenant_context,
+            )
+
+        import re as _re
+
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        eff_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
+        eff_tx = normalize_bound_timestamp(tx_as_of, end_of_day=True) if tx_as_of else None
+        with self.driver.session() as session:
+            rows = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (e:Entity)
+                    WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id
+                      AND coalesce(e.entity_type, 'Entity') <> 'Date'
+                      AND ($as_of IS NULL OR e.first_seen IS NULL OR datetime(e.first_seen) <= datetime($as_of))
+                    OPTIONAL MATCH (s:Source)-[:MENTIONS]->(e)
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                      AND ($as_of IS NULL OR coalesce(s.valid_from, s.timestamp) <= datetime($as_of))
+                      AND (
+                          ($tx_as_of IS NULL AND s.tx_to IS NULL)
+                          OR ($tx_as_of IS NOT NULL AND coalesce(s.tx_from, s.timestamp) <= datetime($tx_as_of))
+                      )
+                    WITH e, count(DISTINCT s) AS vis_count
+                    WHERE vis_count > 0 OR ($as_of IS NULL AND $tx_as_of IS NULL)
+                    RETURN DISTINCT e.name AS name
+                    LIMIT 300
+                    """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    as_of=eff_as_of,
+                    tx_as_of=eff_tx,
+                )
+            ]
+        q_low = question.lower()
+        matched: list[str] = []
+        for row in rows:
+            name = str(row.get("name") or "").strip()
+            if len(name) >= 2 and _re.search(rf"\b{_re.escape(name.lower())}\b", q_low):
+                matched.append(name)
+        return list(dict.fromkeys(matched))
+
+    def update_source_embeddings(
+        self,
+        embeddings_by_source_id: dict[str, tuple[list[float], str]],
+        *,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> int:
+        """Persist source embeddings cleanly onto Neo4j :Source nodes (or LocalGraphStore)."""
+        if not embeddings_by_source_id:
+            return 0
+        if not self.available:
+            with self.local_store._lock:
+                _, _, part = self.local_store._resolve_partition_unlocked(
+                    org_id=org_id,
+                    workspace_id=workspace_id,
+                    tenant_context=tenant_context,
+                )
+                updated = 0
+                for sid, (vec, model_tag) in embeddings_by_source_id.items():
+                    if sid in part["sources"]:
+                        part["sources"][sid]["embedding"] = list(vec)
+                        part["sources"][sid]["embedding_model"] = model_tag
+                        updated += 1
+                if updated:
+                    self.local_store.save_state()
+                return updated
+
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        rows = [
+            {
+                "scoped_id": make_scoped_key(eff_org, eff_ws, sid),
+                "embedding": list(vec),
+                "embedding_model": model_tag,
+            }
+            for sid, (vec, model_tag) in embeddings_by_source_id.items()
+        ]
+        with self.driver.session() as session:
+            def _tx_emb(tx: Any) -> int:
+                rec = tx.run(
+                    """
+                    UNWIND $rows AS row
+                    MATCH (s:Source {scoped_id: row.scoped_id})
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                    SET s.embedding = row.embedding,
+                        s.embedding_model = row.embedding_model
+                    RETURN count(s) AS updated
+                    """,
+                    rows=rows,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                ).single()
+                return int(rec["updated"]) if rec else len(rows)
+
+            return self._execute_write(session, _tx_emb)
+
+    def vector_search_sources(
+        self,
+        query_vector: list[float],
+        *,
+        limit: int = 20,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
+        source_types: list[str] | None = None,
+        min_score: float = 0.14,
+        org_id: str | None = None,
+        workspace_id: str | None = None,
+        tenant_context: TenantContext | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query dense embeddings on Neo4j (vector index with safe fallback) or LocalGraphStore inside bitemporal bounds."""
+        from app.retrieval.embeddings import cosine_similarity
+
+        eff_org, eff_ws = self._resolve_scope(
+            org_id=org_id,
+            workspace_id=workspace_id,
+            tenant_context=tenant_context,
+        )
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = LocalGraphStore._resolve_bitemporal_window(
+            start_date, end_date, None, valid_at, tx_as_of
+        )
+        src_type_set = {s.lower() for s in (source_types or []) if s}
+
+        if not self.available:
+            with self.local_store._lock:
+                part = self.local_store._get_partition_unlocked(eff_org, eff_ws)
+                eff_sources, _ = self.local_store._effective_bitemporal_maps_unlocked(
+                    part, tx_as_of_dt=tx_as_of_dt, include_history=include_history
+                )
+                scored: list[tuple[float, dict[str, Any]]] = []
+                for sid, src in eff_sources.items():
+                    emb = src.get("embedding")
+                    if not isinstance(emb, list) or not emb:
+                        continue
+                    if src_type_set and str(src.get("source_type", "")).lower() not in src_type_set:
+                        continue
+                    if not is_bitemporally_visible(
+                        valid_from=src.get("valid_from") or src.get("timestamp"),
+                        valid_to=src.get("valid_to"),
+                        tx_from=src.get("tx_from") or src.get("ingested_at"),
+                        tx_to=src.get("tx_to"),
+                        start_dt=start_dt,
+                        end_dt=end_dt,
+                        valid_at_dt=valid_at_dt,
+                        tx_as_of_dt=tx_as_of_dt,
+                        include_history=include_history,
+                    ):
+                        continue
+                    sim = cosine_similarity(query_vector, emb)
+                    if sim >= min_score:
+                        scored.append((sim, {"source_id": sid, "score": sim, **src}))
+                scored.sort(key=lambda pair: (-pair[0], utc_sort_key(pair[1].get("timestamp"))))
+                return [item for _, item in scored[:limit]]
+
+        eff_start = format_utc_timestamp(start_dt) if start_dt else None
+        eff_end = format_utc_timestamp(end_dt) if end_dt else None
+        eff_vat = format_utc_timestamp(valid_at_dt) if valid_at_dt else None
+        eff_tx = format_utc_timestamp(tx_as_of_dt) if tx_as_of_dt else None
+        candidates: list[dict[str, Any]] = []
+        with self.driver.session() as session:
+            try:
+                rows = session.run(
+                    """
+                    CALL db.index.vector.queryNodes('source_embedding_idx', $top_k, $qvec)
+                    YIELD node AS s, score
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                      AND ($include_history = true OR ($tx_as_of IS NULL AND s.tx_to IS NULL) OR ($tx_as_of IS NOT NULL AND coalesce(s.tx_from, s.timestamp) <= datetime($tx_as_of) AND (s.tx_to IS NULL OR datetime($tx_as_of) < s.tx_to)))
+                      AND (size($src_types) = 0 OR toLower(coalesce(s.type, '')) IN $src_types)
+                    OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
+                    WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id AND e.entity_type <> 'Date'
+                    RETURN s.id AS source_id,
+                           s.type AS source_type,
+                           coalesce(s.source_name, s.type) AS source_name,
+                           coalesce(s.original_ref, s.id) AS original_ref,
+                           coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
+                           coalesce(s.valid_from_str, coalesce(s.timestamp_str, toString(s.timestamp))) AS valid_from,
+                           s.valid_to_str AS valid_to,
+                           coalesce(s.tx_from_str, s.ingested_at) AS tx_from,
+                           s.tx_to_str AS tx_to,
+                           coalesce(s.version, 1) AS version,
+                           (s.tx_to IS NOT NULL OR s.superseded_by IS NOT NULL) AS superseded,
+                           s.superseded_by AS superseded_by,
+                           s.text AS text,
+                           s.author AS author,
+                           s.team AS team,
+                           s.metadata_json AS metadata_json,
+                           collect(DISTINCT e.name) AS entities,
+                           score AS score
+                    """,
+                    top_k=max(limit * 5, 50),
+                    qvec=list(query_vector),
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    tx_as_of=eff_tx,
+                    include_history=include_history,
+                    src_types=list(src_type_set),
+                )
+                candidates = [dict(r) for r in rows]
+            except Exception:
+                # Fallback to tenant-filtered cosine scan over :Source.embedding
+                rows = session.run(
+                    """
+                    MATCH (s:Source)
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                      AND s.embedding IS NOT NULL
+                      AND ($start_date IS NULL OR coalesce(s.valid_from, s.timestamp) >= datetime($start_date))
+                      AND ($end_date IS NULL OR coalesce(s.valid_from, s.timestamp) <= datetime($end_date))
+                      AND ($valid_at IS NULL OR (coalesce(s.valid_from, s.timestamp) <= datetime($valid_at) AND (s.valid_to IS NULL OR datetime($valid_at) < s.valid_to)))
+                      AND (size($src_types) = 0 OR toLower(coalesce(s.type, '')) IN $src_types)
+                    OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
+                    WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id AND e.entity_type <> 'Date'
+                    RETURN s.id AS source_id,
+                           s.type AS source_type,
+                           coalesce(s.source_name, s.type) AS source_name,
+                           coalesce(s.original_ref, s.id) AS original_ref,
+                           coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
+                           coalesce(s.valid_from_str, coalesce(s.timestamp_str, toString(s.timestamp))) AS valid_from,
+                           s.valid_to_str AS valid_to,
+                           coalesce(s.tx_from_str, s.ingested_at) AS tx_from,
+                           s.tx_to_str AS tx_to,
+                           coalesce(s.version, 1) AS version,
+                           (s.tx_to IS NOT NULL OR s.superseded_by IS NOT NULL) AS superseded,
+                           s.superseded_by AS superseded_by,
+                           s.text AS text,
+                           s.author AS author,
+                           s.team AS team,
+                           s.metadata_json AS metadata_json,
+                           s.embedding AS embedding,
+                           collect(DISTINCT e.name) AS entities
+                    """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    start_date=eff_start,
+                    end_date=eff_end,
+                    valid_at=eff_vat,
+                    src_types=list(src_type_set),
+                )
+                for row in rows:
+                    d = dict(row)
+                    emb = d.pop("embedding", None)
+                    if isinstance(emb, list) and emb:
+                        d["score"] = cosine_similarity(query_vector, emb)
+                        candidates.append(d)
+
+        filtered: list[dict[str, Any]] = []
+        for cand in candidates:
+            sim = float(cand.get("score") or 0.0)
+            if sim < min_score:
+                continue
+            if not is_bitemporally_visible(
+                valid_from=cand.get("valid_from") or cand.get("timestamp"),
+                valid_to=cand.get("valid_to"),
+                tx_from=cand.get("tx_from"),
+                tx_to=cand.get("tx_to"),
+                start_dt=start_dt,
+                end_dt=end_dt,
+                valid_at_dt=valid_at_dt,
+                tx_as_of_dt=tx_as_of_dt,
+                include_history=include_history,
+            ):
+                continue
+            filtered.append(cand)
+        filtered.sort(key=lambda c: (-float(c.get("score") or 0.0), utc_sort_key(c.get("timestamp"))))
+        return filtered[:limit]
+
     def get_decision_anchors(
         self,
         *,
         as_of: str | None = None,
+        tx_as_of: str | None = None,
         org_id: str | None = None,
         workspace_id: str | None = None,
         tenant_context: TenantContext | None = None,
@@ -1458,6 +2293,7 @@ class GraphStore:
         if not self.available:
             return self.local_store.get_decision_anchors(
                 as_of=as_of,
+                tx_as_of=tx_as_of,
                 org_id=org_id,
                 workspace_id=workspace_id,
                 tenant_context=tenant_context,
@@ -1468,6 +2304,7 @@ class GraphStore:
             tenant_context=tenant_context,
         )
         eff_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
+        eff_tx = normalize_bound_timestamp(tx_as_of, end_of_day=True) if tx_as_of else None
         with self.driver.session() as session:
             rows = [
                 dict(r)
@@ -1478,6 +2315,10 @@ class GraphStore:
                       AND b.org_id = $org_id AND b.workspace_id = $workspace_id
                       AND r.org_id = $org_id AND r.workspace_id = $workspace_id
                       AND ($as_of IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($as_of))
+                      AND (
+                          ($tx_as_of IS NULL AND r.tx_to IS NULL)
+                          OR ($tx_as_of IS NOT NULL AND coalesce(r.tx_from, r.timestamp) <= datetime($tx_as_of) AND (r.tx_to IS NULL OR datetime($tx_as_of) < r.tx_to))
+                      )
                     RETURN b.name AS label,
                            coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
                            r.source_id AS source_id
@@ -1486,6 +2327,7 @@ class GraphStore:
                     org_id=eff_org,
                     workspace_id=eff_ws,
                     as_of=eff_as_of,
+                    tx_as_of=eff_tx,
                 )
             ]
             if not rows:
@@ -1497,6 +2339,10 @@ class GraphStore:
                         WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
                           AND d.org_id = $org_id AND d.workspace_id = $workspace_id
                           AND ($as_of IS NULL OR s.timestamp <= datetime($as_of))
+                          AND (
+                              ($tx_as_of IS NULL AND s.tx_to IS NULL)
+                              OR ($tx_as_of IS NOT NULL AND coalesce(s.tx_from, s.timestamp) <= datetime($tx_as_of) AND (s.tx_to IS NULL OR datetime($tx_as_of) < s.tx_to))
+                          )
                         RETURN d.name AS label,
                                coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
                                s.id AS source_id
@@ -1505,6 +2351,7 @@ class GraphStore:
                         org_id=eff_org,
                         workspace_id=eff_ws,
                         as_of=eff_as_of,
+                        tx_as_of=eff_tx,
                     )
                 ]
         rows.sort(key=lambda item: utc_sort_key(item.get("timestamp")))
@@ -1575,6 +2422,9 @@ class GraphStore:
         end_date: str | None = None,
         source_types: list[str] | None = None,
         limit: int = 20,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         *,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -1590,6 +2440,9 @@ class GraphStore:
                 end_date=end_date,
                 source_types=source_types,
                 limit=limit,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 org_id=org_id,
                 workspace_id=workspace_id,
                 tenant_context=tenant_context,
@@ -1600,8 +2453,14 @@ class GraphStore:
             workspace_id=workspace_id,
             tenant_context=tenant_context,
         )
-        start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date)
-        has_time_filter = start_dt is not None or end_dt is not None
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = LocalGraphStore._resolve_bitemporal_window(
+            start_date, end_date, None, valid_at, tx_as_of
+        )
+        eff_start = format_utc_timestamp(start_dt) if start_dt else None
+        eff_end = format_utc_timestamp(end_dt) if end_dt else None
+        eff_vat = format_utc_timestamp(valid_at_dt) if valid_at_dt else None
+        eff_tx = format_utc_timestamp(tx_as_of_dt) if tx_as_of_dt else None
+        has_time_filter = start_dt is not None or end_dt is not None or valid_at_dt is not None or tx_as_of_dt is not None
 
         valid_rels = [validate_relation_type(r) for r in (relation_types or []) if r]
         ent_terms = [e.lower() for e in (entities or []) if e]
@@ -1610,17 +2469,40 @@ class GraphStore:
         active_terms = topic_low if topic_terms is not None else kw_terms
         src_types = [s.lower() for s in (source_types or []) if s]
 
+        if tx_as_of_dt is not None:
+            return self._query_temporal_tx_snapshot(
+                eff_org=eff_org,
+                eff_ws=eff_ws,
+                start_dt=start_dt,
+                end_dt=end_dt,
+                valid_at_dt=valid_at_dt,
+                tx_as_of_dt=tx_as_of_dt,
+                eff_tx=eff_tx or "",
+                include_history=include_history,
+                valid_rels=valid_rels,
+                ent_terms=ent_terms,
+                topic_low=topic_low,
+                kw_terms=kw_terms,
+                active_terms=active_terms,
+                src_types=src_types,
+                limit=limit,
+            )
+
         cypher = """
         MATCH (s:Source)
         WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
-          AND ($start_date IS NULL OR s.timestamp >= datetime($start_date))
-          AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
+          AND ($include_history = true OR s.tx_to IS NULL)
+          AND ($start_date IS NULL OR coalesce(s.valid_from, s.timestamp) >= datetime($start_date))
+          AND ($end_date IS NULL OR coalesce(s.valid_from, s.timestamp) <= datetime($end_date))
+          AND ($start_date IS NULL OR s.valid_to IS NULL OR s.valid_to >= datetime($start_date))
+          AND ($valid_at IS NULL OR (coalesce(s.valid_from, s.timestamp) <= datetime($valid_at) AND (s.valid_to IS NULL OR datetime($valid_at) < s.valid_to)))
           AND (size($src_types) = 0 OR toLower(coalesce(s.type, '')) IN $src_types)
         OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
         WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id
         WITH s, collect(DISTINCT e) AS mentioned
         OPTIONAL MATCH (a:Entity)-[rel]->(b:Entity)
         WHERE rel.source_id = s.id
+          AND ($include_history = true OR rel.tx_to IS NULL)
           AND rel.org_id = $org_id AND rel.workspace_id = $workspace_id
           AND a.org_id = $org_id AND a.workspace_id = $workspace_id
           AND b.org_id = $org_id AND b.workspace_id = $workspace_id
@@ -1628,6 +2510,7 @@ class GraphStore:
           AND ($start_date IS NULL OR coalesce(rel.valid_from, rel.timestamp) >= datetime($start_date))
           AND ($end_date IS NULL OR coalesce(rel.valid_from, rel.timestamp) <= datetime($end_date))
           AND ($start_date IS NULL OR rel.valid_to IS NULL OR rel.valid_to >= datetime($start_date))
+          AND ($valid_at IS NULL OR (coalesce(rel.valid_from, rel.timestamp) <= datetime($valid_at) AND (rel.valid_to IS NULL OR datetime($valid_at) < rel.valid_to)))
         WITH s, mentioned, count(DISTINCT rel) AS rel_hits,
              toLower(coalesce(s.id, '') + ' ' + coalesce(s.type, '') + ' ' + coalesce(s.source_name, '') + ' ' + coalesce(s.original_ref, '') + ' ' + coalesce(s.text, '') + ' ' + coalesce(s.metadata_json, '')) AS search_blob
         WITH s, mentioned, rel_hits,
@@ -1651,6 +2534,13 @@ class GraphStore:
                coalesce(s.source_name, s.type) AS source_name,
                coalesce(s.original_ref, s.id) AS original_ref,
                coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
+               coalesce(s.valid_from_str, coalesce(s.timestamp_str, toString(s.timestamp))) AS valid_from,
+               s.valid_to_str AS valid_to,
+               coalesce(s.tx_from_str, s.ingested_at) AS tx_from,
+               s.tx_to_str AS tx_to,
+               coalesce(s.version, 1) AS version,
+               (s.tx_to IS NOT NULL OR s.superseded_by IS NOT NULL) AS superseded,
+               s.superseded_by AS superseded_by,
                s.text AS text,
                s.author AS author,
                s.team AS team,
@@ -1670,6 +2560,8 @@ class GraphStore:
                     workspace_id=eff_ws,
                     start_date=eff_start,
                     end_date=eff_end,
+                    valid_at=eff_vat,
+                    include_history=include_history,
                     src_types=src_types,
                     valid_rels=valid_rels,
                     ent_terms=ent_terms,
@@ -1683,12 +2575,29 @@ class GraphStore:
                 (r.get("ent_hits", 0) > 0 or r.get("topic_hits", 0) > 0) for r in src_rows
             ):
                 src_rows = []
-            if has_time_filter:
+            if has_time_filter or not include_history:
                 src_rows = [
-                    r for r in src_rows if is_within_time_window(r.get("timestamp"), start_dt, end_dt)
+                    r
+                    for r in src_rows
+                    if is_bitemporally_visible(
+                        valid_from=r.get("valid_from") or r.get("timestamp"),
+                        valid_to=r.get("valid_to"),
+                        tx_from=r.get("tx_from"),
+                        tx_to=r.get("tx_to"),
+                        start_dt=start_dt,
+                        end_dt=end_dt,
+                        valid_at_dt=valid_at_dt,
+                        tx_as_of_dt=tx_as_of_dt,
+                        include_history=include_history,
+                    )
                 ]
             src_rows.sort(
-                key=lambda item: (utc_sort_key(item.get("timestamp")), str(item.get("source_id") or ""))
+                key=lambda item: (
+                    utc_sort_key(item.get("valid_from") or item.get("timestamp")),
+                    utc_sort_key(item.get("tx_from")),
+                    int(item.get("version") or 1),
+                    str(item.get("source_id") or ""),
+                )
             )
             source_ids = [r["source_id"] for r in src_rows]
             rel_rows: list[dict[str, Any]] = []
@@ -1696,6 +2605,7 @@ class GraphStore:
                 rel_query = """
                 MATCH (a:Entity)-[r]->(b:Entity)
                 WHERE r.source_id IN $source_ids
+                  AND ($include_history = true OR r.tx_to IS NULL)
                   AND a.org_id = $org_id AND a.workspace_id = $workspace_id
                   AND b.org_id = $org_id AND b.workspace_id = $workspace_id
                   AND r.org_id = $org_id AND r.workspace_id = $workspace_id
@@ -1704,6 +2614,7 @@ class GraphStore:
                   AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
                   AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
                   AND ($start_date IS NULL OR r.valid_to IS NULL OR r.valid_to >= datetime($start_date))
+                  AND ($valid_at IS NULL OR (coalesce(r.valid_from, r.timestamp) <= datetime($valid_at) AND (r.valid_to IS NULL OR datetime($valid_at) < r.valid_to)))
                 RETURN a.canonical_key AS source_key,
                        a.name AS source,
                        a.entity_type AS source_type,
@@ -1712,7 +2623,11 @@ class GraphStore:
                        b.name AS target,
                        b.entity_type AS target_type,
                        coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
+                       coalesce(r.valid_from_str, coalesce(r.timestamp_str, toString(r.timestamp))) AS valid_from,
                        coalesce(r.valid_to_str, toString(r.valid_to)) AS valid_to,
+                       r.tx_from_str AS tx_from,
+                       r.tx_to_str AS tx_to,
+                       coalesce(r.is_current, r.tx_to IS NULL) AS is_current,
                        r.source_id AS source_id,
                        coalesce(r.evidence, '') AS evidence,
                        coalesce(r.confidence, 0.8) AS confidence,
@@ -1729,14 +2644,24 @@ class GraphStore:
                         valid_rels=valid_rels,
                         start_date=eff_start,
                         end_date=eff_end,
+                        valid_at=eff_vat,
+                        include_history=include_history,
                     )
                 ]
-                if has_time_filter:
+                if has_time_filter or not include_history:
                     rel_rows = [
                         r
                         for r in rel_rows
-                        if is_within_time_window(
-                            r.get("timestamp"), start_dt, end_dt, valid_to=r.get("valid_to")
+                        if is_bitemporally_visible(
+                            valid_from=r.get("valid_from") or r.get("timestamp"),
+                            valid_to=r.get("valid_to"),
+                            tx_from=r.get("tx_from"),
+                            tx_to=r.get("tx_to"),
+                            start_dt=start_dt,
+                            end_dt=end_dt,
+                            valid_at_dt=valid_at_dt,
+                            tx_as_of_dt=tx_as_of_dt,
+                            include_history=include_history,
                         )
                     ]
                 rel_rows.sort(key=lambda r: utc_sort_key(r.get("timestamp")))
@@ -1755,10 +2680,15 @@ class GraphStore:
                     "target": rel["target"],
                     "target_type": rel["target_type"],
                     "timestamp": rel["timestamp"],
+                    "valid_from": rel.get("valid_from") or rel["timestamp"],
+                    "valid_to": rel.get("valid_to"),
+                    "tx_from": rel.get("tx_from"),
+                    "tx_to": rel.get("tx_to"),
                     "source_id": sid,
                     "evidence": rel["evidence"],
                     "confidence": rel["confidence"],
                     "uncertain": rel["uncertain"],
+                    "is_current": bool(rel.get("is_current", True)),
                 }
             )
             nodes_map.setdefault(
@@ -1777,11 +2707,15 @@ class GraphStore:
                     "target": rel["target_key"],
                     "relation": rel["relation"],
                     "timestamp": rel["timestamp"],
-                    "valid_from": rel["timestamp"],
+                    "valid_from": rel.get("valid_from") or rel["timestamp"],
+                    "valid_to": rel.get("valid_to"),
+                    "tx_from": rel.get("tx_from"),
+                    "tx_to": rel.get("tx_to"),
                     "source_id": sid,
                     "evidence": rel["evidence"],
                     "confidence": rel["confidence"],
                     "uncertain": rel["uncertain"],
+                    "is_current": bool(rel.get("is_current", True)),
                     "highlighted": True,
                 }
             )
@@ -1821,16 +2755,211 @@ class GraphStore:
                     "source_name": row.get("source_name") or row["source_type"],
                     "original_ref": row.get("original_ref") or row["source_id"],
                     "timestamp": row["timestamp"],
+                    "valid_from": row.get("valid_from") or row["timestamp"],
+                    "valid_to": row.get("valid_to"),
+                    "tx_from": row.get("tx_from"),
+                    "tx_to": row.get("tx_to"),
+                    "version": int(row.get("version") or 1),
+                    "superseded": bool(row.get("superseded", False)),
+                    "superseded_by": row.get("superseded_by"),
                     "text": row["text"],
                     "author": row.get("author"),
                     "team": row.get("team"),
                     "entities": row.get("entities") or [],
                     "relationships": rels_by_sid.get(row["source_id"], []),
                     "relevance_reason": "Neo4j temporal graph & entity traversal",
+                    "retrieval_channels": ["graph"],
                     "metadata": meta,
                 }
             )
 
+        return {
+            "evidence": evidence_rows,
+            "subgraph": {
+                "nodes": list(nodes_map.values()),
+                "edges": edges_list,
+                "highlighted_node_ids": list(nodes_map.keys()),
+                "highlighted_edge_ids": [e["id"] for e in edges_list],
+            },
+        }
+
+    def _query_temporal_tx_snapshot(
+        self,
+        *,
+        eff_org: str,
+        eff_ws: str,
+        start_dt: Any,
+        end_dt: Any,
+        valid_at_dt: Any,
+        tx_as_of_dt: Any,
+        eff_tx: str,
+        include_history: bool,
+        valid_rels: list[str],
+        ent_terms: list[str],
+        topic_low: list[str],
+        kw_terms: list[str],
+        active_terms: list[str],
+        src_types: list[str],
+        limit: int,
+    ) -> dict[str, Any]:
+        """Reconstruct exact Neo4j knowledge graph state at transaction-time instant `tx_as_of`."""
+        has_subject_terms = bool(ent_terms or active_terms)
+        rel_set = set(valid_rels)
+        with self.driver.session() as session:
+            rows = [
+                dict(r)
+                for r in session.run(
+                    """
+                    MATCH (s:Source)
+                    WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
+                      AND ($include_history = true OR ($tx_as_of IS NULL AND s.tx_to IS NULL) OR ($tx_as_of IS NOT NULL AND coalesce(s.tx_from, s.timestamp) <= datetime($tx_as_of) AND (s.tx_to IS NULL OR datetime($tx_as_of) < s.tx_to)))
+                      AND (size($src_types) = 0 OR toLower(coalesce(s.type, '')) IN $src_types)
+                    OPTIONAL MATCH (s)-[:HAS_VERSION]->(sv:SourceVersion)
+                    WHERE sv.org_id = $org_id AND sv.workspace_id = $workspace_id
+                      AND sv.tx_from <= datetime($tx_as_of)
+                      AND ($include_history = true OR sv.tx_to IS NULL OR datetime($tx_as_of) < sv.tx_to)
+                    WITH s, sv
+                    ORDER BY sv.version DESC
+                    WITH s, collect(sv)[0] AS chosen_sv
+                    OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
+                    WHERE e.org_id = $org_id AND e.workspace_id = $workspace_id AND e.entity_type <> 'Date'
+                    RETURN s.id AS source_id,
+                           s.type AS source_type,
+                           coalesce(s.source_name, s.type) AS source_name,
+                           coalesce(s.original_ref, s.id) AS original_ref,
+                           coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
+                           s.author AS author,
+                           s.team AS team,
+                           s.metadata_json AS metadata_json,
+                           coalesce(chosen_sv.text, s.text) AS text,
+                           coalesce(chosen_sv.valid_from_str, coalesce(s.valid_from_str, coalesce(s.timestamp_str, toString(s.timestamp)))) AS valid_from,
+                           CASE WHEN chosen_sv IS NOT NULL THEN chosen_sv.valid_to_str ELSE s.valid_to_str END AS valid_to,
+                           coalesce(chosen_sv.tx_from_str, coalesce(s.tx_from_str, s.ingested_at)) AS tx_from,
+                           CASE WHEN chosen_sv IS NOT NULL THEN chosen_sv.tx_to_str ELSE s.tx_to_str END AS tx_to,
+                           coalesce(chosen_sv.version, coalesce(s.version, 1)) AS version,
+                           CASE WHEN chosen_sv IS NOT NULL THEN chosen_sv.superseded_by ELSE s.superseded_by END AS superseded_by,
+                           chosen_sv.entities_json AS sv_entities_json,
+                           chosen_sv.relationships_json AS sv_rels_json,
+                           collect(DISTINCT e.name) AS graph_entities
+                    """,
+                    org_id=eff_org,
+                    workspace_id=eff_ws,
+                    tx_as_of=eff_tx,
+                    include_history=include_history,
+                    src_types=src_types,
+                )
+            ]
+
+        evidence_candidates: list[tuple[int, dict[str, Any], list[dict[str, Any]]]] = []
+        subject_hit = False
+        for row in rows:
+            if not is_bitemporally_visible(
+                valid_from=row.get("valid_from") or row.get("timestamp"),
+                valid_to=row.get("valid_to"),
+                tx_from=row.get("tx_from"),
+                tx_to=row.get("tx_to"),
+                start_dt=start_dt,
+                end_dt=end_dt,
+                valid_at_dt=valid_at_dt,
+                tx_as_of_dt=tx_as_of_dt,
+                include_history=include_history,
+            ):
+                continue
+            ents = row.get("graph_entities") or []
+            if row.get("sv_entities_json"):
+                try:
+                    ents = json.loads(row["sv_entities_json"]) or ents
+                except Exception:
+                    pass
+            rels: list[dict[str, Any]] = []
+            if row.get("sv_rels_json"):
+                try:
+                    rels = json.loads(row["sv_rels_json"]) or []
+                except Exception:
+                    rels = []
+            blob = " ".join(
+                [
+                    str(row.get("source_id") or ""),
+                    str(row.get("source_type") or ""),
+                    str(row.get("text") or ""),
+                    " ".join(str(x) for x in ents),
+                    str(row.get("metadata_json") or ""),
+                ]
+            ).lower()
+            ent_hits = sum(1 for e in ent_terms if any(e in str(en).lower() for en in ents) or e in blob)
+            topic_hits = sum(1 for t in topic_low if t in blob)
+            kw_hits = sum(1 for k in kw_terms if k in blob)
+            rel_hits = sum(1 for r in rels if (not rel_set or r.get("relation") in rel_set))
+            if has_subject_terms and ent_hits == 0 and topic_hits == 0 and kw_hits == 0 and rel_hits == 0:
+                continue
+            if ent_hits > 0 or topic_hits > 0:
+                subject_hit = True
+            score = ent_hits * 5 + topic_hits * 4 + rel_hits * 2 + kw_hits
+            meta = {}
+            if row.get("metadata_json"):
+                try:
+                    meta = json.loads(row["metadata_json"])
+                except Exception:
+                    meta = {}
+            ev = {
+                "source_id": row["source_id"],
+                "source_type": row["source_type"],
+                "source_name": row.get("source_name") or row["source_type"],
+                "original_ref": row.get("original_ref") or row["source_id"],
+                "timestamp": row["timestamp"],
+                "valid_from": row.get("valid_from") or row["timestamp"],
+                "valid_to": row.get("valid_to"),
+                "tx_from": row.get("tx_from"),
+                "tx_to": row.get("tx_to"),
+                "version": int(row.get("version") or 1),
+                "superseded": bool(row.get("tx_to") or row.get("superseded_by")),
+                "superseded_by": row.get("superseded_by"),
+                "text": row.get("text") or "",
+                "author": row.get("author"),
+                "team": row.get("team"),
+                "entities": ents,
+                "relationships": rels,
+                "relevance_reason": "Neo4j bitemporal tx_as_of snapshot",
+                "retrieval_channels": ["graph"],
+                "metadata": meta,
+            }
+            evidence_candidates.append((score, ev, rels))
+
+        if (ent_terms or topic_low) and not subject_hit:
+            evidence_candidates = []
+
+        evidence_candidates.sort(key=lambda t: (-t[0], utc_sort_key(t[1].get("timestamp"))))
+        chosen = evidence_candidates[:limit]
+        chosen.sort(key=lambda t: (utc_sort_key(t[1].get("valid_from") or t[1].get("timestamp")), str(t[1]["source_id"])))
+        nodes_map: dict[str, dict[str, Any]] = {}
+        edges_list: list[dict[str, Any]] = []
+        evidence_rows = []
+        for _, ev, rels in chosen:
+            evidence_rows.append(ev)
+            for rel in rels:
+                sk = rel.get("source") or make_canonical_key(rel.get("source_type", "Entity"), rel.get("source_name", ""))
+                tk = rel.get("target") or make_canonical_key(rel.get("target_type", "Entity"), rel.get("target_name", ""))
+                nodes_map.setdefault(sk, {"id": sk, "label": rel.get("source_name", sk), "type": rel.get("source_type", "Entity"), "highlighted": True})
+                nodes_map.setdefault(tk, {"id": tk, "label": rel.get("target_name", tk), "type": rel.get("target_type", "Entity"), "highlighted": True})
+                edges_list.append(
+                    {
+                        "id": rel.get("id") or f"{sk}|{rel['relation']}|{tk}|{ev['source_id']}",
+                        "source": sk,
+                        "target": tk,
+                        "relation": rel["relation"],
+                        "timestamp": rel.get("timestamp") or ev["timestamp"],
+                        "valid_from": rel.get("valid_from") or ev["valid_from"],
+                        "valid_to": rel.get("valid_to"),
+                        "tx_from": ev.get("tx_from"),
+                        "tx_to": ev.get("tx_to"),
+                        "source_id": ev["source_id"],
+                        "evidence": rel.get("evidence") or "",
+                        "confidence": rel.get("confidence", 0.8),
+                        "uncertain": rel.get("uncertain", False),
+                        "is_current": not ev["superseded"],
+                        "highlighted": True,
+                    }
+                )
         return {
             "evidence": evidence_rows,
             "subgraph": {
@@ -1850,6 +2979,9 @@ class GraphStore:
         end_date: str | None = None,
         limit: int = 120,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         *,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -1864,6 +2996,9 @@ class GraphStore:
                 end_date=end_date,
                 limit=limit,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 org_id=org_id,
                 workspace_id=workspace_id,
                 tenant_context=tenant_context,
@@ -1874,8 +3009,14 @@ class GraphStore:
             workspace_id=workspace_id,
             tenant_context=tenant_context,
         )
-        start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
-        has_time_filter = start_dt is not None or end_dt is not None
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = LocalGraphStore._resolve_bitemporal_window(
+            start_date, end_date, as_of, valid_at, tx_as_of
+        )
+        eff_start = format_utc_timestamp(start_dt) if start_dt else None
+        eff_end = format_utc_timestamp(end_dt) if end_dt else None
+        eff_vat = format_utc_timestamp(valid_at_dt) if valid_at_dt else None
+        eff_tx = format_utc_timestamp(tx_as_of_dt) if tx_as_of_dt else None
+        has_time_filter = start_dt is not None or end_dt is not None or valid_at_dt is not None or tx_as_of_dt is not None
 
         valid_types = [validate_entity_label(t) for t in (entity_types or []) if t]
         valid_rels = [validate_relation_type(r) for r in (relation_types or []) if r]
@@ -1892,8 +3033,10 @@ class GraphStore:
                       AND ($search IS NULL OR toLower(coalesce(e.name, '')) CONTAINS $search)
                     OPTIONAL MATCH (s:Source)-[:MENTIONS]->(e)
                     WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
-                      AND ($start_date IS NULL OR s.timestamp >= datetime($start_date))
-                      AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
+                      AND ($start_date IS NULL OR coalesce(s.valid_from, s.timestamp) >= datetime($start_date))
+                      AND ($end_date IS NULL OR coalesce(s.valid_from, s.timestamp) <= datetime($end_date))
+                      AND ($valid_at IS NULL OR (coalesce(s.valid_from, s.timestamp) <= datetime($valid_at) AND (s.valid_to IS NULL OR datetime($valid_at) < s.valid_to)))
+                      AND ($include_history = true OR ($tx_as_of IS NULL AND s.tx_to IS NULL) OR ($tx_as_of IS NOT NULL AND coalesce(s.tx_from, s.timestamp) <= datetime($tx_as_of) AND (s.tx_to IS NULL OR datetime($tx_as_of) < s.tx_to)))
                     WITH e, count(DISTINCT s) AS src_cnt,
                          min(coalesce(s.timestamp_str, toString(s.timestamp))) AS first_seen,
                          max(coalesce(s.timestamp_str, toString(s.timestamp))) AS last_seen
@@ -1912,6 +3055,9 @@ class GraphStore:
                     search=search_str,
                     start_date=eff_start,
                     end_date=eff_end,
+                    valid_at=eff_vat,
+                    tx_as_of=eff_tx,
+                    include_history=include_history,
                     limit=limit,
                 )
             ]
@@ -1931,10 +3077,17 @@ class GraphStore:
                           AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
                           AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
                           AND ($start_date IS NULL OR r.valid_to IS NULL OR r.valid_to >= datetime($start_date))
+                          AND ($valid_at IS NULL OR (coalesce(r.valid_from, r.timestamp) <= datetime($valid_at) AND (r.valid_to IS NULL OR datetime($valid_at) < r.valid_to)))
+                          AND ($include_history = true OR ($tx_as_of IS NULL AND r.tx_to IS NULL) OR ($tx_as_of IS NOT NULL AND coalesce(r.tx_from, r.timestamp) <= datetime($tx_as_of) AND (r.tx_to IS NULL OR datetime($tx_as_of) < r.tx_to)))
                         RETURN a.canonical_key AS source,
                                b.canonical_key AS target,
                                type(r) AS relation,
                                coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
+                               coalesce(r.valid_from_str, coalesce(r.timestamp_str, toString(r.timestamp))) AS valid_from,
+                               r.valid_to_str AS valid_to,
+                               r.tx_from_str AS tx_from,
+                               r.tx_to_str AS tx_to,
+                               coalesce(r.is_current, r.tx_to IS NULL) AS is_current,
                                r.source_id AS source_id,
                                r.evidence AS evidence,
                                coalesce(r.confidence, 0.8) AS confidence,
@@ -1947,6 +3100,9 @@ class GraphStore:
                         valid_rels=valid_rels,
                         start_date=eff_start,
                         end_date=eff_end,
+                        valid_at=eff_vat,
+                        tx_as_of=eff_tx,
+                        include_history=include_history,
                     )
                 ]
 
@@ -2019,6 +3175,9 @@ class GraphStore:
         start_date: str | None = None,
         end_date: str | None = None,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         hops: int = 1,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -2031,6 +3190,9 @@ class GraphStore:
                 start_date=start_date,
                 end_date=end_date,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 hops=hops,
                 org_id=org_id,
                 workspace_id=workspace_id,
@@ -2042,8 +3204,16 @@ class GraphStore:
             workspace_id=workspace_id,
             tenant_context=tenant_context,
         )
-        start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
-        has_time_filter = start_dt is not None or end_dt is not None
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = LocalGraphStore._resolve_bitemporal_window(
+            start_date, end_date, as_of, valid_at, tx_as_of
+        )
+        eff_start = format_utc_timestamp(start_dt) if start_dt else None
+        eff_end = format_utc_timestamp(end_dt) if end_dt else None
+        eff_vat = format_utc_timestamp(valid_at_dt) if valid_at_dt else None
+        eff_tx = format_utc_timestamp(tx_as_of_dt) if tx_as_of_dt else None
+        has_time_filter = (
+            start_dt is not None or end_dt is not None or valid_at_dt is not None or tx_as_of_dt is not None
+        )
         max_hops = max(1, min(3, int(hops)))
 
         with self.driver.session() as session:
@@ -2077,10 +3247,15 @@ class GraphStore:
                           AND r.org_id = $org_id AND r.workspace_id = $workspace_id
                           AND (a.canonical_key = $id OR b.canonical_key = $id)
                           AND a.entity_type <> 'Date' AND b.entity_type <> 'Date'
+                          AND ($include_history = true OR r.tx_to IS NULL)
                         RETURN a.canonical_key AS source, a.name AS source_name, a.entity_type AS source_type,
                                type(r) AS relation,
                                b.canonical_key AS target, b.name AS target_name, b.entity_type AS target_type,
                                coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
+                               coalesce(r.valid_from_str, coalesce(r.timestamp_str, toString(r.timestamp))) AS valid_from,
+                               r.valid_to_str AS valid_to,
+                               r.tx_from_str AS tx_from,
+                               r.tx_to_str AS tx_to,
                                r.source_id AS source_id, r.evidence AS evidence,
                                coalesce(r.confidence, 0.8) AS confidence, coalesce(r.uncertain, false) AS uncertain
                         ORDER BY r.timestamp ASC
@@ -2089,6 +3264,7 @@ class GraphStore:
                         org_id=eff_org,
                         workspace_id=eff_ws,
                         id=resolved_id,
+                        include_history=include_history,
                         limit=limit,
                     )
                 ]
@@ -2113,10 +3289,16 @@ class GraphStore:
                               AND ($start_date IS NULL OR coalesce(r.valid_from, r.timestamp) >= datetime($start_date))
                               AND ($end_date IS NULL OR coalesce(r.valid_from, r.timestamp) <= datetime($end_date))
                               AND ($start_date IS NULL OR r.valid_to IS NULL OR r.valid_to >= datetime($start_date))
+                              AND ($valid_at IS NULL OR (coalesce(r.valid_from, r.timestamp) <= datetime($valid_at) AND (r.valid_to IS NULL OR datetime($valid_at) < r.valid_to)))
+                              AND ($include_history = true OR ($tx_as_of IS NULL AND r.tx_to IS NULL) OR ($tx_as_of IS NOT NULL AND coalesce(r.tx_from, r.timestamp) <= datetime($tx_as_of) AND (r.tx_to IS NULL OR datetime($tx_as_of) < r.tx_to)))
                             RETURN a.canonical_key AS source, a.name AS source_name, a.entity_type AS source_type,
                                    type(r) AS relation,
                                    b.canonical_key AS target, b.name AS target_name, b.entity_type AS target_type,
                                    coalesce(r.timestamp_str, toString(r.timestamp)) AS timestamp,
+                                   coalesce(r.valid_from_str, coalesce(r.timestamp_str, toString(r.timestamp))) AS valid_from,
+                                   r.valid_to_str AS valid_to,
+                                   r.tx_from_str AS tx_from,
+                                   r.tx_to_str AS tx_to,
                                    r.source_id AS source_id, r.evidence AS evidence,
                                    coalesce(r.confidence, 0.8) AS confidence, coalesce(r.uncertain, false) AS uncertain
                             ORDER BY r.timestamp ASC
@@ -2127,14 +3309,27 @@ class GraphStore:
                             frontier=frontier,
                             start_date=eff_start,
                             end_date=eff_end,
+                            valid_at=eff_vat,
+                            tx_as_of=eff_tx,
+                            include_history=include_history,
                             limit=limit,
                         )
                     ]
                     next_frontier: list[str] = []
                     for rel in hop_rows:
-                        if has_time_filter and not is_within_time_window(rel.get("timestamp"), start_dt, end_dt):
+                        if (has_time_filter or not include_history) and not is_bitemporally_visible(
+                            valid_from=rel.get("valid_from") or rel.get("timestamp"),
+                            valid_to=rel.get("valid_to"),
+                            tx_from=rel.get("tx_from"),
+                            tx_to=rel.get("tx_to"),
+                            start_dt=start_dt,
+                            end_dt=end_dt,
+                            valid_at_dt=valid_at_dt,
+                            tx_as_of_dt=tx_as_of_dt,
+                            include_history=include_history,
+                        ):
                             continue
-                        rk = f"{rel['source']}|{rel['relation']}|{rel['target']}|{rel.get('source_id')}"
+                        rk = f"{rel['source']}|{rel['relation']}|{rel['target']}|{rel.get('source_id')}|{rel.get('valid_from')}"
                         if rk not in seen_rel_ids:
                             seen_rel_ids.add(rk)
                             rels.append(rel)
@@ -2154,12 +3349,19 @@ class GraphStore:
                     MATCH (s:Source)-[:MENTIONS]->(e:Entity {scoped_canonical_key: $scoped_id})
                     WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
                       AND e.org_id = $org_id AND e.workspace_id = $workspace_id
-                      AND ($start_date IS NULL OR s.timestamp >= datetime($start_date))
-                      AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
+                      AND ($start_date IS NULL OR coalesce(s.valid_from, s.timestamp) >= datetime($start_date))
+                      AND ($end_date IS NULL OR coalesce(s.valid_from, s.timestamp) <= datetime($end_date))
+                      AND ($start_date IS NULL OR s.valid_to IS NULL OR s.valid_to >= datetime($start_date))
+                      AND ($valid_at IS NULL OR (coalesce(s.valid_from, s.timestamp) <= datetime($valid_at) AND (s.valid_to IS NULL OR datetime($valid_at) < s.valid_to)))
+                      AND ($include_history = true OR ($tx_as_of IS NULL AND s.tx_to IS NULL) OR ($tx_as_of IS NOT NULL AND coalesce(s.tx_from, s.timestamp) <= datetime($tx_as_of) AND (s.tx_to IS NULL OR datetime($tx_as_of) < s.tx_to)))
                     RETURN s.id AS source_id, s.type AS source_type,
                            coalesce(s.source_name, s.type) AS source_name,
                            coalesce(s.original_ref, s.id) AS original_ref,
                            coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
+                           coalesce(s.valid_from_str, coalesce(s.timestamp_str, toString(s.timestamp))) AS valid_from,
+                           s.valid_to_str AS valid_to,
+                           coalesce(s.tx_from_str, s.ingested_at) AS tx_from,
+                           s.tx_to_str AS tx_to,
                            s.text AS text, s.author AS author, s.team AS team
                     ORDER BY s.timestamp ASC
                     """,
@@ -2169,10 +3371,27 @@ class GraphStore:
                     workspace_id=eff_ws,
                     start_date=eff_start,
                     end_date=eff_end,
+                    valid_at=eff_vat,
+                    tx_as_of=eff_tx,
+                    include_history=include_history,
                 )
             ]
-            if has_time_filter:
-                sources = [s for s in sources if is_within_time_window(s.get("timestamp"), start_dt, end_dt)]
+            if has_time_filter or not include_history:
+                sources = [
+                    s
+                    for s in sources
+                    if is_bitemporally_visible(
+                        valid_from=s.get("valid_from") or s.get("timestamp"),
+                        valid_to=s.get("valid_to"),
+                        tx_from=s.get("tx_from"),
+                        tx_to=s.get("tx_to"),
+                        start_dt=start_dt,
+                        end_dt=end_dt,
+                        valid_at_dt=valid_at_dt,
+                        tx_as_of_dt=tx_as_of_dt,
+                        include_history=include_history,
+                    )
+                ]
 
             neighbor_ids = sorted(
                 {
@@ -2224,6 +3443,9 @@ class GraphStore:
         search: str | None = None,
         limit: int = 100,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         *,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -2240,6 +3462,9 @@ class GraphStore:
                 search=search,
                 limit=limit,
                 as_of=as_of,
+                valid_at=valid_at,
+                tx_as_of=tx_as_of,
+                include_history=include_history,
                 org_id=org_id,
                 workspace_id=workspace_id,
                 tenant_context=tenant_context,
@@ -2250,8 +3475,14 @@ class GraphStore:
             workspace_id=workspace_id,
             tenant_context=tenant_context,
         )
-        start_dt, end_dt, eff_start, eff_end = LocalGraphStore._resolve_window(start_date, end_date, as_of)
-        has_time_filter = start_dt is not None or end_dt is not None
+        start_dt, end_dt, valid_at_dt, tx_as_of_dt = LocalGraphStore._resolve_bitemporal_window(
+            start_date, end_date, as_of, valid_at, tx_as_of
+        )
+        eff_start = format_utc_timestamp(start_dt) if start_dt else None
+        eff_end = format_utc_timestamp(end_dt) if end_dt else None
+        eff_vat = format_utc_timestamp(valid_at_dt) if valid_at_dt else None
+        eff_tx = format_utc_timestamp(tx_as_of_dt) if tx_as_of_dt else None
+        has_time_filter = start_dt is not None or end_dt is not None or valid_at_dt is not None or tx_as_of_dt is not None
 
         with self.driver.session() as session:
             rows = [
@@ -2260,8 +3491,11 @@ class GraphStore:
                     """
                     MATCH (s:Source)
                     WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id
-                      AND ($start_date IS NULL OR s.timestamp >= datetime($start_date))
-                      AND ($end_date IS NULL OR s.timestamp <= datetime($end_date))
+                      AND ($start_date IS NULL OR coalesce(s.valid_from, s.timestamp) >= datetime($start_date))
+                      AND ($end_date IS NULL OR coalesce(s.valid_from, s.timestamp) <= datetime($end_date))
+                      AND ($start_date IS NULL OR s.valid_to IS NULL OR s.valid_to >= datetime($start_date))
+                      AND ($valid_at IS NULL OR (coalesce(s.valid_from, s.timestamp) <= datetime($valid_at) AND (s.valid_to IS NULL OR datetime($valid_at) < s.valid_to)))
+                      AND ($include_history = true OR ($tx_as_of IS NULL AND s.tx_to IS NULL) OR ($tx_as_of IS NOT NULL AND coalesce(s.tx_from, s.timestamp) <= datetime($tx_as_of) AND (s.tx_to IS NULL OR datetime($tx_as_of) < s.tx_to)))
                       AND ($source_type IS NULL OR toLower(coalesce(s.type, '')) = toLower($source_type))
                       AND ($search IS NULL OR toLower(coalesce(s.text, '')) CONTAINS toLower($search) OR toLower(coalesce(s.id, '')) CONTAINS toLower($search))
                     OPTIONAL MATCH (s)-[:MENTIONS]->(e:Entity)
@@ -2272,6 +3506,13 @@ class GraphStore:
                            coalesce(s.original_ref, s.id) AS original_ref,
                            coalesce(s.synthetic, false) AS synthetic,
                            coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
+                           coalesce(s.valid_from_str, coalesce(s.timestamp_str, toString(s.timestamp))) AS valid_from,
+                           s.valid_to_str AS valid_to,
+                           coalesce(s.tx_from_str, s.ingested_at) AS tx_from,
+                           s.tx_to_str AS tx_to,
+                           coalesce(s.version, 1) AS version,
+                           (s.tx_to IS NOT NULL OR s.superseded_by IS NOT NULL) AS superseded,
+                           s.superseded_by AS superseded_by,
                            s.title AS title, s.text AS text, s.author AS author, s.team AS team,
                            s.metadata_json AS metadata_json, entities AS entities
                     ORDER BY s.timestamp ASC
@@ -2281,13 +3522,30 @@ class GraphStore:
                     workspace_id=eff_ws,
                     start_date=eff_start,
                     end_date=eff_end,
+                    valid_at=eff_vat,
+                    tx_as_of=eff_tx,
+                    include_history=include_history,
                     source_type=source_type,
                     search=search,
                     limit=limit * 2,
                 )
             ]
-            if has_time_filter:
-                rows = [r for r in rows if is_within_time_window(r.get("timestamp"), start_dt, end_dt)]
+            if has_time_filter or not include_history:
+                rows = [
+                    r
+                    for r in rows
+                    if is_bitemporally_visible(
+                        valid_from=r.get("valid_from") or r.get("timestamp"),
+                        valid_to=r.get("valid_to"),
+                        tx_from=r.get("tx_from"),
+                        tx_to=r.get("tx_to"),
+                        start_dt=start_dt,
+                        end_dt=end_dt,
+                        valid_at_dt=valid_at_dt,
+                        tx_as_of_dt=tx_as_of_dt,
+                        include_history=include_history,
+                    )
+                ]
             sids = [r["source_id"] for r in rows]
             rel_map: dict[str, list[dict[str, Any]]] = {}
             if sids:
@@ -2373,6 +3631,9 @@ class GraphStore:
         end_date: str | None = None,
         limit: int = 100,
         as_of: str | None = None,
+        valid_at: str | None = None,
+        tx_as_of: str | None = None,
+        include_history: bool = False,
         *,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -2382,6 +3643,9 @@ class GraphStore:
             start_date=start_date,
             end_date=end_date,
             as_of=as_of,
+            valid_at=valid_at,
+            tx_as_of=tx_as_of,
+            include_history=include_history,
             source_type=source_type,
             search=search,
             limit=limit,
