@@ -170,7 +170,7 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
         assert get_current_revision(pg_url) == "0003_security_persistence"
 
         upgrade_database(pg_url, "head")
-        assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
+        assert get_current_revision(pg_url) == "0005_phase35_gateway_eval"
 
         # Inspect new PostgreSQL constraints, indexes, and Phase 3.4/3.5 tables
         store = IdentityStore(tmpdir, database_url=pg_url, app_env="production")
@@ -220,7 +220,7 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
         assert get_current_revision(pg_url) is None
 
         upgrade_database(pg_url, "head")
-        assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
+        assert get_current_revision(pg_url) == "0005_phase35_gateway_eval"
 
 
 def test_postgres_transaction_rollback_and_varchar_bounds() -> None:
@@ -631,7 +631,7 @@ def test_postgres_phase34_worker_skip_locked_dlq_and_embeddings() -> None:
         pg_eng.dispose()
 
     upgrade_database(pg_url, "head")
-    assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
+    assert get_current_revision(pg_url) == "0005_phase35_gateway_eval"
 
 
 def test_postgres_phase35_ai_eval_investigations_and_0005_downgrade() -> None:
@@ -654,8 +654,8 @@ def test_postgres_phase35_ai_eval_investigations_and_0005_downgrade() -> None:
         finally:
             istore.close()
 
-        upgrade_database(pg_url, "0005_phase35_gateway_evals_investigations")
-        assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
+        upgrade_database(pg_url, "0005_phase35_gateway_eval")
+        assert get_current_revision(pg_url) == "0005_phase35_gateway_eval"
 
         istore2 = IdentityStore(tmpdir, database_url=pg_url, app_env="production")
         try:
@@ -761,4 +761,4 @@ def test_postgres_phase35_ai_eval_investigations_and_0005_downgrade() -> None:
         eng_after.dispose()
 
     upgrade_database(pg_url, "head")
-    assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
+    assert get_current_revision(pg_url) == "0005_phase35_gateway_eval"

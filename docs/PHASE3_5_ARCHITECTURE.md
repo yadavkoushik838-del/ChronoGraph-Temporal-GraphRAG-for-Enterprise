@@ -2,7 +2,7 @@
 
 **Title:** Provider-Independent AI Gateway, Reproducible GraphRAG Evaluation Framework & Enterprise Investigation Workspace  
 **Baseline:** `1c41e17` (Phase 3.4 Hybrid Bitemporal GraphRAG & Async Workers)  
-**Database Revision:** Alembic `0005_phase35_gateway_evals_investigations`  
+**Database Revision:** Alembic `0005_phase35_gateway_eval`  
 
 ---
 
@@ -54,7 +54,7 @@ Phase 3.5 upgrades ChronoGraph from an operational bitemporal GraphRAG engine in
 
 ## 4. Enterprise Investigation Workspace (`app.investigations`)
 
-- **Relational Schema (`0005_phase35_gateway_evals_investigations`)**:
+- **Relational Schema (`0005_phase35_gateway_eval`)**:
   - `investigations`: Partitioned by `(org_id, workspace_id)` FK to `workspaces`, storing question, temporal cutoffs (`as_of`, `valid_at`, `tx_as_of`), synthesized `answer_snapshot`, verified `citations_json`, `evidence_json`, `subgraph_json`, `conflicts_json`, `timeline_events_json`, workflow `status`/`severity`, ownership (`owner_user_id`), and `version`.
   - `investigation_notes`: Tenant-partitioned notes (`finding`, `hypothesis`, `comment`, `handoff`) with `cited_source_ids_json` FK-cascading from `investigations`.
 - **RBAC & Tenant Boundaries**:

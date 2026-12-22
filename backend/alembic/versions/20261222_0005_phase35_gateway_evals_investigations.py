@@ -1,6 +1,6 @@
 """Phase 3.5: AI gateway usage metering, quotas, evaluation runs, and investigation workspace tables.
 
-Revision ID: 0005_phase35_gateway_evals_investigations
+Revision ID: 0005_phase35_gateway_eval
 Revises: 0004_phase34_hybrid_workers
 Create Date: 2026-12-22 10:05:00+00:00
 """
@@ -11,7 +11,7 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-revision: str = "0005_phase35_gateway_evals_investigations"
+revision: str = "0005_phase35_gateway_eval"
 down_revision: Union[str, Sequence[str], None] = "0004_phase34_hybrid_workers"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

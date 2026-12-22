@@ -87,7 +87,7 @@ def test_alembic_upgrade_downgrade_upgrade_cycle_is_deterministic() -> None:
         assert get_current_revision(db_url) == "0003_security_persistence"
 
         upgrade_database(db_url, "head")
-        assert get_current_revision(db_url) == "0005_phase35_gateway_evals_investigations"
+        assert get_current_revision(db_url) == "0005_phase35_gateway_eval"
 
         engine = create_engine(db_url)
         try:
@@ -162,7 +162,7 @@ def test_alembic_upgrade_downgrade_upgrade_cycle_is_deterministic() -> None:
             engine_after_down.dispose()
 
         upgrade_database(db_url, "head")
-        assert get_current_revision(db_url) == "0005_phase35_gateway_evals_investigations"
+        assert get_current_revision(db_url) == "0005_phase35_gateway_eval"
 
         store = IdentityStore(database_url=db_url, app_env="test")
         try:
@@ -195,7 +195,7 @@ def test_live_postgres_migrations_and_store_when_configured() -> None:
 
     downgrade_database(pg_url, "base")
     upgrade_database(pg_url, "head")
-    assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
+    assert get_current_revision(pg_url) == "0005_phase35_gateway_eval"
 
     store = IdentityStore(database_url=pg_url, app_env="production")
     try:
@@ -205,3 +205,26 @@ def test_live_postgres_migrations_and_store_when_configured() -> None:
         store.close()
     downgrade_database(pg_url, "base")
     upgrade_database(pg_url, "head")
+
+
+def test_all_alembic_revisions_fit_postgres_version_column() -> None:
+    """PostgreSQL defaults alembic_version.version_num to VARCHAR(32)."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    backend_root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_root / "alembic"))
+    script_dir = ScriptDirectory.from_config(cfg)
+
+    revisions = list(script_dir.walk_revisions())
+    assert revisions, "Expected Alembic migrations to exist"
+    for rev in revisions:
+        assert len(rev.revision) <= 32, (
+            f"Alembic revision {rev.revision!r} exceeds PostgreSQL VARCHAR(32) limit "
+            f"(length={len(rev.revision)})"
+        )
+    assert script_dir.get_heads() == ["0005_phase35_gateway_eval"]
+    head_script = script_dir.get_revision("0005_phase35_gateway_eval")
+    assert head_script is not None
+    assert head_script.down_revision == "0004_phase34_hybrid_workers"
