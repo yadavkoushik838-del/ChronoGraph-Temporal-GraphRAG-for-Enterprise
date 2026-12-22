@@ -220,7 +220,7 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
         assert get_current_revision(pg_url) is None
 
         upgrade_database(pg_url, "head")
-        assert get_current_revision(pg_url) == "0004_phase34_hybrid_workers"
+        assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
 
 
 def test_postgres_transaction_rollback_and_varchar_bounds() -> None:

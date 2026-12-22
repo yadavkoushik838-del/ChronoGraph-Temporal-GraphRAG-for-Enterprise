@@ -93,7 +93,7 @@ def test_evaluations_http_sync_async_rbac_and_tenant_isolation(tmp_path, monkeyp
         )
         assert r_v_post.status_code == 403
 
-        # Analyst triggers sync evaluation
+        # Analyst triggers sync evaluation & lists filtered runs
         r_run = client.post(
             "/api/evaluations/run",
             json={"dataset_name": "chronograph_core_forensics_v1", "synthesis_mode": "heuristic"},
@@ -102,6 +102,9 @@ def test_evaluations_http_sync_async_rbac_and_tenant_isolation(tmp_path, monkeyp
         assert r_run.status_code == 200
         run_id = r_run.json()["eval_run_id"]
         assert r_run.json()["passed_count"] == 12
+        r_list = client.get("/api/evaluations?dataset_name=chronograph_core_forensics_v1", headers=_hdr("eval-viewer"))
+        assert r_list.status_code == 200
+        assert any(r["eval_run_id"] == run_id for r in r_list.json()["runs"])
 
         # Other workspace cannot see default workspace's eval run (404), and fails closed (501) when unpartitioned flag is set
         assert (

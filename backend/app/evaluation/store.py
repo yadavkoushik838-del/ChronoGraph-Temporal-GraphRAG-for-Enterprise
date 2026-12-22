@@ -158,6 +158,7 @@ class EvaluationStore:
     def list_runs(
         self,
         *,
+        dataset_name: str | None = None,
         limit: int = 20,
         org_id: str | None = None,
         workspace_id: str | None = None,
@@ -171,14 +172,14 @@ class EvaluationStore:
             default_workspace_id=self.default_workspace_id,
         )
         tbl = self.tables["evaluation_runs"]
+        stmt = select(tbl).where(and_(tbl.c.org_id == eff_org, tbl.c.workspace_id == eff_ws))
+        if dataset_name and dataset_name.strip():
+            stmt = stmt.where(tbl.c.dataset_name == dataset_name.strip())
         with sqlite_lock_scope(self._lock, self.engine):
             with self.engine.connect() as conn:
                 rows = (
                     conn.execute(
-                        select(tbl)
-                        .where(and_(tbl.c.org_id == eff_org, tbl.c.workspace_id == eff_ws))
-                        .order_by(tbl.c.created_at.desc())
-                        .limit(max(1, min(100, int(limit))))
+                        stmt.order_by(tbl.c.created_at.desc()).limit(max(1, min(100, int(limit))))
                     )
                     .mappings()
                     .all()
