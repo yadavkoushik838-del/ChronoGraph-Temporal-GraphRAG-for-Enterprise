@@ -7,6 +7,8 @@ import { buildReactFlowElements } from "../lib/graphLayout";
 import { setStoredApiKey, streamQueryGraphRAG } from "../lib/api";
 import { SettingsView } from "../components/SettingsView";
 import { GraphView } from "../components/GraphView";
+import { InvestigationsView } from "../components/InvestigationsView";
+import { EvaluationsAIView } from "../components/EvaluationsAIView";
 import Home from "../app/page";
 
 function mockJsonResponse(body: unknown, status = 200): Response {
@@ -676,5 +678,221 @@ describe("ChronoGraph Frontend", () => {
       expect(screen.getByText(/Enabled \(X-API-Key required/i)).toBeInTheDocument();
     });
     setStoredApiKey("");
+  });
+
+  it("renders InvestigationsView cases, status updates, and analyst collaboration notes", async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || "GET").toUpperCase();
+      if (url.includes("/api/investigations/inv-1/notes") && method === "POST") {
+        return mockJsonResponse(
+          {
+            note_id: "note-1",
+            investigation_id: "inv-1",
+            org_id: "default-org",
+            workspace_id: "default-workspace",
+            author_user_id: "analyst-1",
+            author_type: "user",
+            note_type: "finding",
+            body: "Verified egress reduction metrics.",
+            cited_source_ids: ["slack-001"],
+            created_at: "2026-12-22T05:00:00Z",
+          },
+          201
+        );
+      }
+      if (url.endsWith("/api/investigations/inv-1") && method === "GET") {
+        return mockJsonResponse({
+          investigation_id: "inv-1",
+          org_id: "default-org",
+          workspace_id: "default-workspace",
+          title: "AWS to GCP Egress Forensics",
+          description: "Audit decision chain",
+          question: "Why migrate AWS to GCP?",
+          status: "open",
+          severity: "high",
+          tags: ["gcp"],
+          citation_count: 1,
+          evidence_count: 1,
+          conflict_count: 0,
+          note_count: 0,
+          version: 1,
+          synthesis_mode: "heuristic_fallback",
+          answer_snapshot: "Confirmed NAT egress spike [slack-001]",
+          citations: [
+            {
+              source_id: "slack-001",
+              source_type: "slack",
+              timestamp: "2023-03-10T10:00:00Z",
+              excerpt: "NAT Gateway egress exceeded budget",
+              entities: ["AWS"],
+              connection: "Primary driver",
+            },
+          ],
+          evidence: [],
+          subgraph: { nodes: [{ id: "Technology:gcp", label: "GCP", type: "Technology" }], edges: [] },
+          conflicts: [],
+          timeline_events: [
+            {
+              source_id: "slack-001",
+              source_type: "slack",
+              timestamp: "2023-03-10T10:00:00Z",
+              summary: "NAT Gateway egress exceeded budget",
+            },
+          ],
+          notes: [],
+          created_at: "2026-12-22T04:00:00Z",
+          updated_at: "2026-12-22T04:00:00Z",
+        });
+      }
+      if (url.includes("/api/investigations")) {
+        return mockJsonResponse({
+          investigations: [
+            {
+              investigation_id: "inv-1",
+              org_id: "default-org",
+              workspace_id: "default-workspace",
+              title: "AWS to GCP Egress Forensics",
+              description: "Audit decision chain",
+              question: "Why migrate AWS to GCP?",
+              status: "open",
+              severity: "high",
+              tags: ["gcp"],
+              citation_count: 1,
+              evidence_count: 1,
+              conflict_count: 0,
+              note_count: 0,
+              version: 1,
+              synthesis_mode: "heuristic_fallback",
+              created_at: "2026-12-22T04:00:00Z",
+              updated_at: "2026-12-22T04:00:00Z",
+            },
+          ],
+          total: 1,
+        });
+      }
+      return mockJsonResponse({});
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    render(<InvestigationsView />);
+    await waitFor(() => {
+      expect(screen.getByText("Enterprise Investigation Workspace")).toBeInTheDocument();
+      expect(screen.getByText("AWS to GCP Egress Forensics")).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/Confirmed NAT egress spike/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Collaboration Notes/i }));
+    const noteInput = screen.getByPlaceholderText(/Document finding, alternative hypothesis/i);
+    fireEvent.change(noteInput, { target: { value: "Verified egress reduction metrics." } });
+    fireEvent.click(screen.getByRole("button", { name: "Add Note" }));
+    await waitFor(() => {
+      expect(screen.getByText("Verified egress reduction metrics.")).toBeInTheDocument();
+    });
+  });
+
+  it("renders EvaluationsAIView provider circuit status, quota controls, and runs GraphRAG evaluation", async () => {
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/ai/status")) {
+        return mockJsonResponse({
+          default_provider: "ollama",
+          fallback_chain: ["ollama", "openai_compatible", "heuristic"],
+          timeout_seconds: 60,
+          max_retries: 2,
+          org_id: "default-org",
+          workspace_id: "default-workspace",
+          providers: {
+            ollama: { provider: "ollama", available: false, configured: true, ready: false, model: "llama3.2:3b" },
+          },
+          circuit_breakers: {
+            ollama: { state: "closed", failure_count: 0, failure_threshold: 3, recovery_timeout_seconds: 30 },
+          },
+          quota: {
+            org_id: "default-org",
+            workspace_id: "default-workspace",
+            daily_request_limit: 1000,
+            daily_token_limit: 500000,
+            monthly_token_limit: 10000000,
+            allowed_providers: ["ollama", "openai_compatible", "heuristic"],
+            default_provider: "ollama",
+            enforce_hard_limit: true,
+          },
+          usage: {
+            org_id: "default-org",
+            workspace_id: "default-workspace",
+            today: { requests: 4, tokens: 120, request_limit: 1000, token_limit: 500000, remaining_requests: 996, remaining_tokens: 499880 },
+            month: { tokens: 120, token_limit: 10000000, remaining_tokens: 9999880 },
+            totals: { sampled_events: 4, prompt_tokens: 80, completion_tokens: 40, total_tokens: 120, avg_latency_ms: 42.5, fallbacks: 0, estimated_cost_usd: 0, by_status: {}, by_provider: {} },
+          },
+        });
+      }
+      if (url.includes("/api/ai/usage")) {
+        return mockJsonResponse({ events: [] });
+      }
+      if (url.includes("/api/evaluations/datasets")) {
+        return mockJsonResponse({
+          datasets: [
+            {
+              dataset_name: "chronograph_core_forensics_v1",
+              dataset_version: "1.0.0",
+              description: "Core benchmark",
+              case_count: 12,
+              record_count: 7,
+              uses_sample_corpus: false,
+            },
+          ],
+          total: 1,
+        });
+      }
+      if (url.includes("/api/evaluations/run") && init?.method === "POST") {
+        return mockJsonResponse({
+          eval_run_id: "eval-ui-1",
+          dataset_name: "chronograph_core_forensics_v1",
+          dataset_version: "1.0.0",
+          retrieval_mode: "hybrid",
+          synthesis_mode: "heuristic",
+          case_count: 12,
+          passed_count: 12,
+          metrics: {
+            case_count: 12,
+            passed_count: 12,
+            pass_rate: 1.0,
+            mean_precision: 0.57,
+            mean_recall: 1.0,
+            mean_mrr: 0.79,
+            temporal_accuracy: 1.0,
+            citation_precision: 1.0,
+            mean_faithfulness: 1.0,
+            hallucination_resistance: 1.0,
+            mean_latency_ms: 55.0,
+            p50_latency_ms: 55.0,
+            p95_latency_ms: 78.0,
+          },
+          results: [],
+          duration_ms: 600,
+          created_at: "2026-12-22T05:00:00Z",
+        });
+      }
+      if (url.includes("/api/evaluations")) {
+        return mockJsonResponse({ runs: [], total: 0 });
+      }
+      return mockJsonResponse({});
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    render(<EvaluationsAIView />);
+    await waitFor(() => {
+      expect(screen.getByText(/AI Gateway, Quotas & GraphRAG Evaluation/i)).toBeInTheDocument();
+      expect(screen.getByText("42.5 ms")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run Evaluation" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Evaluation eval-ui-1 completed: 12\/12 passed/i)).toBeInTheDocument();
+      expect(screen.getByText("78 ms")).toBeInTheDocument();
+    });
   });
 });

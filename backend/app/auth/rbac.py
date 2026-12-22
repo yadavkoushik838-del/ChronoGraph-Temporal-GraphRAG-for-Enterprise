@@ -125,6 +125,7 @@ _WS_ADMIN_PERMISSIONS: frozenset[str] = _ANALYST_PERMISSIONS | frozenset(
         PERM_WS_CONNECTOR_WRITE,
         PERM_WS_CONNECTOR_SYNC,
         PERM_WS_INGESTION_RUN,
+        PERM_WS_INVESTIGATION_MANAGE_ALL,
         PERM_WS_AUDIT_READ,
         PERM_WS_API_KEY_MANAGE,
     }
@@ -264,6 +265,30 @@ def log_authz_event(
                     },
                 },
             )
+
+
+def log_tenant_event(
+    *,
+    action: str,
+    decision: str = "allow",
+    tenant_context: TenantContext | None = None,
+    org_id: str | None = None,
+    workspace_id: str | None = None,
+    permission: str | None = None,
+    reason: str | None = None,
+) -> None:
+    """Emit structured authorization/security audit log deriving actor & tenant fields from TenantContext."""
+    log_authz_event(
+        action=action,
+        decision=decision,
+        principal_id=tenant_context.principal_id if tenant_context is not None else "system",
+        principal_type=tenant_context.principal_type if tenant_context is not None else "service_account",
+        org_id=org_id or (tenant_context.org_id if tenant_context is not None else None),
+        workspace_id=workspace_id or (tenant_context.workspace_id if tenant_context is not None else None),
+        permission=permission,
+        reason=reason,
+        correlation_id=tenant_context.correlation_id if tenant_context is not None else None,
+    )
 
 
 class RBACService:

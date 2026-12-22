@@ -34,6 +34,8 @@ class WorkerRunner:
         vector_store: Any | None = None,
         identity_store: Any | None = None,
         workspace_settings: Any | None = None,
+        ai_gateway: Any | None = None,
+        evaluation_store: Any | None = None,
         metrics: Any | None = None,
         concurrency: int | None = None,
         poll_interval_seconds: float | None = None,
@@ -49,6 +51,8 @@ class WorkerRunner:
         self.vector_store = vector_store
         self.identity_store = identity_store
         self.workspace_settings = workspace_settings
+        self.ai_gateway = ai_gateway
+        self.evaluation_store = evaluation_store
         self.metrics = metrics
         self.concurrency = max(1, min(16, int(concurrency or settings.worker_concurrency or 2)))
         self.poll_interval_seconds = max(
@@ -323,6 +327,7 @@ class WorkerRunner:
                 raw_records,
                 graph_store=self.graph_store,
                 ollama_manager=self.ollama_manager,
+                ai_gateway=self.ai_gateway,
                 dataset_name=str(payload.get("dataset_name") or "async_batch"),
                 extraction_mode=eff_extraction_mode,
                 allow_overwrite=bool(payload.get("allow_overwrite", False)),
@@ -373,6 +378,7 @@ class WorkerRunner:
                 limit=payload.get("limit"),
                 extraction_mode=eff_mode,
                 model_name=eff_model,
+                ai_gateway=self.ai_gateway,
                 metrics=self.metrics,
                 tenant_context=ctx,
             )
@@ -477,11 +483,56 @@ class WorkerRunner:
                 author=payload.get("author"),
                 extraction_mode=payload.get("extraction_mode") or ws_cfg.get("extraction_mode"),
                 model_name=payload.get("model_name") or ws_cfg.get("ollama_model"),
+                ai_gateway=self.ai_gateway,
                 graph_store=self.graph_store,
                 ollama_manager=self.ollama_manager,
                 vector_store=self.vector_store,
                 tenant_context=ctx,
             )
             return {**res, "processed_count": 1, "total_count": 1}
+
+        if jtype == "run_evaluation":
+            from app.evaluation import EvaluationRunner
+
+            dataset_name = str(payload.get("dataset_name") or "chronograph_core_forensics_v1")
+            use_active_graph = bool(payload.get("use_active_graph", False))
+            if use_active_graph:
+                enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
+            self._heartbeat_or_abort(
+                job["job_id"],
+                worker_id=worker_id,
+                attempt_number=attempt_number,
+                stage="evaluating",
+                progress_current=0,
+                progress_total=1,
+            )
+            runner = EvaluationRunner(
+                eval_store=self.evaluation_store,
+                ai_gateway=self.ai_gateway,
+            )
+            try:
+                report = runner.run_evaluation(
+                    dataset_name=dataset_name,
+                    retrieval_mode=str(payload.get("retrieval_mode") or "hybrid"),
+                    synthesis_mode=str(payload.get("synthesis_mode") or "heuristic"),
+                    provider=payload.get("provider"),
+                    model=payload.get("model"),
+                    use_active_graph=use_active_graph,
+                    graph_store=self.graph_store if use_active_graph else None,
+                    vector_store=self.vector_store if use_active_graph else None,
+                    tenant_context=ctx,
+                    persist=self.evaluation_store is not None,
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                raise PermanentJobError(str(exc)) from exc
+            return {
+                "eval_run_id": report["eval_run_id"],
+                "dataset_name": report["dataset_name"],
+                "case_count": report["case_count"],
+                "passed_count": report["passed_count"],
+                "metrics": report["metrics"],
+                "processed_count": report["case_count"],
+                "total_count": report["case_count"],
+            }
 
         raise PermanentJobError(f"Unknown background job_type '{jtype}'.")

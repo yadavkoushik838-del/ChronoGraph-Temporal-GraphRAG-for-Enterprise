@@ -8,6 +8,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from llama_index.core.llms import ChatMessage
 from pydantic import ValidationError
 
+from app.config import settings
 from app.extraction.canonicalizer import canonicalize_entity
 from app.extraction.models import (
     ExtractedEntity,
@@ -117,11 +118,20 @@ def extract_with_ollama(
     ollama_manager: OllamaClientManager | None = None,
     *,
     model_name: str | None = None,
+    ai_gateway: Any | None = None,
+    provider: str | None = None,
 ) -> ExtractionResult:
     manager = ollama_manager or OllamaClientManager()
-    available, active_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
-    if not available or not active_model:
-        raise RuntimeError(error or "Ollama service or model unavailable.")
+    llm: Any | None = None
+    active_model = model_name or settings.ollama_model
+    active_provider = provider or "ollama"
+
+    if ai_gateway is None:
+        available, resolved_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
+        if not available or not resolved_model:
+            raise RuntimeError(error or "Ollama service or model unavailable.")
+        active_model = resolved_model
+        llm = manager.get_llama_index_llm(model_name=active_model, json_mode=True)
 
     source_id = str(record.get("id") or record.get("source_id") or "unknown")
     source_type = str(record.get("source") or record.get("source_type") or "document")
@@ -134,8 +144,6 @@ def extract_with_ollama(
 
     splitter = RecursiveCharacterTextSplitter(chunk_size=2800, chunk_overlap=200)
     chunks = splitter.split_text(text) if len(text) > 2800 else [text]
-
-    llm = manager.get_llama_index_llm(model_name=active_model, json_mode=True)
 
     entities_map: dict[tuple[str, str], ExtractedEntity] = {}
     relationships: list[ExtractedRelationship] = []
@@ -168,20 +176,43 @@ def extract_with_ollama(
         ]
 
         payload: LLMExtractionPayload | None = None
-        try:
-            structured_llm = llm.as_structured_llm(LLMExtractionPayload)
-            response = structured_llm.chat(messages)
-            if isinstance(response.raw, LLMExtractionPayload):
-                payload = response.raw
-            else:
-                json_text = _extract_json_block(str(response.message.content))
-                payload, parse_warnings = _parse_lenient_payload(json_text)
-                warnings.extend(parse_warnings)
-        except Exception:
-            raw_resp = llm.chat(messages)
-            json_text = _extract_json_block(str(raw_resp.message.content))
+        if ai_gateway is not None:
+            from app.ai_gateway.models import GatewayChatMessage, GatewayChatRequest
+
+            gw_res = ai_gateway.chat_completion(
+                GatewayChatRequest(
+                    operation="extract",
+                    messages=[
+                        GatewayChatMessage(role="system", content=_SYSTEM_PROMPT),
+                        GatewayChatMessage(role="user", content=user_prompt),
+                    ],
+                    provider=provider,
+                    model=model_name,
+                    json_mode=True,
+                )
+            )
+            active_provider = gw_res.provider
+            active_model = gw_res.model
+            json_text = _extract_json_block(gw_res.content)
             payload, parse_warnings = _parse_lenient_payload(json_text)
             warnings.extend(parse_warnings)
+        else:
+            try:
+                assert llm is not None
+                structured_llm = llm.as_structured_llm(LLMExtractionPayload)
+                response = structured_llm.chat(messages)
+                if isinstance(response.raw, LLMExtractionPayload):
+                    payload = response.raw
+                else:
+                    json_text = _extract_json_block(str(response.message.content))
+                    payload, parse_warnings = _parse_lenient_payload(json_text)
+                    warnings.extend(parse_warnings)
+            except Exception:
+                assert llm is not None
+                raw_resp = llm.chat(messages)
+                json_text = _extract_json_block(str(raw_resp.message.content))
+                payload, parse_warnings = _parse_lenient_payload(json_text)
+                warnings.extend(parse_warnings)
 
         if payload.summary:
             summaries.append(payload.summary)
@@ -256,7 +287,7 @@ def extract_with_ollama(
         events=list(dict.fromkeys(e for e in events if _is_grounded(e, grounding_corpus))),
         decisions=list(dict.fromkeys(d for d in decisions if _is_grounded(d, grounding_corpus))),
         summary=" ".join(summaries)[:300] if summaries else text[:240],
-        extraction_mode="ollama_llamaindex",
+        extraction_mode="ollama_llamaindex" if active_provider == "ollama" else f"{active_provider}_gateway",
         model_used=active_model,
         warnings=warnings,
     )

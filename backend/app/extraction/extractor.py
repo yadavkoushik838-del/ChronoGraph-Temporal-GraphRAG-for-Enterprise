@@ -18,14 +18,25 @@ def extract_structured_record(
     mode: str | None = None,
     ollama_manager: OllamaClientManager | None = None,
     model_name: str | None = None,
+    ai_gateway: Any | None = None,
+    provider: str | None = None,
 ) -> ExtractionResult:
-    """Extract entities and temporal relationships using LlamaIndex + Ollama or heuristic fallback."""
+    """Extract entities and temporal relationships using AIGateway/Ollama or heuristic fallback."""
+    from app.ai_gateway.models import QuotaExceededError
+
     payload = record.model_dump() if isinstance(record, NormalizedRecord) else dict(record)
     selected_mode = (mode or settings.extraction_mode or "auto").lower()
 
-    if selected_mode in {"auto", "ollama"}:
+    if selected_mode in {"auto", "ollama", "openai_compatible"}:
+        eff_provider = provider or ("openai_compatible" if selected_mode == "openai_compatible" else None)
         try:
-            result = extract_with_ollama(payload, ollama_manager=ollama_manager, model_name=model_name)
+            result = extract_with_ollama(
+                payload,
+                ollama_manager=ollama_manager,
+                model_name=model_name,
+                ai_gateway=ai_gateway,
+                provider=eff_provider,
+            )
             # Ensure baseline date entity is attached if LLM omitted it
             if result.timestamp and not any(e.type == "Date" for e in result.entities):
                 from app.extraction.models import ExtractedEntity
@@ -39,11 +50,13 @@ def extract_structured_record(
                     )
                 )
             return result
+        except QuotaExceededError:
+            raise
         except Exception as exc:
             logger.info("Falling back to heuristic extractor for %s: %s", payload.get("id"), exc)
             fallback = extract_with_rules(payload)
-            if selected_mode == "ollama":
-                fallback.warnings.append(f"Requested Ollama extraction failed ({exc}); used heuristic fallback.")
+            if selected_mode in {"ollama", "openai_compatible"}:
+                fallback.warnings.append(f"Requested {selected_mode} extraction failed ({exc}); used heuristic fallback.")
             return fallback
 
     return extract_with_rules(payload)

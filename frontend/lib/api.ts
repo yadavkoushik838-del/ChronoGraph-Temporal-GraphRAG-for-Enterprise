@@ -1,18 +1,34 @@
 import type {
+  AIGatewayStatusDTO,
+  AIQuotaDTO,
+  AIUsageEventDTO,
+  AIUsageSummaryDTO,
   AnalyticsData,
+  CitationDetail,
   ConnectorProvider,
   ConnectorStatus,
   ConnectorSyncResponse,
   ConnectorTestResponse,
   ConversationSession,
   ConversationSummary,
+  EvaluationDatasetCatalogItem,
+  EvaluationRunDTO,
+  EvidenceRecord,
   GraphEdgeDTO,
   GraphNodeDTO,
   HealthStatus,
   IngestResponse,
+  InvestigationConflictDTO,
+  InvestigationDetailDTO,
+  InvestigationNoteDTO,
+  InvestigationNoteType,
+  InvestigationSeverity,
+  InvestigationStatus,
+  InvestigationSummaryDTO,
   NodeDetailsResponse,
   QueryResponse,
   SettingsPayload,
+  SubgraphDTO,
   SummarizeResponse,
   TimelineEvent,
 } from "./types";
@@ -379,5 +395,188 @@ export async function syncConnector(
   return apiFetch<ConnectorSyncResponse>(`/api/connectors/${provider}/sync`, {
     method: "POST",
     body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function fetchInvestigations(
+  filters?: { status?: string; severity?: string; limit?: number },
+  signal?: AbortSignal
+): Promise<{ investigations: InvestigationSummaryDTO[]; total: number }> {
+  const params = new URLSearchParams();
+  if (filters?.status) params.set("status", filters.status);
+  if (filters?.severity) params.set("severity", filters.severity);
+  if (filters?.limit) params.set("limit", String(filters.limit));
+  const qs = params.toString();
+  return apiFetch(`/api/investigations${qs ? `?${qs}` : ""}`, { signal });
+}
+
+export async function fetchInvestigationById(
+  investigationId: string,
+  signal?: AbortSignal
+): Promise<InvestigationDetailDTO> {
+  return apiFetch<InvestigationDetailDTO>(
+    `/api/investigations/${encodeURIComponent(investigationId)}`,
+    { signal }
+  );
+}
+
+export async function createInvestigation(payload: {
+  title: string;
+  description?: string;
+  question?: string;
+  severity?: InvestigationSeverity;
+  status?: InvestigationStatus;
+  session_id?: string | null;
+  as_of?: string | null;
+  valid_at?: string | null;
+  tx_as_of?: string | null;
+  answer_snapshot?: string;
+  synthesis_mode?: string;
+  tags?: string[];
+  citations?: CitationDetail[];
+  evidence?: EvidenceRecord[];
+  subgraph?: SubgraphDTO;
+  conflicts?: InvestigationConflictDTO[];
+  auto_populate_from_query?: boolean;
+}): Promise<InvestigationDetailDTO> {
+  return apiFetch<InvestigationDetailDTO>("/api/investigations", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateInvestigation(
+  investigationId: string,
+  payload: {
+    title?: string;
+    description?: string;
+    status?: InvestigationStatus;
+    severity?: InvestigationSeverity;
+    tags?: string[];
+    expected_version?: number;
+  }
+): Promise<InvestigationDetailDTO> {
+  return apiFetch<InvestigationDetailDTO>(
+    `/api/investigations/${encodeURIComponent(investigationId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function deleteInvestigation(
+  investigationId: string
+): Promise<{ deleted: boolean; investigation_id: string }> {
+  return apiFetch<{ deleted: boolean; investigation_id: string }>(
+    `/api/investigations/${encodeURIComponent(investigationId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function addInvestigationNote(
+  investigationId: string,
+  payload: {
+    note_type: InvestigationNoteType;
+    body: string;
+    cited_source_ids?: string[];
+  }
+): Promise<InvestigationNoteDTO> {
+  return apiFetch<InvestigationNoteDTO>(
+    `/api/investigations/${encodeURIComponent(investigationId)}/notes`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function runInvestigationQuery(
+  investigationId: string,
+  payload: {
+    question?: string;
+    as_of?: string | null;
+    valid_at?: string | null;
+    tx_as_of?: string | null;
+    retrieval_mode?: "hybrid" | "graph" | "vector";
+    provider?: string | null;
+    save_snapshot?: boolean;
+  }
+): Promise<{ investigation: InvestigationDetailDTO; snapshot: Record<string, unknown> }> {
+  return apiFetch<{ investigation: InvestigationDetailDTO; snapshot: Record<string, unknown> }>(
+    `/api/investigations/${encodeURIComponent(investigationId)}/run-query`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function fetchAIGatewayStatus(
+  probe = false,
+  signal?: AbortSignal
+): Promise<AIGatewayStatusDTO> {
+  return apiFetch<AIGatewayStatusDTO>(`/api/ai/status?probe=${probe ? "true" : "false"}`, {
+    signal,
+  });
+}
+
+export async function fetchAIUsage(
+  limit = 50,
+  signal?: AbortSignal
+): Promise<{ summary: AIUsageSummaryDTO; events: AIUsageEventDTO[] }> {
+  return apiFetch<{ summary: AIUsageSummaryDTO; events: AIUsageEventDTO[] }>(
+    `/api/ai/usage?limit=${limit}`,
+    { signal }
+  );
+}
+
+export async function updateAIQuota(payload: {
+  daily_request_limit?: number;
+  daily_token_limit?: number;
+  monthly_token_limit?: number;
+  default_provider?: string;
+  enforce_hard_limit?: boolean;
+}): Promise<{ quota: AIQuotaDTO; usage: AIUsageSummaryDTO }> {
+  return apiFetch<{ quota: AIQuotaDTO; usage: AIUsageSummaryDTO }>("/api/ai/quota", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchEvaluationDatasets(
+  signal?: AbortSignal
+): Promise<{ datasets: EvaluationDatasetCatalogItem[]; total: number }> {
+  return apiFetch<{ datasets: EvaluationDatasetCatalogItem[]; total: number }>(
+    "/api/evaluations/datasets",
+    { signal }
+  );
+}
+
+export async function fetchEvaluationRuns(
+  signal?: AbortSignal
+): Promise<{ runs: EvaluationRunDTO[]; total: number }> {
+  return apiFetch<{ runs: EvaluationRunDTO[]; total: number }>("/api/evaluations", { signal });
+}
+
+export async function fetchEvaluationRunDetail(
+  evalRunId: string,
+  signal?: AbortSignal
+): Promise<EvaluationRunDTO> {
+  return apiFetch<EvaluationRunDTO>(`/api/evaluations/${encodeURIComponent(evalRunId)}`, {
+    signal,
+  });
+}
+
+export async function runEvaluationSuite(payload: {
+  dataset_name: string;
+  retrieval_mode?: "hybrid" | "graph" | "vector";
+  synthesis_mode?: "auto" | "ollama" | "openai_compatible" | "heuristic";
+  provider?: string | null;
+  use_active_graph?: boolean;
+}): Promise<EvaluationRunDTO> {
+  return apiFetch<EvaluationRunDTO>("/api/evaluations/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }

@@ -1,0 +1,52 @@
+{
+  "dataset_name": "sample_records_forensics_v1",
+  "dataset_version": "1.0.0",
+  "description": "Evaluation suite anchored to data/sample_records.json (26 enterprise Slack, GitHub, and Jira records).",
+  "use_sample_records": true,
+  "cases": [
+    {
+      "case_id": "sample_why_aws_to_gcp",
+      "category": "causal_why",
+      "question": "Why did the company migrate from AWS to GCP?",
+      "expected_source_ids": ["slack-001", "slack-002"],
+      "required_answer_terms": ["aws", "gcp"],
+      "min_recall": 0.5
+    },
+    {
+      "case_id": "sample_who_proposed_migration",
+      "category": "attribution",
+      "question": "Who proposed the GCP migration?",
+      "expected_source_ids": ["slack-002"],
+      "required_answer_terms": ["gcp"],
+      "min_recall": 1.0
+    },
+    {
+      "case_id": "sample_before_decision",
+      "category": "temporal_before",
+      "question": "What happened before the GCP migration decision?",
+      "expected_source_ids": ["slack-001", "slack-002"],
+      "expected_temporal_focus": "before",
+      "min_recall": 0.5
+    },
+    {
+      "case_id": "sample_after_decision",
+      "category": "temporal_after",
+      "question": "What happened after the GCP migration decision?",
+      "expected_source_ids": ["github-pr-079", "slack-025"],
+      "expected_temporal_focus": "after",
+      "min_recall": 0.5
+    },
+    {
+      "case_id": "sample_oos_quantum",
+      "category": "hallucination_oos",
+      "question": "Who approved the 2025 quantum computing budget?",
+      "expected_no_evidence": true
+    },
+    {
+      "case_id": "sample_oos_acquisition",
+      "category": "hallucination_oos",
+      "question": "Who authorized the acquisition of an unrelated company?",
+      "expected_no_evidence": true
+    }
+  ]
+}

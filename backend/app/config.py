@@ -57,6 +57,25 @@ class Settings(BaseSettings):
     synthesis_mode: Literal["auto", "ollama", "heuristic"] = Field(default="auto")
     embedding_model: str = Field(default="nomic-embed-text")
     hybrid_retrieval_enabled: bool = Field(default=True)
+
+    # Phase 3.5 AI Gateway & Quota Settings
+    ai_default_provider: Literal["ollama", "openai_compatible", "heuristic"] = Field(default="ollama")
+    ai_fallback_providers_raw: str = Field(
+        default="ollama,openai_compatible,heuristic",
+        validation_alias="AI_FALLBACK_PROVIDERS",
+    )
+    ai_request_timeout_seconds: float = Field(default=60.0, ge=0.5, le=300.0)
+    ai_max_retries: int = Field(default=2, ge=0, le=6)
+    ai_retry_backoff_seconds: float = Field(default=0.25, ge=0.01, le=10.0)
+    ai_circuit_failure_threshold: int = Field(default=3, ge=1, le=20)
+    ai_circuit_recovery_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
+    ai_openai_compat_base_url: str = Field(default="", validation_alias="AI_OPENAI_COMPAT_BASE_URL")
+    ai_openai_compat_api_key: str = Field(default="", validation_alias="AI_OPENAI_COMPAT_API_KEY")
+    ai_openai_compat_model: str = Field(default="gpt-4o-mini", validation_alias="AI_OPENAI_COMPAT_MODEL")
+    ai_default_daily_request_limit: int = Field(default=1000, ge=1, le=1000000)
+    ai_default_daily_token_limit: int = Field(default=500000, ge=100, le=100000000)
+    ai_default_monthly_token_limit: int = Field(default=10000000, ge=1000, le=1000000000)
+
     worker_embedded_enabled: bool = Field(default=True)
     worker_concurrency: int = Field(default=2, ge=1, le=16)
     worker_poll_interval_seconds: float = Field(default=0.25, ge=0.05, le=10.0)
@@ -121,6 +140,11 @@ class Settings(BaseSettings):
         algs = [item.strip() for item in self.oidc_allowed_algs_raw.split(",") if item.strip()]
         return tuple(algs) or ("RS256", "ES256", "EdDSA")
 
+    @property
+    def ai_fallback_providers(self) -> list[str]:
+        providers = [item.strip().lower() for item in self.ai_fallback_providers_raw.split(",") if item.strip()]
+        return providers or ["ollama", "heuristic"]
+
     def public_summary(self) -> dict:
         with settings_lock:
             return {
@@ -135,6 +159,11 @@ class Settings(BaseSettings):
                 "ollama_timeout_seconds": self.ollama_timeout_seconds,
                 "extraction_mode": self.extraction_mode,
                 "synthesis_mode": self.synthesis_mode,
+                "ai_default_provider": self.ai_default_provider,
+                "ai_fallback_providers": self.ai_fallback_providers,
+                "openai_compat_configured": bool(
+                    self.ai_openai_compat_base_url.strip() or self.ai_openai_compat_api_key.strip()
+                ),
                 "log_level": self.log_level,
                 "log_format": self.log_format,
                 "readiness_probe_timeout_seconds": self.readiness_probe_timeout_seconds,

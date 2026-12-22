@@ -58,6 +58,7 @@ class QueryRequest(BaseModel):
     end_date: str | None = None
     source_types: list[str] = Field(default_factory=list)
     limit: int = Field(default=20, ge=1, le=50)
+    provider: str | None = Field(default=None, max_length=48)
 
 
 class RelationshipEvidence(BaseModel):
@@ -229,6 +230,7 @@ class SummarizeRequest(BaseModel):
     end_date: str | None = None
     as_of: str | None = None
     community_id: int | None = None
+    provider: str | None = Field(default=None, max_length=48)
 
 
 class SummarizeResponse(BaseModel):
@@ -362,3 +364,73 @@ class JobStatusDTO(BaseModel):
     created_at: str
     updated_at: str
     attempt_history: list[JobAttemptDTO] = Field(default_factory=list)
+
+
+class WorkspaceAIQuotaUpdateRequest(BaseModel):
+    daily_request_limit: int | None = Field(default=None, ge=1, le=1000000)
+    daily_token_limit: int | None = Field(default=None, ge=100, le=100000000)
+    monthly_token_limit: int | None = Field(default=None, ge=1000, le=1000000000)
+    allowed_providers: list[str] | None = None
+    default_provider: str | None = Field(default=None, max_length=48)
+    default_model: str | None = Field(default=None, max_length=128)
+    enforce_hard_limit: bool | None = None
+
+
+class EvaluationRunRequest(BaseModel):
+    dataset_name: str = Field(default="chronograph_core_forensics_v1", max_length=128)
+    retrieval_mode: Literal["hybrid", "graph", "vector"] = "hybrid"
+    synthesis_mode: Literal["auto", "ollama", "openai_compatible", "heuristic"] = "heuristic"
+    provider: str | None = Field(default=None, max_length=48)
+    model: str | None = Field(default=None, max_length=128)
+    use_active_graph: bool = False
+    async_mode: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class InvestigationCreateRequest(BaseModel):
+    title: str = Field(min_length=2, max_length=200)
+    description: str = Field(default="", max_length=4000)
+    question: str = Field(default="", max_length=1500)
+    severity: Literal["low", "medium", "high", "critical"] = "medium"
+    status: Literal["open", "in_review", "resolved", "archived"] = "open"
+    assigned_to_user_id: str | None = Field(default=None, max_length=64)
+    session_id: str | None = Field(default=None, max_length=64)
+    as_of: str | None = Field(default=None, max_length=40)
+    valid_at: str | None = Field(default=None, max_length=40)
+    tx_as_of: str | None = Field(default=None, max_length=40)
+    answer_snapshot: str = Field(default="", max_length=32000)
+    synthesis_mode: str = Field(default="", max_length=48)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
+    subgraph: dict[str, Any] = Field(default_factory=dict)
+    conflicts: list[dict[str, Any]] = Field(default_factory=list)
+    timeline_events: list[dict[str, Any]] = Field(default_factory=list)
+    auto_populate_from_query: bool = False
+
+
+class InvestigationUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=2, max_length=200)
+    description: str | None = Field(default=None, max_length=4000)
+    status: Literal["open", "in_review", "resolved", "archived"] | None = None
+    severity: Literal["low", "medium", "high", "critical"] | None = None
+    assigned_to_user_id: str | None = Field(default=None, max_length=64)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class InvestigationNoteCreateRequest(BaseModel):
+    note_type: Literal["finding", "hypothesis", "comment", "handoff"] = "finding"
+    body: str = Field(min_length=1, max_length=6000)
+    cited_source_ids: list[str] = Field(default_factory=list, max_length=50)
+
+
+class InvestigationQueryRequest(BaseModel):
+    question: str | None = Field(default=None, min_length=3, max_length=1500)
+    as_of: str | None = Field(default=None, max_length=40)
+    valid_at: str | None = Field(default=None, max_length=40)
+    tx_as_of: str | None = Field(default=None, max_length=40)
+    include_history: bool = False
+    retrieval_mode: Literal["hybrid", "graph", "vector"] = "hybrid"
+    provider: str | None = Field(default=None, max_length=48)
+    save_snapshot: bool = True

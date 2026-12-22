@@ -130,6 +130,7 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
             tenant_context=ctx,
             model_name=ws_cfg.get("ollama_model"),
             vector_store=services.vector_store,
+            ai_gateway=services.ai_gateway,
         )
         return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
@@ -182,6 +183,7 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
             tenant_context=ctx,
             model_name=ws_cfg.get("ollama_model"),
             vector_store=services.vector_store,
+            ai_gateway=services.ai_gateway,
         )
         return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
@@ -248,6 +250,7 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
             tenant_context=ctx,
             model_name=ws_cfg.get("ollama_model"),
             vector_store=services.vector_store,
+            ai_gateway=services.ai_gateway,
         )
         return IngestResponse(**{k: v for k, v in res.items() if k in IngestResponse.model_fields})
 
@@ -324,6 +327,7 @@ def create_ingestion_router(prefix: str = "/api") -> APIRouter:
                 author=request.author,
                 extraction_mode=mode,
                 model_name=ws_cfg.get("ollama_model"),
+                ai_gateway=services.ai_gateway,
                 graph_store=graph_store,
                 ollama_manager=ollama_manager,
                 vector_store=services.vector_store,

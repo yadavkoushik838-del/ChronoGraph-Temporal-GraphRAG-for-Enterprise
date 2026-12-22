@@ -83,10 +83,12 @@ class SemanticVectorEmbedder:
         dimensions: int = EMBEDDING_DIM,
         model_tag: str = LOCAL_EMBEDDING_MODEL,
         ollama_manager: Any | None = None,
+        ai_gateway: Any | None = None,
     ) -> None:
         self.dimensions = dimensions
         self.model_tag = model_tag
         self.ollama_manager = ollama_manager
+        self.ai_gateway = ai_gateway
 
     def embed_local(self, text: str, *, entities: list[str] | None = None) -> list[float]:
         vec = [0.0] * self.dimensions
@@ -131,14 +133,31 @@ class SemanticVectorEmbedder:
         *,
         prefer_ollama: bool = False,
         embedding_model: str | None = None,
+        provider: str | None = None,
     ) -> tuple[list[list[float]], str]:
-        if prefer_ollama and self.ollama_manager is not None and items:
-            fn = getattr(self.ollama_manager, "embed_texts", None)
-            if callable(fn):
-                vecs = fn([txt for txt, _ in items], model=embedding_model)
-                if vecs and all(len(v) == len(vecs[0]) and len(v) > 0 for v in vecs):
-                    tag = f"ollama:{(embedding_model or settings.embedding_model).strip()}"
-                    return [normalize_vector(v) for v in vecs], tag
+        if prefer_ollama and items:
+            if self.ai_gateway is not None:
+                from app.ai_gateway.models import GatewayEmbedRequest
+
+                gw_res = self.ai_gateway.embed_texts(
+                    GatewayEmbedRequest(
+                        texts=[txt for txt, _ in items],
+                        provider=provider,
+                        model=embedding_model,
+                    )
+                )
+                if gw_res and gw_res.embeddings and len(gw_res.embeddings) == len(items):
+                    vecs = gw_res.embeddings
+                    if all(len(v) == len(vecs[0]) and len(v) > 0 for v in vecs):
+                        tag = f"{gw_res.provider}:{gw_res.model}"
+                        return [normalize_vector(v) for v in vecs], tag
+            if self.ollama_manager is not None:
+                fn = getattr(self.ollama_manager, "embed_texts", None)
+                if callable(fn):
+                    vecs = fn([txt for txt, _ in items], model=embedding_model)
+                    if vecs and all(len(v) == len(vecs[0]) and len(v) > 0 for v in vecs):
+                        tag = f"ollama:{(embedding_model or settings.embedding_model).strip()}"
+                        return [normalize_vector(v) for v in vecs], tag
         return [self.embed_local(txt, entities=ents) for txt, ents in items], self.model_tag
 
 

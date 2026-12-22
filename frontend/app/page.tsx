@@ -3,8 +3,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   BarChart3,
+  Briefcase,
   Clock,
   FileText,
+  FlaskConical,
   LayoutDashboard,
   Menu,
   MessageSquare,
@@ -21,6 +23,8 @@ import { TimelineView } from "../components/TimelineView";
 import { SourcesView } from "../components/SourcesView";
 import { AnalyticsView } from "../components/AnalyticsView";
 import { SettingsView } from "../components/SettingsView";
+import { InvestigationsView } from "../components/InvestigationsView";
+import { EvaluationsAIView } from "../components/EvaluationsAIView";
 
 const NAV_ITEMS: Array<{
   id: NavSection;
@@ -41,6 +45,12 @@ const NAV_ITEMS: Array<{
     icon: <MessageSquare className="h-4 w-4" />,
   },
   {
+    id: "investigations",
+    label: "Investigations",
+    subtitle: "Saved cases & notes",
+    icon: <Briefcase className="h-4 w-4" />,
+  },
+  {
     id: "graph",
     label: "Knowledge Graph",
     subtitle: "Interactive entity graph",
@@ -57,6 +67,12 @@ const NAV_ITEMS: Array<{
     label: "Source Explorer",
     subtitle: "Slack, GitHub, Jira",
     icon: <FileText className="h-4 w-4" />,
+  },
+  {
+    id: "evaluations",
+    label: "AI & Evals",
+    subtitle: "Gateway, quotas & evals",
+    icon: <FlaskConical className="h-4 w-4" />,
   },
   {
     id: "analytics",
@@ -358,6 +374,21 @@ export default function Home() {
               initialScope={summarizeScopeTarget}
             />
           )}
+
+          {activeNav === "investigations" && (
+            <InvestigationsView
+              onOpenSource={(sourceId) => {
+                setSelectedSourceId(sourceId);
+                setActiveNav("sources");
+              }}
+              onOpenGraph={(hint) => {
+                setGraphSearchHint(hint || "");
+                setActiveNav("graph");
+              }}
+            />
+          )}
+
+          {activeNav === "evaluations" && <EvaluationsAIView />}
 
           {activeNav === "settings" && <SettingsView onStatusUpdated={refreshTelemetry} />}
         </main>

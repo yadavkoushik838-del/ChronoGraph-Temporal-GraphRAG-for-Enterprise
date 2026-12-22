@@ -43,6 +43,8 @@ def _categorize_synthesis_mode(mode_label: str) -> str:
     low = (mode_label or "").lower()
     if low.startswith("ollama"):
         return "ollama"
+    if "openai_compatible" in low:
+        return "openai_compatible"
     if "no_evidence" in low:
         return "no_evidence"
     return "heuristic_fallback"
@@ -364,6 +366,7 @@ def run_query(
     graph_store: GraphStore,
     conversations: ConversationStore,
     ollama_manager: OllamaClientManager,
+    ai_gateway: Any | None = None,
     metrics: MetricsRegistry | None = None,
     tenant_context: TenantContext | None = None,
     workspace_settings: Any | None = None,
@@ -411,6 +414,8 @@ def run_query(
                 mode=ws_synthesis_mode,
                 model_name=ws_ollama_model,
                 ollama_manager=ollama_manager,
+                ai_gateway=ai_gateway,
+                provider=request.provider,
                 conflicts=conflict_dicts,
             )
 
@@ -528,6 +533,7 @@ def stream_query(
     graph_store: GraphStore,
     conversations: ConversationStore,
     ollama_manager: OllamaClientManager,
+    ai_gateway: Any | None = None,
     metrics: MetricsRegistry | None = None,
     tenant_context: TenantContext | None = None,
     workspace_settings: Any | None = None,
@@ -564,6 +570,20 @@ def stream_query(
         followups = suggest_follow_up_questions(request.question, evidence_rows)
         cid = ctx.correlation_id if ctx else get_correlation_id()
 
+    usage_store = getattr(ai_gateway, "usage_store", None) if ai_gateway is not None else None
+    if (
+        evidence_rows
+        and usage_store is not None
+        and (ws_synthesis_mode or "auto").strip().lower() != "heuristic"
+    ):
+        est_prompt = max(64, len(request.question) // 4 + sum(len(str(r.get("text") or "")) // 4 for r in evidence_rows[:8]))
+        usage_store.check_quota(
+            operation="query_stream",
+            provider=(request.provider or settings.ai_default_provider or "ollama"),
+            estimated_tokens=est_prompt,
+            tenant_context=ctx,
+        )
+
     def event_generator():
         mode_label = "unknown"
         failed = False
@@ -593,6 +613,8 @@ def stream_query(
                 mode=ws_synthesis_mode,
                 model_name=ws_ollama_model,
                 ollama_manager=ollama_manager,
+                ai_gateway=ai_gateway,
+                provider=request.provider,
                 conflicts=conflict_dicts,
             ):
                 if chunk["type"] == "token":
@@ -669,3 +691,103 @@ def stream_query(
         media_type="text/event-stream",
         headers=headers,
     )
+
+
+def run_forensic_snapshot(
+    request: QueryRequest,
+    *,
+    graph_store: GraphStore,
+    ollama_manager: OllamaClientManager,
+    ai_gateway: Any | None = None,
+    metrics: MetricsRegistry | None = None,
+    tenant_context: TenantContext | None = None,
+    workspace_settings: Any | None = None,
+    vector_store: Any | None = None,
+) -> dict[str, Any]:
+    """Execute a stateless temporal GraphRAG query and build a complete investigation snapshot."""
+    started_perf = time.monotonic()
+    ctx = tenant_context or get_current_tenant_context()
+    enforce_default_workspace_data_plane(ctx, default_workspace_id=settings.default_workspace_id)
+    ws_cfg = workspace_settings if isinstance(workspace_settings, dict) else (
+        workspace_settings.get(tenant_context=ctx) if workspace_settings is not None else {}
+    )
+    ws_synthesis_mode = ws_cfg.get("synthesis_mode")
+    ws_ollama_model = ws_cfg.get("ollama_model")
+
+    mode_label = "unknown"
+    failed = False
+    evidence_count = 0
+    try:
+        with tenant_context_scope(ctx):
+            retrieval = retrieve_temporal_context(
+                request,
+                graph_store,
+                tenant_context=ctx,
+                vector_store=vector_store,
+            )
+            evidence_rows = retrieval["evidence"]
+            evidence_count = len(evidence_rows)
+            subgraph = retrieval["subgraph"]
+            query_plan = retrieval["query_plan"]
+            conflict_dicts = retrieval.get("conflicts") or []
+
+            synthesis = synthesize_answer(
+                question=request.question,
+                evidence=evidence_rows,
+                subgraph=subgraph,
+                conversation_history=[],
+                query_plan=query_plan,
+                mode=ws_synthesis_mode,
+                model_name=ws_ollama_model,
+                ollama_manager=ollama_manager,
+                ai_gateway=ai_gateway,
+                provider=request.provider,
+                conflicts=conflict_dicts,
+            )
+            mode_label = str(synthesis["synthesis_mode"])
+            citations = [c.model_dump() for c in build_citations(evidence_rows)]
+            timeline_events = [
+                {
+                    "source_id": row.get("source_id"),
+                    "source_type": row.get("source_type") or "document",
+                    "timestamp": row.get("timestamp") or row.get("valid_from") or "",
+                    "valid_from": row.get("valid_from") or row.get("timestamp"),
+                    "valid_to": row.get("valid_to"),
+                    "tx_from": row.get("tx_from"),
+                    "tx_to": row.get("tx_to"),
+                    "author": row.get("author"),
+                    "summary": str(row.get("text") or "")[:240],
+                    "entities": list(row.get("entities") or [])[:8],
+                }
+                for row in evidence_rows
+            ]
+            return {
+                "question": request.question,
+                "answer": synthesis["answer"],
+                "sections": synthesis.get("sections") or {},
+                "synthesis_mode": mode_label,
+                "llm_available": bool(synthesis.get("llm_available")),
+                "citations": citations,
+                "evidence": evidence_rows,
+                "subgraph": subgraph,
+                "conflicts": conflict_dicts,
+                "timeline_events": timeline_events,
+                "query_plan": query_plan.model_dump(),
+                "correlation_id": ctx.correlation_id if ctx else get_correlation_id(),
+            }
+    except Exception:
+        failed = True
+        raise
+    finally:
+        if metrics is not None:
+            metrics.record_query(
+                mode="investigation_snapshot",
+                synthesis_category=_categorize_synthesis_mode(mode_label),
+                duration_seconds=time.monotonic() - started_perf,
+                failed=failed,
+            )
+        logger.debug(
+            "Investigation forensic snapshot evidence=%d synthesis=%s",
+            evidence_count,
+            mode_label,
+        )

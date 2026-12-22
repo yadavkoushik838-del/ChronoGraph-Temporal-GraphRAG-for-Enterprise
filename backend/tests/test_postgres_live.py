@@ -170,9 +170,9 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
         assert get_current_revision(pg_url) == "0003_security_persistence"
 
         upgrade_database(pg_url, "head")
-        assert get_current_revision(pg_url) == "0004_phase34_hybrid_workers"
+        assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
 
-        # Inspect new PostgreSQL constraints, indexes, and Phase 3.4 worker/embedding tables
+        # Inspect new PostgreSQL constraints, indexes, and Phase 3.4/3.5 tables
         store = IdentityStore(tmpdir, database_url=pg_url, app_env="production")
         try:
             insp = inspect(store.engine)
@@ -180,6 +180,11 @@ def test_postgres_alembic_0001_to_0003_populated_upgrade_downgrade() -> None:
             assert insp.has_table("background_jobs")
             assert insp.has_table("background_job_attempts")
             assert insp.has_table("source_embeddings")
+            assert insp.has_table("ai_usage_events")
+            assert insp.has_table("workspace_ai_quotas")
+            assert insp.has_table("investigations")
+            assert insp.has_table("investigation_notes")
+            assert insp.has_table("evaluation_runs")
             pk_cols = insp.get_pk_constraint("conversations")["constrained_columns"]
             assert pk_cols == ["org_id", "workspace_id", "session_id"]
             uq_names = {u["name"] for u in insp.get_unique_constraints("conversation_messages")}
@@ -626,4 +631,134 @@ def test_postgres_phase34_worker_skip_locked_dlq_and_embeddings() -> None:
         pg_eng.dispose()
 
     upgrade_database(pg_url, "head")
+    assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
+
+
+def test_postgres_phase35_ai_eval_investigations_and_0005_downgrade() -> None:
+    from app.ai_gateway import AIUsageMeterStore, QuotaExceededError
+    from app.evaluation import EvaluationStore
+    from app.investigations import InvestigationConflictError, InvestigationWorkspaceStore
+
+    pg_url = _pg_url()
+    _reset_db(pg_url)
+    upgrade_database(pg_url, "0004_phase34_hybrid_workers")
     assert get_current_revision(pg_url) == "0004_phase34_hybrid_workers"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        istore = IdentityStore(tmpdir, database_url=pg_url, app_env="production")
+        try:
+            org = istore.create_organization(slug="pg-p35-org", name="PG P35 Org")
+            ws_a = istore.create_workspace(org_id=org["org_id"], slug="pg-p35-a", name="PG P35 A")
+            ws_b = istore.create_workspace(org_id=org["org_id"], slug="pg-p35-b", name="PG P35 B")
+            istore.close()
+        finally:
+            istore.close()
+
+        upgrade_database(pg_url, "0005_phase35_gateway_evals_investigations")
+        assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
+
+        istore2 = IdentityStore(tmpdir, database_url=pg_url, app_env="production")
+        try:
+            ctx_a = RBACService.build_tenant_context(
+                org_id=org["org_id"],
+                workspace_id=ws_a["workspace_id"],
+                principal_id="pg-analyst-a",
+                principal_type="user",
+                org_role=ROLE_ORG_OWNER,
+                ws_role=ROLE_ANALYST,
+            )
+            ctx_b = RBACService.build_tenant_context(
+                org_id=org["org_id"],
+                workspace_id=ws_b["workspace_id"],
+                principal_id="pg-analyst-b",
+                principal_type="user",
+                org_role=ROLE_ORG_MEMBER,
+                ws_role=ROLE_ANALYST,
+            )
+            usage = AIUsageMeterStore(engine=istore2.engine, app_env="production")
+            eval_store = EvaluationStore(engine=istore2.engine, app_env="production")
+            inv_store = InvestigationWorkspaceStore(engine=istore2.engine, app_env="production")
+
+            # Quota & usage partitioning
+            usage.update_quota(daily_token_limit=500, enforce_hard_limit=True, tenant_context=ctx_a)
+            usage.record_usage(
+                operation="query",
+                provider="ollama",
+                model="llama3.2:3b",
+                status="success",
+                prompt_tokens=200,
+                completion_tokens=150,
+                latency_ms=42.0,
+                tenant_context=ctx_a,
+            )
+            with pytest.raises(QuotaExceededError):
+                usage.check_quota(operation="query", provider="ollama", estimated_tokens=250, tenant_context=ctx_a)
+            assert usage.get_usage_summary(tenant_context=ctx_b)["today"]["requests"] == 0
+
+            # Investigations CRUD + optimistic lock + cross-tenant isolation
+            inv = inv_store.create_investigation(
+                title="PG Migration Review",
+                question="Why migrate AWS to GCP?",
+                answer_snapshot="Lower egress costs [slack-001]",
+                tenant_context=ctx_a,
+            )
+            assert inv["version"] == 1
+            assert inv_store.get_investigation(inv["investigation_id"], tenant_context=ctx_b) is None
+            note = inv_store.add_note(
+                inv["investigation_id"],
+                note_type="finding",
+                body="Confirmed NAT Gateway egress spike.",
+                cited_source_ids=["slack-001"],
+                tenant_context=ctx_a,
+            )
+            assert note is not None and note["cited_source_ids"] == ["slack-001"]
+            upd = inv_store.update_investigation(
+                inv["investigation_id"],
+                status="in_review",
+                expected_version=1,
+                tenant_context=ctx_a,
+            )
+            assert upd is not None and upd["version"] == 2
+            with pytest.raises(InvestigationConflictError):
+                inv_store.update_investigation(
+                    inv["investigation_id"],
+                    status="resolved",
+                    expected_version=1,
+                    tenant_context=ctx_a,
+                )
+
+            # Evaluation persistence partitioning
+            saved_eval = eval_store.save_run(
+                {
+                    "eval_run_id": "eval-pg-test-1",
+                    "dataset_name": "chronograph_core_forensics_v1",
+                    "dataset_version": "1.0.0",
+                    "retrieval_mode": "hybrid",
+                    "synthesis_mode": "heuristic",
+                    "case_count": 12,
+                    "passed_count": 12,
+                    "metrics": {"pass_rate": 1.0},
+                    "results": [{"case_id": "c1", "passed": True}],
+                },
+                tenant_context=ctx_a,
+            )
+            assert saved_eval["eval_run_id"] == "eval-pg-test-1"
+            assert eval_store.get_run("eval-pg-test-1", tenant_context=ctx_b) is None
+        finally:
+            istore2.close()
+
+    downgrade_database(pg_url, "0004_phase34_hybrid_workers")
+    assert get_current_revision(pg_url) == "0004_phase34_hybrid_workers"
+    eng_after = create_engine(pg_url)
+    try:
+        tbls_after = set(inspect(eng_after).get_table_names())
+        assert "investigations" not in tbls_after
+        assert "ai_usage_events" not in tbls_after
+        with eng_after.connect() as conn:
+            cnt = conn.execute(text("SELECT count(*) FROM organizations WHERE slug = 'pg-p35-org'")).scalar()
+            assert cnt == 1
+    finally:
+        eng_after.dispose()
+
+    upgrade_database(pg_url, "head")
+    assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"

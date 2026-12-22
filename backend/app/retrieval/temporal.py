@@ -239,6 +239,25 @@ def _build_filtered_subgraph(
         return [], dict(_EMPTY_SUBGRAPH)
 
     kept_sids = {r.get("source_id") for r in filtered_evidence if r.get("source_id")}
+    eff_valid_bounds = [dt for dt in (end_dt, valid_at_dt) if dt is not None]
+    eff_valid_cutoff = min(eff_valid_bounds) if eff_valid_bounds else None
+    snapshot_evidence: list[dict[str, Any]] = []
+    for row in filtered_evidence:
+        updated = dict(row)
+        tx_to_dt = try_parse_utc_datetime(updated.get("tx_to")) if updated.get("tx_to") else None
+        if tx_as_of_dt is not None and tx_to_dt is not None and tx_to_dt > tx_as_of_dt:
+            updated["tx_to"] = None
+            updated["superseded"] = False
+            updated["superseded_by"] = None
+        valid_to_dt = try_parse_utc_datetime(updated.get("valid_to")) if updated.get("valid_to") else None
+        if eff_valid_cutoff is not None and valid_to_dt is not None and valid_to_dt > eff_valid_cutoff:
+            updated["valid_to"] = None
+        sup_by = updated.get("superseded_by")
+        if sup_by and sup_by not in kept_sids and (tx_as_of_dt is not None or eff_valid_cutoff is not None):
+            updated["superseded"] = False
+            updated["superseded_by"] = None
+        snapshot_evidence.append(updated)
+    filtered_evidence = snapshot_evidence
     raw_edges = subgraph.get("edges") or []
     kept_edges: list[dict[str, Any]] = []
     dropped_edges: list[dict[str, Any]] = []

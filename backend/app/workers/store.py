@@ -26,7 +26,7 @@ from app.db.schema import build_control_plane_metadata
 from app.observability import get_correlation_id, redact_secrets
 
 VALID_JOB_TYPES = frozenset(
-    {"ingest_records", "connector_sync", "reindex_embeddings", "bitemporal_correction"}
+    {"ingest_records", "connector_sync", "reindex_embeddings", "bitemporal_correction", "run_evaluation"}
 )
 
 

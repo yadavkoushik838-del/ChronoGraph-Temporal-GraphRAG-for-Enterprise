@@ -1,0 +1,193 @@
+{
+  "dataset_name": "chronograph_core_forensics_v1",
+  "dataset_version": "1.0.0",
+  "description": "Self-contained reproducible benchmark covering causal migration forensics, before/after decisions, as_of cutoffs, bitemporal corrections, hybrid semantic paraphrase recall, and out-of-scope hallucination traps.",
+  "use_sample_records": false,
+  "records": [
+    {
+      "id": "eval-slack-001",
+      "source_type": "slack",
+      "source_name": "Slack (#platform-ops)",
+      "original_ref": "#platform-ops/eval-slack-001",
+      "timestamp": "2023-02-10T10:00:00Z",
+      "author": "Alice",
+      "team": "Platform",
+      "text": "Alice raised concern about AWS NAT Gateway egress billing spikes exceeding budget by 45%."
+    },
+    {
+      "id": "eval-slack-002",
+      "source_type": "slack",
+      "source_name": "Slack (#architecture)",
+      "original_ref": "#architecture/eval-slack-002",
+      "timestamp": "2023-03-04T09:30:00Z",
+      "author": "Bob",
+      "team": "Architecture",
+      "text": "Bob proposed evaluating GCP and GKE migration to reduce AWS egress costs."
+    },
+    {
+      "id": "eval-slack-003",
+      "source_type": "slack",
+      "source_name": "Slack (#security)",
+      "original_ref": "#security/eval-slack-003",
+      "timestamp": "2023-04-02T14:00:00Z",
+      "valid_from": "2023-04-02T14:00:00Z",
+      "author": "Carol",
+      "team": "Security",
+      "text": "Carol raised concern about GCP IAM parity and KMS key rotation before migration cutover."
+    },
+    {
+      "id": "eval-jira-001",
+      "source_type": "jira",
+      "source_name": "Jira (ARCH-101)",
+      "original_ref": "ARCH-101",
+      "timestamp": "2023-05-15T16:00:00Z",
+      "author": "Elena",
+      "team": "Leadership",
+      "text": "Architecture review board decided and approved migrating from AWS to GCP using GKE and Cloud SQL."
+    },
+    {
+      "id": "eval-gh-001",
+      "source_type": "github",
+      "source_name": "GitHub (acme/infra#42)",
+      "original_ref": "https://github.com/acme/infra/pull/42",
+      "timestamp": "2023-07-10T11:20:00Z",
+      "author": "David",
+      "team": "Infrastructure",
+      "text": "David implemented Terraform GKE cluster modules and Cloud SQL migration scripts after the GCP decision."
+    },
+    {
+      "id": "eval-gh-002",
+      "source_type": "github",
+      "source_name": "GitHub (acme/infra#58)",
+      "original_ref": "https://github.com/acme/infra/pull/58",
+      "timestamp": "2023-08-22T15:45:00Z",
+      "author": "Carol",
+      "team": "Security",
+      "text": "Carol resolved KMS rotation parity checks and finalized GCP IAM workload identity policies."
+    },
+    {
+      "id": "eval-jira-002",
+      "source_type": "jira",
+      "source_name": "Jira (PLAT-220)",
+      "original_ref": "PLAT-220",
+      "timestamp": "2023-09-18T12:00:00Z",
+      "author": "Alice",
+      "team": "Platform",
+      "text": "Platform team completed GCP production cutover with 38% lower network egress spend."
+    }
+  ],
+  "corrections": [
+    {
+      "capture_tx_before": true,
+      "target_source_id": "eval-slack-003",
+      "correction_source_id": "eval-slack-003-v2",
+      "correction_type": "amendment",
+      "timestamp": "2023-04-02T14:00:00Z",
+      "valid_from": "2023-04-02T14:00:00Z",
+      "reason": "Clarified KMS audit scope",
+      "author": "Carol",
+      "text": "Amendment: Carol verified GCP IAM workload identity passed SOC2 and KMS audit checks."
+    }
+  ],
+  "cases": [
+    {
+      "case_id": "causal_aws_to_gcp",
+      "category": "causal_why",
+      "question": "Why did the company migrate from AWS to GCP?",
+      "expected_source_ids": ["eval-slack-001", "eval-slack-002", "eval-jira-001"],
+      "required_answer_terms": ["aws", "gcp"],
+      "min_recall": 0.66
+    },
+    {
+      "case_id": "who_proposed_gcp",
+      "category": "attribution",
+      "question": "Who proposed evaluating GCP migration?",
+      "expected_source_ids": ["eval-slack-002"],
+      "required_answer_terms": ["bob", "gcp"],
+      "min_recall": 1.0
+    },
+    {
+      "case_id": "security_concerns_raised",
+      "category": "concerns",
+      "question": "What KMS audit concerns or checks were raised for GCP?",
+      "expected_source_ids": ["eval-slack-003-v2", "eval-gh-002"],
+      "forbidden_source_ids": ["eval-slack-003"],
+      "required_answer_terms": ["kms", "gcp"],
+      "min_recall": 0.5
+    },
+    {
+      "case_id": "before_decision_window",
+      "category": "temporal_before",
+      "question": "What happened before the GCP migration decision?",
+      "expected_source_ids": ["eval-slack-001", "eval-slack-002"],
+      "forbidden_source_ids": ["eval-gh-001", "eval-gh-002", "eval-jira-002"],
+      "expected_temporal_focus": "before",
+      "min_recall": 0.5
+    },
+    {
+      "case_id": "after_decision_window",
+      "category": "temporal_after",
+      "question": "What happened after the GCP migration decision?",
+      "expected_source_ids": ["eval-gh-001", "eval-gh-002", "eval-jira-002"],
+      "forbidden_source_ids": ["eval-slack-001", "eval-slack-002"],
+      "expected_temporal_focus": "after",
+      "min_recall": 0.66
+    },
+    {
+      "case_id": "as_of_cutoff_may_2023",
+      "category": "point_in_time_as_of",
+      "question": "What happened with GCP migration?",
+      "as_of": "2023-05-01",
+      "expected_source_ids": ["eval-slack-002"],
+      "forbidden_source_ids": ["eval-jira-001", "eval-gh-001", "eval-gh-002", "eval-jira-002"],
+      "expected_temporal_focus": "point_in_time",
+      "min_recall": 1.0
+    },
+    {
+      "case_id": "semantic_paraphrase_cost_cutover",
+      "category": "hybrid_semantic",
+      "question": "network egress spend budget switch to GKE",
+      "expected_source_ids": ["eval-slack-001", "eval-slack-002", "eval-gh-001", "eval-jira-002"],
+      "min_recall": 0.5
+    },
+    {
+      "case_id": "bitemporal_tx_before_amendment",
+      "category": "bitemporal_tx_as_of",
+      "question": "What KMS parity concerns were raised on GCP?",
+      "use_tx_before_corrections": true,
+      "expected_source_ids": ["eval-slack-003"],
+      "forbidden_source_ids": ["eval-slack-003-v2"],
+      "min_recall": 1.0
+    },
+    {
+      "case_id": "bitemporal_history_conflict",
+      "category": "bitemporal_conflicts",
+      "question": "What KMS parity concerns or SOC2 checks happened on GCP?",
+      "include_history": true,
+      "expected_source_ids": ["eval-slack-003", "eval-slack-003-v2"],
+      "expected_min_conflicts": 1,
+      "min_recall": 1.0
+    },
+    {
+      "case_id": "oos_quantum_computing_trap",
+      "category": "hallucination_oos",
+      "question": "Who approved the 2025 quantum computing budget?",
+      "expected_no_evidence": true,
+      "forbidden_answer_terms": ["alice", "bob", "gcp"]
+    },
+    {
+      "case_id": "oos_fintech_acquisition_trap",
+      "category": "hallucination_oos",
+      "question": "Who authorized the acquisition of a fintech startup?",
+      "expected_no_evidence": true,
+      "forbidden_answer_terms": ["alice", "bob", "gcp"]
+    },
+    {
+      "case_id": "point_in_time_before_existence",
+      "category": "temporal_empty_cutoff",
+      "question": "Why did the company migrate from AWS to GCP?",
+      "as_of": "2022-01-01",
+      "expected_no_evidence": true
+    }
+  ]
+}

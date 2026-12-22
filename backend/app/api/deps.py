@@ -5,6 +5,7 @@ from typing import Any, Callable, Coroutine
 import anyio
 from fastapi import Depends, HTTPException, Request
 
+from app.ai_gateway import AIGateway, AIUsageMeterStore
 from app.auth import (
     LEGACY_API_KEY_PERMISSIONS,
     PERM_ORG_MEMBER_MANAGE_NON_OWNER,
@@ -24,8 +25,10 @@ from app.auth import (
 from app.config import settings
 from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
+from app.evaluation import EvaluationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
+from app.investigations import InvestigationWorkspaceStore
 from app.observability import MetricsRegistry, get_correlation_id
 from app.retrieval.embeddings import VectorIndexStore
 from app.security import ResolvedPrincipal, authenticate_request, is_production_env
@@ -104,6 +107,34 @@ def get_job_store(
 ) -> BackgroundJobStore:
     assert services.job_store is not None
     return services.job_store
+
+
+def get_ai_usage_store(
+    services: ServiceContainer = Depends(get_services),
+) -> AIUsageMeterStore:
+    assert services.ai_usage_store is not None
+    return services.ai_usage_store
+
+
+def get_ai_gateway(
+    services: ServiceContainer = Depends(get_services),
+) -> AIGateway:
+    assert services.ai_gateway is not None
+    return services.ai_gateway
+
+
+def get_evaluation_store(
+    services: ServiceContainer = Depends(get_services),
+) -> EvaluationStore:
+    assert services.evaluation_store is not None
+    return services.evaluation_store
+
+
+def get_investigation_store(
+    services: ServiceContainer = Depends(get_services),
+) -> InvestigationWorkspaceStore:
+    assert services.investigation_store is not None
+    return services.investigation_store
 
 
 def _ensure_production_auth_configured(request: Request) -> ServiceContainer:

@@ -20,6 +20,7 @@ def summarize_graph_scope(
     ollama_manager: OllamaClientManager | None = None,
     tenant_context: TenantContext | None = None,
     workspace_settings: Any | None = None,
+    ai_gateway: Any | None = None,
 ) -> SummarizeResponse:
     """Summarize a person, technology, project, period, or connected community with citations."""
     ctx = tenant_context or get_current_tenant_context()
@@ -32,6 +33,7 @@ def summarize_graph_scope(
             ollama_manager=ollama_manager,
             synthesis_mode=ws_cfg.get("synthesis_mode"),
             model_name=ws_cfg.get("ollama_model"),
+            ai_gateway=ai_gateway,
         )
 
 
@@ -41,6 +43,7 @@ def _summarize_graph_scope_impl(
     ollama_manager: OllamaClientManager | None = None,
     synthesis_mode: str | None = None,
     model_name: str | None = None,
+    ai_gateway: Any | None = None,
 ) -> SummarizeResponse:
     ctx = get_current_tenant_context()
     norm_start = normalize_bound_timestamp(req.start_date, end_of_day=False)
@@ -145,6 +148,8 @@ def _summarize_graph_scope_impl(
         model_name=model_name,
         ollama_manager=ollama_manager,
         conflicts=conflicts,
+        ai_gateway=ai_gateway,
+        provider=getattr(req, "provider", None),
     )
 
     milestones = [

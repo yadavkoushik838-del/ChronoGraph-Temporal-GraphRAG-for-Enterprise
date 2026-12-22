@@ -282,6 +282,7 @@ class ConnectorManager:
         limit: int = 100,
         extraction_mode: str | None = None,
         model_name: str | None = None,
+        ai_gateway: Any | None = None,
         metrics: MetricsRegistry | None = None,
         tenant_context: TenantContext | None = None,
     ) -> dict[str, Any]:
@@ -396,6 +397,7 @@ class ConnectorManager:
                 dataset_name=f"connector_{provider_key}",
                 extraction_mode=extraction_mode,
                 model_name=model_name,
+                ai_gateway=ai_gateway,
                 allow_content_updates=True,
                 metrics=metrics,
                 tenant_context=ctx,

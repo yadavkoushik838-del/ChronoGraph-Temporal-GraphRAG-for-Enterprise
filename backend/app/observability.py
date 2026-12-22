@@ -63,8 +63,14 @@ _SAFE_CONFIG_FLAGS = frozenset(
         "slack_configured",
         "github_configured",
         "jira_configured",
+        "openai_compat_configured",
         "token_count",
         "tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "daily_token_limit",
+        "monthly_token_limit",
     }
 )
 
@@ -501,6 +507,32 @@ class MetricsRegistry:
                 "outcome": _sanitize_label(outcome),
             },
         )
+
+    def record_ai_call(
+        self,
+        *,
+        operation: str,
+        provider: str,
+        outcome: str,
+        duration_seconds: float,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        fallback_used: bool = False,
+        quota_exceeded: bool = False,
+    ) -> None:
+        op = _sanitize_label(operation, default="chat")
+        prov = _sanitize_label(provider, default="unknown")
+        out = _sanitize_label(outcome, default="success")
+        self._inc("chronograph_ai_requests_total", {"operation": op, "provider": prov, "outcome": out})
+        self._observe("chronograph_ai_latency_seconds", {"operation": op, "provider": prov}, duration_seconds)
+        if prompt_tokens > 0:
+            self._inc("chronograph_ai_tokens_total", {"kind": "prompt", "provider": prov}, prompt_tokens)
+        if completion_tokens > 0:
+            self._inc("chronograph_ai_tokens_total", {"kind": "completion", "provider": prov}, completion_tokens)
+        if fallback_used:
+            self._inc("chronograph_ai_fallbacks_total", {"operation": op, "provider": prov})
+        if quota_exceeded:
+            self._inc("chronograph_ai_quota_rejections_total", {"operation": op})
 
     def snapshot(self, gauges: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:

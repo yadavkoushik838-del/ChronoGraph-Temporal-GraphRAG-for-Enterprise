@@ -363,6 +363,7 @@ def create_workspace_admin_router(prefix: str = "/api") -> APIRouter:
                 limit=req.limit,
                 extraction_mode=mode,
                 model_name=ws_cfg.get("ollama_model"),
+                ai_gateway=services.ai_gateway,
                 metrics=metrics,
                 tenant_context=ctx,
             )

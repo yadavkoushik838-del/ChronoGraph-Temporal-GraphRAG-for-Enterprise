@@ -8,6 +8,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Any, Iterator
 
+from app.ai_gateway import QuotaExceededError
 from app.config import settings
 from app.auth import (
     ROLE_WS_ADMIN,
@@ -159,6 +160,7 @@ def persist_normalized_records(
     *,
     graph_store: Any,
     ollama_manager: OllamaClientManager | None = None,
+    ai_gateway: Any | None = None,
     run_id: str,
     dataset_name: str,
     records_received: int,
@@ -276,7 +278,18 @@ def persist_normalized_records(
                         mode=extraction_mode,
                         ollama_manager=ollama_manager,
                         model_name=model_name,
+                        ai_gateway=ai_gateway,
                     )
+                except QuotaExceededError as q_exc:
+                    _mark_failed(
+                        graph_store,
+                        record_dict,
+                        run_id=run_id,
+                        dataset_name=dataset_name,
+                        error=f"quota_exceeded: {redact_secrets(str(q_exc))}",
+                        tenant_context=ctx,
+                    )
+                    raise
                 except Exception as exc:
                     msg = f"extraction_error: {redact_secrets(str(exc))}"
                     _mark_failed(
@@ -449,6 +462,7 @@ def ingest_records_batch(
     *,
     graph_store: Any,
     ollama_manager: OllamaClientManager | None = None,
+    ai_gateway: Any | None = None,
     dataset_name: str = "custom_batch",
     extraction_mode: str | None = None,
     allow_overwrite: bool = False,
@@ -518,6 +532,7 @@ def ingest_records_batch(
             tenant_context=ctx,
             model_name=model_name,
             vector_store=vector_store,
+            ai_gateway=ai_gateway,
         )
 
         combined_errors = [e.model_dump() for e in batch.errors] + persisted["processing_errors"]
@@ -730,6 +745,7 @@ def execute_bitemporal_correction(
     author: str | None = None,
     extraction_mode: str | None = None,
     model_name: str | None = None,
+    ai_gateway: Any | None = None,
     graph_store: Any,
     ollama_manager: OllamaClientManager | None = None,
     vector_store: Any | None = None,
@@ -778,6 +794,7 @@ def execute_bitemporal_correction(
             mode=extraction_mode,
             ollama_manager=ollama_manager,
             model_name=model_name,
+            ai_gateway=ai_gateway,
         )
         res = graph_store.apply_bitemporal_correction(
             target_source_id=target_source_id,

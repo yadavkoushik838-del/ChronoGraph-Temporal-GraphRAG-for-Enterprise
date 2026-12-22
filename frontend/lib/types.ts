@@ -1,9 +1,11 @@
 export type NavSection =
   | "dashboard"
   | "chat"
+  | "investigations"
   | "graph"
   | "timeline"
   | "sources"
+  | "evaluations"
   | "analytics"
   | "settings";
 
@@ -369,4 +371,239 @@ export interface ConnectorSyncResponse {
   demo_mode: boolean;
   warnings: string[];
   errors: Array<{ index?: number; record_id?: string | null; reason: string }>;
+}
+
+export type InvestigationStatus = "open" | "in_review" | "resolved" | "archived";
+export type InvestigationSeverity = "low" | "medium" | "high" | "critical";
+export type InvestigationNoteType = "finding" | "hypothesis" | "comment" | "handoff";
+
+export interface InvestigationNoteDTO {
+  note_id: string;
+  investigation_id: string;
+  org_id: string;
+  workspace_id: string;
+  author_user_id?: string | null;
+  author_type: string;
+  note_type: InvestigationNoteType;
+  body: string;
+  cited_source_ids: string[];
+  created_at: string;
+}
+
+export interface InvestigationSummaryDTO {
+  investigation_id: string;
+  org_id: string;
+  workspace_id: string;
+  title: string;
+  description: string;
+  question: string;
+  status: InvestigationStatus;
+  severity: InvestigationSeverity;
+  owner_user_id?: string | null;
+  assigned_to_user_id?: string | null;
+  session_id?: string | null;
+  as_of?: string | null;
+  valid_at?: string | null;
+  tx_as_of?: string | null;
+  synthesis_mode: string;
+  tags: string[];
+  citation_count: number;
+  evidence_count: number;
+  conflict_count: number;
+  note_count: number;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InvestigationConflictDTO {
+  topic?: string;
+  kind?: string;
+  earlier_source_id?: string;
+  earlier_claim?: string;
+  later_source_id?: string;
+  later_claim?: string;
+  resolution?: string;
+}
+
+export interface InvestigationDetailDTO extends InvestigationSummaryDTO {
+  answer_snapshot: string;
+  citations: CitationDetail[];
+  evidence: EvidenceRecord[];
+  subgraph: SubgraphDTO;
+  conflicts: InvestigationConflictDTO[];
+  timeline_events: Array<{
+    source_id?: string;
+    source_type?: string;
+    timestamp?: string;
+    valid_from?: string;
+    valid_to?: string | null;
+    tx_from?: string | null;
+    tx_to?: string | null;
+    author?: string | null;
+    summary?: string;
+    entities?: string[];
+  }>;
+  notes: InvestigationNoteDTO[];
+}
+
+export interface AIQuotaDTO {
+  org_id: string;
+  workspace_id: string;
+  daily_request_limit: number;
+  daily_token_limit: number;
+  monthly_token_limit: number;
+  allowed_providers: string[];
+  default_provider: string;
+  default_model?: string | null;
+  enforce_hard_limit: boolean;
+  updated_by_user_id?: string | null;
+  updated_at?: string | null;
+}
+
+export interface AIUsageSummaryDTO {
+  org_id: string;
+  workspace_id: string;
+  today: {
+    requests: number;
+    tokens: number;
+    request_limit: number;
+    token_limit: number;
+    remaining_requests: number;
+    remaining_tokens: number;
+  };
+  month: {
+    tokens: number;
+    token_limit: number;
+    remaining_tokens: number;
+  };
+  totals: {
+    sampled_events: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+    avg_latency_ms: number;
+    fallbacks: number;
+    estimated_cost_usd: number;
+    by_status: Record<string, number>;
+    by_provider: Record<string, { requests: number; tokens: number; fallbacks: number; errors: number; avg_latency_ms: number }>;
+  };
+  quota?: AIQuotaDTO;
+  recent_events?: AIUsageEventDTO[];
+}
+
+export interface AIUsageEventDTO {
+  event_id: string;
+  operation: string;
+  provider: string;
+  model: string;
+  status: string;
+  fallback_used: boolean;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+  estimated_cost_usd: number;
+  error_type?: string | null;
+  created_at: string;
+}
+
+export interface AIGatewayStatusDTO {
+  default_provider: string;
+  fallback_chain: string[];
+  timeout_seconds: number;
+  max_retries: number;
+  org_id: string;
+  workspace_id: string;
+  providers: Record<
+    string,
+    {
+      provider: string;
+      available: boolean;
+      configured: boolean;
+      ready: boolean;
+      model?: string | null;
+      base_url?: string;
+      error?: string | null;
+    }
+  >;
+  circuit_breakers: Record<
+    string,
+    {
+      state: "closed" | "open" | "half_open";
+      failure_count: number;
+      failure_threshold: number;
+      recovery_timeout_seconds: number;
+      last_error?: string | null;
+    }
+  >;
+  quota: AIQuotaDTO;
+  usage: AIUsageSummaryDTO;
+}
+
+export interface EvaluationDatasetCatalogItem {
+  dataset_name: string;
+  dataset_version: string;
+  description: string;
+  case_count: number;
+  record_count: number;
+  uses_sample_corpus: boolean;
+}
+
+export interface EvaluationAggregateMetrics {
+  case_count: number;
+  passed_count: number;
+  pass_rate: number;
+  mean_precision: number;
+  mean_recall: number;
+  mean_mrr: number;
+  temporal_accuracy: number;
+  citation_precision: number;
+  mean_faithfulness: number;
+  hallucination_resistance: number;
+  mean_latency_ms: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+}
+
+export interface EvaluationCaseResult {
+  case_id: string;
+  category: string;
+  question: string;
+  passed: boolean;
+  expected_no_evidence: boolean;
+  expected_source_ids: string[];
+  retrieved_source_ids: string[];
+  forbidden_leaks: string[];
+  precision: number;
+  recall: number;
+  mrr: number;
+  temporal_correct: boolean;
+  chronological_ordered: boolean;
+  temporal_focus_actual: string;
+  citation_precision: number;
+  dangling_citations: string[];
+  faithfulness: number;
+  hallucination_resistant: boolean;
+  conflicts_detected: number;
+  synthesis_mode: string;
+  total_ms: number;
+}
+
+export interface EvaluationRunDTO {
+  eval_run_id: string;
+  org_id?: string;
+  workspace_id?: string;
+  dataset_name: string;
+  dataset_version: string;
+  retrieval_mode: string;
+  synthesis_mode: string;
+  provider?: string | null;
+  model?: string | null;
+  case_count: number;
+  passed_count: number;
+  metrics: EvaluationAggregateMetrics;
+  results?: EvaluationCaseResult[];
+  duration_ms: number;
+  created_at: string;
 }

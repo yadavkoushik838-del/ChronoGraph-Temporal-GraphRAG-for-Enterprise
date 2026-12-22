@@ -308,8 +308,10 @@ def synthesize_answer(
     model_name: str | None = None,
     ollama_manager: OllamaClientManager | None = None,
     conflicts: list[dict[str, Any]] | None = None,
+    ai_gateway: Any | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
-    """Generate a citation-verified historical explanation using Ollama or deterministic fallback."""
+    """Generate a citation-verified historical explanation using AIGateway/Ollama or deterministic fallback."""
     if not evidence:
         answer = _deterministic_synthesis(question, [], subgraph)
         return {
@@ -325,16 +327,14 @@ def synthesize_answer(
     valid_ids = {item["source_id"] for item in evidence}
     citations = build_citations(evidence)
 
-    if selected_mode in {"auto", "ollama"}:
-        try:
-            from llama_index.core.llms import ChatMessage
+    if selected_mode in {"auto", "ollama", "openai_compatible"}:
+        if ai_gateway is not None:
+            from app.ai_gateway.models import (
+                GatewayChatMessage,
+                GatewayChatRequest,
+                QuotaExceededError,
+            )
 
-            manager = ollama_manager or OllamaClientManager()
-            available, active_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
-            if not available or not active_model:
-                raise RuntimeError(error or "Ollama unavailable")
-
-            llm = manager.get_llama_index_llm(model_name=active_model, json_mode=False)
             prompt = _format_evidence_prompt(
                 question=question,
                 evidence=evidence,
@@ -343,24 +343,84 @@ def synthesize_answer(
                 query_plan=query_plan,
                 conflicts=conflicts,
             )
-            resp = llm.chat(
-                [
-                    ChatMessage(role="system", content=_ANSWER_SYSTEM_PROMPT),
-                    ChatMessage(role="user", content=prompt),
-                ]
-            )
-            raw_answer = str(resp.message.content).strip()
-            verified_answer, removed = verify_and_sanitize_citations(raw_answer, valid_ids)
-            return {
-                "answer": verified_answer,
-                "sections": parse_structured_sections(verified_answer),
-                "citations": citations,
-                "llm_available": True,
-                "synthesis_mode": f"ollama ({active_model})",
-                "removed_citations": removed,
-            }
-        except Exception as exc:
-            logger.info("Using deterministic forensic synthesis fallback: %s", exc)
+            eff_provider = provider or ("openai_compatible" if selected_mode == "openai_compatible" else None)
+            try:
+                gw_res = ai_gateway.chat_completion(
+                    GatewayChatRequest(
+                        operation="chat",
+                        messages=[
+                            GatewayChatMessage(role="system", content=_ANSWER_SYSTEM_PROMPT),
+                            GatewayChatMessage(role="user", content=prompt),
+                        ],
+                        provider=eff_provider,
+                        model=model_name,
+                        json_mode=False,
+                    ),
+                    fallback_fn=lambda _err: _deterministic_synthesis(
+                        question,
+                        evidence,
+                        subgraph,
+                        conflicts=conflicts,
+                    ),
+                )
+                if gw_res.provider == "heuristic":
+                    return {
+                        "answer": gw_res.content,
+                        "sections": parse_structured_sections(gw_res.content),
+                        "citations": citations,
+                        "llm_available": False,
+                        "synthesis_mode": "heuristic_fallback",
+                        "removed_citations": [],
+                    }
+                verified_answer, removed = verify_and_sanitize_citations(gw_res.content.strip(), valid_ids)
+                return {
+                    "answer": verified_answer,
+                    "sections": parse_structured_sections(verified_answer),
+                    "citations": citations,
+                    "llm_available": True,
+                    "synthesis_mode": f"{gw_res.provider} ({gw_res.model})",
+                    "removed_citations": removed,
+                }
+            except QuotaExceededError:
+                raise
+            except Exception as exc:
+                logger.info("Using deterministic forensic synthesis fallback: %s", exc)
+        else:
+            try:
+                from llama_index.core.llms import ChatMessage
+
+                manager = ollama_manager or OllamaClientManager()
+                available, active_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
+                if not available or not active_model:
+                    raise RuntimeError(error or "Ollama unavailable")
+
+                llm = manager.get_llama_index_llm(model_name=active_model, json_mode=False)
+                prompt = _format_evidence_prompt(
+                    question=question,
+                    evidence=evidence,
+                    subgraph=subgraph,
+                    conversation_history=conversation_history,
+                    query_plan=query_plan,
+                    conflicts=conflicts,
+                )
+                resp = llm.chat(
+                    [
+                        ChatMessage(role="system", content=_ANSWER_SYSTEM_PROMPT),
+                        ChatMessage(role="user", content=prompt),
+                    ]
+                )
+                raw_answer = str(resp.message.content).strip()
+                verified_answer, removed = verify_and_sanitize_citations(raw_answer, valid_ids)
+                return {
+                    "answer": verified_answer,
+                    "sections": parse_structured_sections(verified_answer),
+                    "citations": citations,
+                    "llm_available": True,
+                    "synthesis_mode": f"ollama ({active_model})",
+                    "removed_citations": removed,
+                }
+            except Exception as exc:
+                logger.info("Using deterministic forensic synthesis fallback: %s", exc)
 
     fallback_answer = _deterministic_synthesis(question, evidence, subgraph, conflicts=conflicts)
     return {
@@ -383,6 +443,8 @@ def stream_synthesize_answer(
     model_name: str | None = None,
     ollama_manager: OllamaClientManager | None = None,
     conflicts: list[dict[str, Any]] | None = None,
+    ai_gateway: Any | None = None,
+    provider: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield incremental answer tokens and final verified metadata for SSE streaming."""
     if not evidence:
@@ -402,16 +464,14 @@ def stream_synthesize_answer(
     valid_ids = {item["source_id"] for item in evidence}
     citations = [c.model_dump() for c in build_citations(evidence)]
 
-    if selected_mode in {"auto", "ollama"}:
-        try:
-            from llama_index.core.llms import ChatMessage
+    if selected_mode in {"auto", "ollama", "openai_compatible"}:
+        if ai_gateway is not None:
+            from app.ai_gateway.models import (
+                GatewayChatMessage,
+                GatewayChatRequest,
+                QuotaExceededError,
+            )
 
-            manager = ollama_manager or OllamaClientManager()
-            available, active_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
-            if not available or not active_model:
-                raise RuntimeError(error or "Ollama unavailable")
-
-            llm = manager.get_llama_index_llm(model_name=active_model, json_mode=False)
             prompt = _format_evidence_prompt(
                 question=question,
                 evidence=evidence,
@@ -420,40 +480,101 @@ def stream_synthesize_answer(
                 query_plan=query_plan,
                 conflicts=conflicts,
             )
-            chunks: list[str] = []
+            eff_provider = provider or ("openai_compatible" if selected_mode == "openai_compatible" else None)
             try:
-                for resp in llm.stream_chat(
-                    [
-                        ChatMessage(role="system", content=_ANSWER_SYSTEM_PROMPT),
-                        ChatMessage(role="user", content=prompt),
-                    ]
-                ):
-                    delta = resp.delta or ""
-                    if delta:
-                        chunks.append(delta)
-                        yield {"type": "token", "delta": delta}
+                delta_iter, active_prov, active_model = ai_gateway.stream_chat(
+                    GatewayChatRequest(
+                        operation="stream",
+                        messages=[
+                            GatewayChatMessage(role="system", content=_ANSWER_SYSTEM_PROMPT),
+                            GatewayChatMessage(role="user", content=prompt),
+                        ],
+                        provider=eff_provider,
+                        model=model_name,
+                        json_mode=False,
+                    )
+                )
+                chunks: list[str] = []
+                try:
+                    for delta in delta_iter:
+                        if delta:
+                            chunks.append(delta)
+                            yield {"type": "token", "delta": delta}
+                except Exception as exc:
+                    if not chunks:
+                        raise
+                    logger.warning("Gateway stream interrupted after partial output: %s", exc)
+                    notice = "\n\n[Stream interrupted before completion.]"
+                    chunks.append(notice)
+                    yield {"type": "token", "delta": notice}
+                full_raw = "".join(chunks).strip()
+                verified, removed = verify_and_sanitize_citations(full_raw, valid_ids)
+                yield {
+                    "type": "final",
+                    "answer": verified,
+                    "sections": parse_structured_sections(verified).model_dump(),
+                    "citations": citations,
+                    "llm_available": True,
+                    "synthesis_mode": f"{active_prov} ({active_model})",
+                    "removed_citations": removed,
+                }
+                return
+            except QuotaExceededError:
+                raise
             except Exception as exc:
-                if not chunks:
-                    raise
-                logger.warning("LLM stream interrupted after partial output: %s", exc)
-                notice = "\n\n[Stream interrupted before completion.]"
-                chunks.append(notice)
-                yield {"type": "token", "delta": notice}
+                logger.info("Streaming fallback due to AI gateway unavailability: %s", exc)
+        else:
+            try:
+                from llama_index.core.llms import ChatMessage
 
-            full_raw = "".join(chunks).strip()
-            verified, removed = verify_and_sanitize_citations(full_raw, valid_ids)
-            yield {
-                "type": "final",
-                "answer": verified,
-                "sections": parse_structured_sections(verified).model_dump(),
-                "citations": citations,
-                "llm_available": True,
-                "synthesis_mode": f"ollama ({active_model})",
-                "removed_citations": removed,
-            }
-            return
-        except Exception as exc:
-            logger.info("Streaming fallback due to Ollama unavailability: %s", exc)
+                manager = ollama_manager or OllamaClientManager()
+                available, active_model, _, error = resolve_manager_active_model(manager, model_name=model_name)
+                if not available or not active_model:
+                    raise RuntimeError(error or "Ollama unavailable")
+
+                llm = manager.get_llama_index_llm(model_name=active_model, json_mode=False)
+                prompt = _format_evidence_prompt(
+                    question=question,
+                    evidence=evidence,
+                    subgraph=subgraph,
+                    conversation_history=conversation_history,
+                    query_plan=query_plan,
+                    conflicts=conflicts,
+                )
+                chunks = []
+                try:
+                    for resp in llm.stream_chat(
+                        [
+                            ChatMessage(role="system", content=_ANSWER_SYSTEM_PROMPT),
+                            ChatMessage(role="user", content=prompt),
+                        ]
+                    ):
+                        delta = resp.delta or ""
+                        if delta:
+                            chunks.append(delta)
+                            yield {"type": "token", "delta": delta}
+                except Exception as exc:
+                    if not chunks:
+                        raise
+                    logger.warning("LLM stream interrupted after partial output: %s", exc)
+                    notice = "\n\n[Stream interrupted before completion.]"
+                    chunks.append(notice)
+                    yield {"type": "token", "delta": notice}
+
+                full_raw = "".join(chunks).strip()
+                verified, removed = verify_and_sanitize_citations(full_raw, valid_ids)
+                yield {
+                    "type": "final",
+                    "answer": verified,
+                    "sections": parse_structured_sections(verified).model_dump(),
+                    "citations": citations,
+                    "llm_available": True,
+                    "synthesis_mode": f"ollama ({active_model})",
+                    "removed_citations": removed,
+                }
+                return
+            except Exception as exc:
+                logger.info("Streaming fallback due to Ollama unavailability: %s", exc)
 
     fallback = _deterministic_synthesis(question, evidence, subgraph, conflicts=conflicts)
     words = fallback.split(" ")

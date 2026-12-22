@@ -55,6 +55,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
             graph_store=graph_store,
             conversations=conversations,
             ollama_manager=ollama_manager,
+            ai_gateway=services.ai_gateway,
             metrics=metrics,
             tenant_context=ctx,
             workspace_settings=services.workspace_settings,
@@ -79,6 +80,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
             graph_store=graph_store,
             conversations=conversations,
             ollama_manager=ollama_manager,
+            ai_gateway=services.ai_gateway,
             metrics=metrics,
             tenant_context=ctx,
             workspace_settings=services.workspace_settings,
@@ -138,6 +140,7 @@ def create_query_router(prefix: str = "/api") -> APIRouter:
             request,
             graph_store,
             ollama_manager=ollama_manager,
+            ai_gateway=services.ai_gateway,
             tenant_context=ctx,
             workspace_settings=services.workspace_settings,
         )

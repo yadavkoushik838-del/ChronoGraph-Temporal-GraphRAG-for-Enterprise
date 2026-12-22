@@ -8,10 +8,22 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import routes_auth, routes_graph, routes_health, routes_ingestion, routes_jobs, routes_query
+from app.ai_gateway import GatewayProviderError, QuotaExceededError
+from app.api import (
+    routes_ai,
+    routes_auth,
+    routes_evaluations,
+    routes_graph,
+    routes_health,
+    routes_ingestion,
+    routes_investigations,
+    routes_jobs,
+    routes_query,
+)
 from app.auth import IdentityConflictError, WorkspaceNotPartitionedError, tenant_context_scope
 from app.config import settings
 from app.connectors.base import ConnectorAuthError, ConnectorError
+from app.investigations import InvestigationConflictError
 from app.observability import (
     configure_logging,
     correlation_context,
@@ -243,6 +255,38 @@ def create_app() -> FastAPI:
             },
         )
 
+    @application.exception_handler(InvestigationConflictError)
+    async def handle_investigation_conflict(_request: Request, exc: InvestigationConflictError):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": redact_secrets(str(exc)),
+                "correlation_id": get_correlation_id(),
+            },
+        )
+
+    @application.exception_handler(QuotaExceededError)
+    async def handle_ai_quota_exceeded(_request: Request, exc: QuotaExceededError):
+        return JSONResponse(
+            status_code=429,
+            content={
+                "detail": redact_secrets(str(exc)),
+                "quota_kind": exc.quota_kind,
+                "correlation_id": get_correlation_id(),
+            },
+        )
+
+    @application.exception_handler(GatewayProviderError)
+    async def handle_gateway_provider_error(_request: Request, exc: GatewayProviderError):
+        return JSONResponse(
+            status_code=exc.status_code or 502,
+            content={
+                "detail": redact_secrets(str(exc)),
+                "provider": exc.provider,
+                "correlation_id": get_correlation_id(),
+            },
+        )
+
     @application.exception_handler(WorkspaceNotPartitionedError)
     async def handle_workspace_not_partitioned(_request: Request, exc: WorkspaceNotPartitionedError):
         return JSONResponse(
@@ -280,6 +324,12 @@ def create_app() -> FastAPI:
     application.include_router(routes_query.workspace_router)
     application.include_router(routes_graph.router)
     application.include_router(routes_graph.workspace_router)
+    application.include_router(routes_ai.router)
+    application.include_router(routes_ai.workspace_router)
+    application.include_router(routes_evaluations.router)
+    application.include_router(routes_evaluations.workspace_router)
+    application.include_router(routes_investigations.router)
+    application.include_router(routes_investigations.workspace_router)
     return application
 
 

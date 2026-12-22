@@ -3,6 +3,7 @@
 import React, { FormEvent, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BookmarkPlus,
   Bot,
   ChevronRight,
   Clock,
@@ -25,6 +26,7 @@ import type {
 } from "../lib/types";
 import {
   createConversation,
+  createInvestigation,
   deleteConversation,
   getConversation,
   isAbortError,
@@ -40,6 +42,7 @@ interface ChatViewProps {
   onViewSubgraph?: (searchHint: string) => void;
   onOpenSource?: (sourceId: string) => void;
   onInvestigationDone?: () => void;
+  onSavedInvestigation?: (investigationId: string) => void;
 }
 
 const SUGGESTED_QUESTIONS = [
@@ -56,6 +59,7 @@ export function ChatView({
   onViewSubgraph,
   onOpenSource,
   onInvestigationDone,
+  onSavedInvestigation,
 }: ChatViewProps) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialSessionId || null);
@@ -72,6 +76,8 @@ export function ChatView({
   const [highlightedSourceId, setHighlightedSourceId] = useState<string | null>(null);
   const [activeFollowUps, setActiveFollowUps] = useState<string[]>([]);
   const [synthesisMode, setSynthesisMode] = useState<string>("");
+  const [savingCase, setSavingCase] = useState(false);
+  const [savedCaseMsg, setSavedCaseMsg] = useState("");
   const queryAbortRef = useRef<AbortController | null>(null);
   const sessionAbortRef = useRef<AbortController | null>(null);
 
@@ -612,18 +618,55 @@ export function ChatView({
             <FileText className="h-4 w-4 text-cyan-400" />
             Source Citations ({selectedCitations.length || selectedEvidence.length})
           </h3>
-          {selectedSubgraph && selectedSubgraph.nodes.length > 0 && onViewSubgraph && (
-            <button
-              type="button"
-              onClick={() =>
-                onViewSubgraph(selectedSubgraph.nodes[0]?.label || "")
-              }
-              className="inline-flex items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
-            >
-              <GitFork className="h-3 w-3" />
-              Inspect in Graph
-            </button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {messages.some((m) => m.role === "assistant") && (
+              <button
+                type="button"
+                disabled={savingCase}
+                onClick={async () => {
+                  const lastUser = [...messages].reverse().find((m) => m.role === "user");
+                  const lastAst = [...messages].reverse().find((m) => m.role === "assistant");
+                  const q = (lastUser?.content || "").trim();
+                  setSavingCase(true);
+                  setSavedCaseMsg("");
+                  try {
+                    const created = await createInvestigation({
+                      title: (q || "Forensic Query Snapshot").slice(0, 180),
+                      question: q,
+                      session_id: activeSessionId,
+                      answer_snapshot: lastAst?.content || "",
+                      synthesis_mode: synthesisMode,
+                      citations: selectedCitations,
+                      evidence: selectedEvidence,
+                      subgraph: selectedSubgraph || { nodes: [], edges: [] },
+                    });
+                    setSavedCaseMsg(`Saved ${created.investigation_id}`);
+                    onSavedInvestigation?.(created.investigation_id);
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : "Failed to save investigation");
+                  } finally {
+                    setSavingCase(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-40"
+              >
+                <BookmarkPlus className="h-3 w-3" />
+                {savingCase ? "Saving..." : savedCaseMsg || "Save Case"}
+              </button>
+            )}
+            {selectedSubgraph && selectedSubgraph.nodes.length > 0 && onViewSubgraph && (
+              <button
+                type="button"
+                onClick={() =>
+                  onViewSubgraph(selectedSubgraph.nodes[0]?.label || "")
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
+              >
+                <GitFork className="h-3 w-3" />
+                Inspect in Graph
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="mt-3 flex-1 space-y-3 overflow-y-auto pr-1">

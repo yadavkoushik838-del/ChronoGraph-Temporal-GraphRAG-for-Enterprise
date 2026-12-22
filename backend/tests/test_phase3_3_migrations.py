@@ -87,7 +87,7 @@ def test_alembic_upgrade_downgrade_upgrade_cycle_is_deterministic() -> None:
         assert get_current_revision(db_url) == "0003_security_persistence"
 
         upgrade_database(db_url, "head")
-        assert get_current_revision(db_url) == "0004_phase34_hybrid_workers"
+        assert get_current_revision(db_url) == "0005_phase35_gateway_evals_investigations"
 
         engine = create_engine(db_url)
         try:
@@ -108,6 +108,11 @@ def test_alembic_upgrade_downgrade_upgrade_cycle_is_deterministic() -> None:
                 "background_jobs",
                 "background_job_attempts",
                 "source_embeddings",
+                "ai_usage_events",
+                "workspace_ai_quotas",
+                "investigations",
+                "investigation_notes",
+                "evaluation_runs",
                 "alembic_version",
             }.issubset(tables)
             ws_indexes = {idx["name"] for idx in inspector.get_indexes("workspaces")}
@@ -146,13 +151,18 @@ def test_alembic_upgrade_downgrade_upgrade_cycle_is_deterministic() -> None:
                     "background_jobs",
                     "background_job_attempts",
                     "source_embeddings",
+                    "ai_usage_events",
+                    "workspace_ai_quotas",
+                    "investigations",
+                    "investigation_notes",
+                    "evaluation_runs",
                 }
             )
         finally:
             engine_after_down.dispose()
 
         upgrade_database(db_url, "head")
-        assert get_current_revision(db_url) == "0004_phase34_hybrid_workers"
+        assert get_current_revision(db_url) == "0005_phase35_gateway_evals_investigations"
 
         store = IdentityStore(database_url=db_url, app_env="test")
         try:
@@ -185,7 +195,7 @@ def test_live_postgres_migrations_and_store_when_configured() -> None:
 
     downgrade_database(pg_url, "base")
     upgrade_database(pg_url, "head")
-    assert get_current_revision(pg_url) == "0004_phase34_hybrid_workers"
+    assert get_current_revision(pg_url) == "0005_phase35_gateway_evals_investigations"
 
     store = IdentityStore(database_url=pg_url, app_env="production")
     try:

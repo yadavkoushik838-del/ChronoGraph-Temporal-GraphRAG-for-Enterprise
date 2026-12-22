@@ -13,14 +13,17 @@ from app.auth import (
     OIDCProviderConfig,
     TokenRevocationStore,
 )
+from app.ai_gateway import AIGateway, AIUsageMeterStore
 from app.auth.rbac import set_audit_event_sink
 from app.config import settings
 from app.connectors.manager import ConnectorManager
 from app.conversations.store import ConversationStore
 from app.db.database import resolve_control_plane_database_url
 from app.db.tenant_stores import AuditLogStore, WorkspaceSettingsStore
+from app.evaluation import EvaluationStore
 from app.extraction.ollama_client import OllamaClientManager
 from app.graph.neo4j_store import GraphStore
+from app.investigations import InvestigationWorkspaceStore
 from app.observability import BackgroundTaskManager, MetricsRegistry
 from app.retrieval.embeddings import SemanticVectorEmbedder, VectorIndexStore
 from app.security import is_production_env, validate_cors_origins
@@ -53,6 +56,10 @@ class ServiceContainer:
     vector_store: VectorIndexStore | None = None
     job_store: BackgroundJobStore | None = None
     worker_runner: WorkerRunner | None = None
+    ai_usage_store: AIUsageMeterStore | None = None
+    ai_gateway: AIGateway | None = None
+    evaluation_store: EvaluationStore | None = None
+    investigation_store: InvestigationWorkspaceStore | None = None
     metrics: MetricsRegistry = field(default_factory=MetricsRegistry)
     task_manager: BackgroundTaskManager | None = None
 
@@ -86,13 +93,44 @@ class ServiceContainer:
                 storage_dir=settings.storage_dir,
                 engine=self.identity_store.engine,
             )
+        if self.ai_usage_store is None:
+            self.ai_usage_store = AIUsageMeterStore(
+                storage_dir=settings.storage_dir,
+                engine=self.identity_store.engine,
+                default_org_id=settings.default_org_id,
+                default_workspace_id=settings.default_workspace_id,
+                metrics=self.metrics,
+            )
+        if self.ai_gateway is None:
+            self.ai_gateway = AIGateway(
+                ollama_manager=self.ollama_manager,
+                usage_store=self.ai_usage_store,
+                metrics=self.metrics,
+            )
+        if self.evaluation_store is None:
+            self.evaluation_store = EvaluationStore(
+                storage_dir=settings.storage_dir,
+                engine=self.identity_store.engine,
+                default_org_id=settings.default_org_id,
+                default_workspace_id=settings.default_workspace_id,
+            )
+        if self.investigation_store is None:
+            self.investigation_store = InvestigationWorkspaceStore(
+                storage_dir=settings.storage_dir,
+                engine=self.identity_store.engine,
+                default_org_id=settings.default_org_id,
+                default_workspace_id=settings.default_workspace_id,
+            )
         if self.vector_store is None:
             self.vector_store = VectorIndexStore(
                 storage_dir=settings.storage_dir,
                 engine=self.identity_store.engine,
                 default_org_id=settings.default_org_id,
                 default_workspace_id=settings.default_workspace_id,
-                embedder=SemanticVectorEmbedder(ollama_manager=self.ollama_manager),
+                embedder=SemanticVectorEmbedder(
+                    ollama_manager=self.ollama_manager,
+                    ai_gateway=self.ai_gateway,
+                ),
             )
         if self.job_store is None:
             self.job_store = BackgroundJobStore(
@@ -110,6 +148,8 @@ class ServiceContainer:
                 vector_store=self.vector_store,
                 identity_store=self.identity_store,
                 workspace_settings=self.workspace_settings,
+                ai_gateway=self.ai_gateway,
+                evaluation_store=self.evaluation_store,
                 metrics=self.metrics,
             )
         if self.oidc_authenticator is None:
@@ -254,6 +294,21 @@ class ServiceContainer:
                     self.job_store.close()
                 except Exception as exc:
                     errors.append(f"job_store.close:{type(exc).__name__}")
+            if self.evaluation_store is not None:
+                try:
+                    self.evaluation_store.close()
+                except Exception as exc:
+                    errors.append(f"evaluation_store.close:{type(exc).__name__}")
+            if self.investigation_store is not None:
+                try:
+                    self.investigation_store.close()
+                except Exception as exc:
+                    errors.append(f"investigation_store.close:{type(exc).__name__}")
+            if self.ai_usage_store is not None:
+                try:
+                    self.ai_usage_store.close()
+                except Exception as exc:
+                    errors.append(f"ai_usage_store.close:{type(exc).__name__}")
             if self.revocation_store is not None:
                 try:
                     self.revocation_store.close()
@@ -395,12 +450,40 @@ def build_services(storage_dir: str | None = None) -> ServiceContainer:
         default_org_id=settings.default_org_id,
         default_workspace_id=settings.default_workspace_id,
     )
+    metrics = MetricsRegistry()
+    ai_usage_store = AIUsageMeterStore(
+        storage_dir=resolved_storage,
+        engine=shared_engine,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+        metrics=metrics,
+    )
+    ai_gateway = AIGateway(
+        ollama_manager=ollama_manager,
+        usage_store=ai_usage_store,
+        metrics=metrics,
+    )
+    evaluation_store = EvaluationStore(
+        storage_dir=resolved_storage,
+        engine=shared_engine,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+    )
+    investigation_store = InvestigationWorkspaceStore(
+        storage_dir=resolved_storage,
+        engine=shared_engine,
+        default_org_id=settings.default_org_id,
+        default_workspace_id=settings.default_workspace_id,
+    )
     vector_store = VectorIndexStore(
         storage_dir=resolved_storage,
         engine=shared_engine,
         default_org_id=settings.default_org_id,
         default_workspace_id=settings.default_workspace_id,
-        embedder=SemanticVectorEmbedder(ollama_manager=ollama_manager),
+        embedder=SemanticVectorEmbedder(
+            ollama_manager=ollama_manager,
+            ai_gateway=ai_gateway,
+        ),
     )
     job_store = BackgroundJobStore(
         storage_dir=resolved_storage,
@@ -408,7 +491,6 @@ def build_services(storage_dir: str | None = None) -> ServiceContainer:
         default_org_id=settings.default_org_id,
         default_workspace_id=settings.default_workspace_id,
     )
-    metrics = MetricsRegistry()
     worker_runner = WorkerRunner(
         job_store=job_store,
         graph_store=graph_store,
@@ -417,6 +499,8 @@ def build_services(storage_dir: str | None = None) -> ServiceContainer:
         vector_store=vector_store,
         identity_store=identity_store,
         workspace_settings=workspace_settings,
+        ai_gateway=ai_gateway,
+        evaluation_store=evaluation_store,
         metrics=metrics,
     )
     return ServiceContainer(
@@ -437,5 +521,9 @@ def build_services(storage_dir: str | None = None) -> ServiceContainer:
         vector_store=vector_store,
         job_store=job_store,
         worker_runner=worker_runner,
+        ai_usage_store=ai_usage_store,
+        ai_gateway=ai_gateway,
+        evaluation_store=evaluation_store,
+        investigation_store=investigation_store,
         metrics=metrics,
     )
