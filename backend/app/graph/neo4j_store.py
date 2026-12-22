@@ -2896,8 +2896,10 @@ class GraphStore:
             ent_hits = sum(1 for e in ent_terms if any(e in str(en).lower() for en in ents) or e in blob)
             topic_hits = sum(1 for t in topic_low if t in blob)
             kw_hits = sum(1 for k in kw_terms if k in blob)
-            rel_hits = sum(1 for r in rels if (not rel_set or r.get("relation") in rel_set))
+            rel_hits = sum(1 for r in rels if (rel_set and r.get("relation") in rel_set))
             if has_subject_terms and ent_hits == 0 and topic_hits == 0 and kw_hits == 0 and rel_hits == 0:
+                continue
+            if not has_subject_terms and rel_set and rel_hits == 0:
                 continue
             if ent_hits > 0 or topic_hits > 0:
                 subject_hit = True
@@ -3695,6 +3697,13 @@ class GraphStore:
                        coalesce(s.original_ref, s.id) AS original_ref,
                        coalesce(s.synthetic, false) AS synthetic,
                        coalesce(s.timestamp_str, toString(s.timestamp)) AS timestamp,
+                       coalesce(s.valid_from_str, coalesce(s.timestamp_str, toString(s.timestamp))) AS valid_from,
+                       s.valid_to_str AS valid_to,
+                       coalesce(s.tx_from_str, s.ingested_at) AS tx_from,
+                       s.tx_to_str AS tx_to,
+                       coalesce(s.version, 1) AS version,
+                       (s.tx_to IS NOT NULL OR s.superseded_by IS NOT NULL) AS superseded,
+                       s.superseded_by AS superseded_by,
                        s.title AS title, s.text AS text, s.author AS author, s.team AS team,
                        s.metadata_json AS metadata_json,
                        collect(DISTINCT {name: e.name, type: e.entity_type}) AS entities
@@ -3738,6 +3747,13 @@ class GraphStore:
             "original_ref": d.get("original_ref") or d["source_id"],
             "synthetic": bool(d.get("synthetic", False)),
             "timestamp": d["timestamp"],
+            "valid_from": d.get("valid_from") or d["timestamp"],
+            "valid_to": d.get("valid_to"),
+            "tx_from": d.get("tx_from"),
+            "tx_to": d.get("tx_to"),
+            "version": int(d.get("version") or 1),
+            "superseded": bool(d.get("superseded", False)),
+            "superseded_by": d.get("superseded_by"),
             "title": d.get("title") or f"{d['source_type'].upper()} · {d['source_id']}",
             "text": d["text"],
             "author": d.get("author"),

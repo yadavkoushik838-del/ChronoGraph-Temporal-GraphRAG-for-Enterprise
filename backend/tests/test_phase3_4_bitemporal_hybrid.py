@@ -436,3 +436,133 @@ def test_connector_sync_extracts_vectors_for_normalized_slack(tmp_path: Path) ->
         assert detect_evidence_conflicts([]) == []
     finally:
         vec_store.close()
+
+
+def test_neo4j_tx_snapshot_filters_unrelated_rels_and_preserves_source_bitemporal_fields(tmp_path: Path) -> None:
+    """Regression test: _query_temporal_tx_snapshot must not match unrelated records when relation_types is empty."""
+    from types import SimpleNamespace
+
+    from app.graph.neo4j_store import GraphStore
+
+    rows_tx = [
+        {
+            "source_id": "slack-001",
+            "source_type": "slack",
+            "source_name": "Slack",
+            "original_ref": "slack-001",
+            "timestamp": "2023-03-01T10:00:00Z",
+            "author": "Alice",
+            "team": "Platform",
+            "metadata_json": "{}",
+            "text": "Alice noted AWS NAT Gateway egress charges rose sharply.",
+            "valid_from": "2023-03-01T10:00:00Z",
+            "valid_to": None,
+            "tx_from": "2026-12-21T08:00:00.000001Z",
+            "tx_to": None,
+            "version": 1,
+            "superseded_by": None,
+            "sv_entities_json": json.dumps(["Alice", "AWS"]),
+            "sv_rels_json": json.dumps(
+                [
+                    {
+                        "source": "Person:alice",
+                        "source_name": "Alice",
+                        "source_type": "Person",
+                        "relation": "PROPOSED",
+                        "target": "Technology:aws",
+                        "target_name": "AWS",
+                        "target_type": "Technology",
+                        "timestamp": "2023-03-01T10:00:00Z",
+                        "source_id": "slack-001",
+                        "evidence": "NAT egress",
+                    }
+                ]
+            ),
+            "graph_entities": ["Alice", "AWS"],
+        },
+        {
+            "source_id": "bt-live-v1",
+            "source_type": "slack",
+            "source_name": "Slack",
+            "original_ref": "bt-live-v1",
+            "timestamp": "2023-03-10T10:00:00Z",
+            "author": "Alice",
+            "team": None,
+            "metadata_json": "{}",
+            "text": "Alice noted NovaMesh8bf62d0c egress billing was $95000 on AWS.",
+            "valid_from": "2023-03-10T10:00:00Z",
+            "valid_to": None,
+            "tx_from": "2026-12-21T08:00:00.000002Z",
+            "tx_to": "2026-12-21T08:00:00.000004Z",
+            "version": 1,
+            "superseded_by": "bt-live-v2",
+            "sv_entities_json": json.dumps(["Alice", "AWS", "NovaMesh8bf62d0c"]),
+            "sv_rels_json": json.dumps([]),
+            "graph_entities": ["Alice", "AWS", "NovaMesh8bf62d0c"],
+        },
+    ]
+
+    class _FakeResult(list):
+        def single(self):
+            return self[0] if self else None
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def run(self, query: str, **_params):
+            if "FROM" in query or "HAS_VERSION" in query:
+                return _FakeResult(rows_tx)
+            if "MATCH (s:Source {scoped_id: $scoped_source_id})" in query:
+                return _FakeResult(
+                    [
+                        {
+                            "source_id": "bt-live-v1",
+                            "source_type": "slack",
+                            "source_name": "Slack",
+                            "original_ref": "bt-live-v1",
+                            "synthetic": False,
+                            "timestamp": "2023-03-10T10:00:00Z",
+                            "valid_from": "2023-03-10T10:00:00Z",
+                            "valid_to": None,
+                            "tx_from": "2026-12-21T08:00:00.000002Z",
+                            "tx_to": "2026-12-21T08:00:00.000004Z",
+                            "version": 1,
+                            "superseded": True,
+                            "superseded_by": "bt-live-v2",
+                            "title": None,
+                            "text": "Alice noted NovaMesh8bf62d0c egress billing was $95000 on AWS.",
+                            "author": "Alice",
+                            "team": None,
+                            "metadata_json": "{}",
+                            "entities": [{"name": "NovaMesh8bf62d0c", "type": "Technology"}],
+                        }
+                    ]
+                )
+            return _FakeResult([])
+
+    store = GraphStore(uri="bolt://127.0.0.1:59999", storage_dir=str(tmp_path))
+    try:
+        store.driver = SimpleNamespace(session=lambda: _FakeSession(), close=lambda: None)
+        res = store.query_temporal(
+            entities=["NovaMesh8bf62d0c"],
+            relation_types=[],
+            terms=["NovaMesh8bf62d0c", "billing"],
+            topic_terms=["billing"],
+            tx_as_of="2026-12-21T08:00:00.000003Z",
+            limit=20,
+        )
+        assert [row["source_id"] for row in res["evidence"]] == ["bt-live-v1"]
+
+        src = store.get_source_by_id("bt-live-v1")
+        assert src is not None
+        assert src["tx_from"] == "2026-12-21T08:00:00.000002Z"
+        assert src["tx_to"] == "2026-12-21T08:00:00.000004Z"
+        assert src["superseded"] is True
+        assert src["superseded_by"] == "bt-live-v2"
+    finally:
+        store.driver = None
+        store.close()
