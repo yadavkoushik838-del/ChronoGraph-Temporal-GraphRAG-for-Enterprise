@@ -276,3 +276,23 @@ npm run build
 - **Windows Application Control Compatibility**: Native Cython/N-API addons (`sqlalchemy 2.1.x` `_cache_key_cy` and `vitest`'s `rollup.win32-x64-msvc.node`) are blocked under strict Windows Application Control policies; `backend/requirements.txt` pins `sqlalchemy>=2.0.36,<2.1.0` (`--no-binary sqlalchemy`), and the frontend runs tests via `jest` + `ts-jest`.
 - **Dockerized Services Verified**: Live `docker compose --profile with-airflow up --build -d` verified non-root `chronograph-backend` (`chronograph` UID `999`), non-root `chronograph-frontend` (`chronograph` UID `100`), `chronograph-neo4j` (`neo4j:5`), `chronograph-airflow-db`, `chronograph-airflow-webserver`, and `chronograph-airflow-scheduler` with persistent Neo4j storage across restarts and host Ollama (`http://host.docker.internal:11434`, `llama3.2:3b`). The optional `with-ollama` Compose profile (`docker-compose.ollama.yml`) is validated via Compose configuration checks (`docker compose -f docker-compose.yml -f docker-compose.ollama.yml --profile with-ollama config --quiet`) when using host Ollama to avoid pulling duplicate `ollama/ollama` + `llama3.2:3b` model weights.
 - **Frontend Security & Advisory Notes**: `frontend/package.json` uses the latest `15.x` release `next@15.5.31` (top-level `postcss@8.5.35` for Tailwind/Autoprefixer, resolving critical `CVE-2025-66478`, 40+ Next.js advisories, and `sharp` advisories while preserving React `19.0.0` compatibility and offline Windows Application Control `next build` execution; Next.js `16.x` Turbopack requires native SWC binaries blocked under Windows App Control). `npm audit --omit=dev` has `0` critical advisories and `2` remaining production findings (`1` high, `1` moderate) from `next@15.5.31`'s internal pinned `postcss@8.4.31` (`21` total including `19` dev-only Jest `glob` advisories), with low practical risk because ChronoGraph only runs PostCSS during static CSS builds rather than parsing untrusted runtime CSS strings.
+
+
+## Project Purpose
+
+ChronoGraph is an AI-powered enterprise investigation platform that transforms scattered organizational data into a connected, time-aware knowledge system.
+
+It helps investigators understand:
+- What happened and when it happened.
+- Who was involved in important decisions.
+- How people, projects, and events are connected.
+- Why organizational decisions were made, supported by source evidence.
+
+## Real-World Applications
+
+- **IT Operations:** Investigate infrastructure changes and technical decisions.
+- **Cybersecurity:** Connect events and evidence during security investigations.
+- **Enterprise Auditing:** Trace decision history and organizational accountability.
+- **Project Management:** Understand the history and relationships behind project decisions.
+
+**Core objective:** Make enterprise investigations faster, more transparent, and evidence-driven using Temporal Knowledge Graphs and GraphRAG.
