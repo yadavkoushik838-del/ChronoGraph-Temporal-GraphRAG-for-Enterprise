@@ -47,4 +47,13 @@ The previous `frontend/Dockerfile` copied the **entire** `/app/node_modules` dir
 
 ## 4. CI Re-Scan Verification
 
-Updated Trivy container scan counts will be recorded from the GitHub Actions `Supply-Chain Security Scan` run triggered by this commit.
+Verified on GitHub Actions for commit `ee29e502a4c60d4b7ee3f6c62825e0a3c7253d8d`:
+- **`ChronoGraph CI` (run `51965077991`):** **5/5 `success`**
+- **`Supply-Chain Security Scan` (run `51965078071`):** **4/4 `success`**
+
+| Trivy Artifact | Before (Run `51961164226`) | After (Run `51965078071`) | Delta |
+|---|---|---|---|
+| **`trivy-frontend-image-report`** | `65,910` B (**`39` HIGH, `1` CRITICAL**) | **`7,792` B (`0` HIGH, `0` CRITICAL)** | **`-40` findings (`-100%`)** |
+| **`trivy-fs-reports`** | `6,018` B (`0` HIGH, `0` CRITICAL) | `6,026` B (`0` HIGH, `0` CRITICAL) | Unchanged (blocking `CRITICAL` gate active) |
+| **`trivy-backend-image-report`** | `49,899` B (`1` HIGH: base-image `setuptools`) | `49,905` B (`1` HIGH: base-image `setuptools`) | Unchanged (`setuptools==84.2.1` installed) |
+| **`pip-audit-report`** | `2,302` B (`1` dep: `pillow==13.0.0`) | `2,302` B (`1` dep: `pillow==13.0.0`) | Unchanged (transitive via `llama-index-core`) |
