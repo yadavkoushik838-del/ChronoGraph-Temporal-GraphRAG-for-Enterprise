@@ -70,6 +70,17 @@ jobs:
           exit-code: "0"
           skip-dirs: frontend/node_modules,backend/.venv,.git
 
+      - name: Enforce CRITICAL gate on filesystem scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          skip-dirs: frontend/node_modules,backend/.venv,.git
+
       - name: Run Trivy filesystem scan (SARIF)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
