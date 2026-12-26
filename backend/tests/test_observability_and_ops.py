@@ -571,3 +571,92 @@ def test_concurrent_atomic_persistence_and_store_thread_safety(tmp_path):
 
     assert sum(r["records_valid"] for r in results) == 12
     assert store.get_health_totals()["source_records"] == 12
+
+
+def test_database_readiness_available_unavailable_and_timeout(tmp_path):
+    from contextlib import contextmanager
+
+    orig_ext = settings.extraction_mode
+    orig_syn = settings.synthesis_mode
+    orig_timeout = settings.readiness_probe_timeout_seconds
+    orig_key = settings.chronograph_api_key
+    settings.extraction_mode = "heuristic"
+    settings.synthesis_mode = "heuristic"
+    settings.chronograph_api_key = ""
+    try:
+        mock_driver = MagicMock()
+        mock_driver.verify_connectivity.return_value = None
+        store = GraphStore(uri="bolt://neo4j.internal:7687", storage_dir=str(tmp_path), driver=mock_driver)
+
+        # 1. Control-plane database healthy -> /api/ready passes and reports database telemetry
+        client_ok, services_ok = _isolated_ops_client(tmp_path, graph_store=store)
+        with client_ok:
+            res_ok = client_ok.get("/api/ready")
+            assert res_ok.status_code == 200
+            payload_ok = res_ok.json()
+            assert payload_ok["database_available"] is True
+            assert payload_ok["database"]["available"] is True
+            assert payload_ok["database"]["configured"] is True
+            assert payload_ok["database"]["timed_out"] is False
+            assert payload_ok["database_error"] is None
+
+        # 2. Control-plane database unavailable -> /api/ready and /api/ready?allow_demo=true both return 503
+        store_down = GraphStore(uri="bolt://neo4j.internal:7687", storage_dir=str(tmp_path), driver=mock_driver)
+        client_down, services_down = _isolated_ops_client(tmp_path, graph_store=store_down)
+
+        def _broken_connect():
+            raise RuntimeError("postgresql://chronograph:super_secret_pg_pw@pg.internal:5432/prod connection refused")
+
+        services_down.identity_store.engine.connect = _broken_connect  # type: ignore[method-assign]
+        with client_down:
+            live = client_down.get("/api/live")
+            assert live.status_code == 200
+
+            res_down = client_down.get("/api/ready")
+            assert res_down.status_code == 503
+            p_down = res_down.json()
+            assert p_down["ready"] is False
+            assert p_down["database_available"] is False
+            assert "database_unavailable" in p_down["blockers"]
+            assert p_down["database_error"] == "Service unreachable."
+            assert "super_secret_pg_pw" not in res_down.text
+            assert "pg.internal" not in res_down.text
+
+            # Broken database must NOT be bypassed by ?allow_demo=true
+            res_demo = client_down.get("/api/ready?allow_demo=true")
+            assert res_demo.status_code == 503
+
+        # 3. Control-plane database timeout -> bounded /api/ready 503 + timeout metric
+        settings.readiness_probe_timeout_seconds = 0.2
+        release_db = threading.Event()
+        store_stall = GraphStore(uri="bolt://neo4j.internal:7687", storage_dir=str(tmp_path), driver=mock_driver)
+        client_stall, services_stall = _isolated_ops_client(tmp_path, graph_store=store_stall)
+
+        @contextmanager
+        def _stalled_connect():
+            release_db.wait(timeout=3.0)
+            yield MagicMock()
+
+        services_stall.identity_store.engine.connect = _stalled_connect  # type: ignore[method-assign]
+        with client_stall:
+            t0 = time.monotonic()
+            res_to = client_stall.get("/api/ready")
+            elapsed = time.monotonic() - t0
+            release_db.set()
+            assert res_to.status_code == 503
+            assert elapsed < 1.5
+            p_to = res_to.json()
+            assert p_to["database_available"] is False
+            assert p_to["database"]["timed_out"] is True
+            assert "database_probe_timeout" in p_to["blockers"]
+            snap = services_stall.metrics.snapshot()
+            task_entries = snap["counters"].get("chronograph_background_tasks_total", [])
+            assert any(
+                e["labels"] == {"outcome": "timeout", "task_type": "health_probe"}
+                for e in task_entries
+            )
+    finally:
+        settings.extraction_mode = orig_ext
+        settings.synthesis_mode = orig_syn
+        settings.readiness_probe_timeout_seconds = orig_timeout
+        settings.chronograph_api_key = orig_key

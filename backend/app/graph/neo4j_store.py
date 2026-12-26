@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import networkx as nx
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, Query, unit_of_work
 
 from app.auth.context import TenantContext, resolve_tenant_scope
 from app.config import NEO4J_PASSWORD, NEO4J_URI, NEO4J_USERNAME, settings
@@ -38,6 +38,59 @@ from app.observability import redact_secrets
 logger = logging.getLogger(__name__)
 
 
+class _TimedNeo4jSession:
+    """Thin session proxy enforcing bounded server-side Cypher and transaction timeouts."""
+
+    def __init__(self, inner: Any, *, timeout_seconds: float, wrap_query: bool | None = None) -> None:
+        self._inner = inner
+        self._active = inner
+        self._explicit_wrap_query = wrap_query
+        self.timeout_seconds = max(0.5, float(timeout_seconds))
+        self._wrap_query = (
+            bool(wrap_query)
+            if wrap_query is not None
+            else type(inner).__module__.startswith("neo4j.")
+        )
+
+    def __enter__(self) -> "_TimedNeo4jSession":
+        entered = self._inner.__enter__()
+        if entered is not None:
+            self._active = entered
+            if self._explicit_wrap_query is None:
+                self._wrap_query = type(entered).__module__.startswith("neo4j.")
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        return self._inner.__exit__(exc_type, exc, tb)
+
+    def run(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+        stmt = (
+            Query(query, timeout=self.timeout_seconds)
+            if self._wrap_query and isinstance(query, str) and self.timeout_seconds > 0
+            else query
+        )
+        return self._active.run(stmt, *args, **kwargs)
+
+    def execute_write(self, work_fn: Any, *args: Any, **kwargs: Any) -> Any:
+        target_fn = (
+            unit_of_work(timeout=self.timeout_seconds)(work_fn)
+            if self._wrap_query and self.timeout_seconds > 0 and getattr(work_fn, "timeout", None) is None
+            else work_fn
+        )
+        return self._active.execute_write(target_fn, *args, **kwargs)
+
+    def execute_read(self, work_fn: Any, *args: Any, **kwargs: Any) -> Any:
+        target_fn = (
+            unit_of_work(timeout=self.timeout_seconds)(work_fn)
+            if self._wrap_query and self.timeout_seconds > 0 and getattr(work_fn, "timeout", None) is None
+            else work_fn
+        )
+        return self._active.execute_read(target_fn, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._active, name)
+
+
 class GraphStore:
     """Tenant-partitioned Temporal Knowledge Graph store backed by Neo4j 5 with Demo Graph fallback."""
 
@@ -51,6 +104,13 @@ class GraphStore:
         *,
         default_org_id: str | None = None,
         default_workspace_id: str | None = None,
+        max_connection_pool_size: int | None = None,
+        connection_timeout: float | None = None,
+        connection_acquisition_timeout: float | None = None,
+        max_connection_lifetime: int | None = None,
+        max_transaction_retry_time: float | None = None,
+        query_timeout_seconds: float | None = None,
+        enforce_query_timeouts: bool | None = None,
     ):
         self.uri = NEO4J_URI if uri is None else uri
         self.username = NEO4J_USERNAME if username is None else username
@@ -59,6 +119,55 @@ class GraphStore:
         self.default_workspace_id = (
             default_workspace_id or settings.default_workspace_id or "default-workspace"
         ).strip()
+        self.max_connection_pool_size = max(
+            1,
+            int(
+                max_connection_pool_size
+                if max_connection_pool_size is not None
+                else settings.neo4j_max_connection_pool_size
+            ),
+        )
+        self.connection_timeout = max(
+            0.5,
+            float(
+                connection_timeout
+                if connection_timeout is not None
+                else settings.neo4j_connection_timeout_seconds
+            ),
+        )
+        self.connection_acquisition_timeout = max(
+            0.5,
+            float(
+                connection_acquisition_timeout
+                if connection_acquisition_timeout is not None
+                else settings.neo4j_connection_acquisition_timeout_seconds
+            ),
+        )
+        self.max_connection_lifetime = max(
+            60,
+            int(
+                max_connection_lifetime
+                if max_connection_lifetime is not None
+                else settings.neo4j_max_connection_lifetime_seconds
+            ),
+        )
+        self.max_transaction_retry_time = max(
+            1.0,
+            float(
+                max_transaction_retry_time
+                if max_transaction_retry_time is not None
+                else settings.neo4j_max_transaction_retry_time_seconds
+            ),
+        )
+        self.query_timeout_seconds = max(
+            0.5,
+            float(
+                query_timeout_seconds
+                if query_timeout_seconds is not None
+                else settings.neo4j_query_timeout_seconds
+            ),
+        )
+        self._enforce_query_timeouts = enforce_query_timeouts
         state_root = Path(storage_dir or settings.storage_dir)
         self.local_store = LocalGraphStore(
             state_file=state_root / "graph_state.json",
@@ -78,7 +187,10 @@ class GraphStore:
             try:
                 self.ensure_schema()
             except Exception as exc:
-                logger.warning("Failed ensuring Neo4j schema on injected driver: %s", exc)
+                logger.warning(
+                    "Failed ensuring Neo4j schema on injected driver: %s",
+                    redact_secrets(str(exc), (self.password,) if self.password else ()),
+                )
 
     def _resolve_scope(
         self,
@@ -108,8 +220,11 @@ class GraphStore:
                 drv = GraphDatabase.driver(
                     self.uri,
                     auth=(self.username, self.password),
-                    connection_timeout=1.2,
-                    connection_acquisition_timeout=1.5,
+                    max_connection_pool_size=self.max_connection_pool_size,
+                    connection_timeout=self.connection_timeout,
+                    connection_acquisition_timeout=self.connection_acquisition_timeout,
+                    max_connection_lifetime=self.max_connection_lifetime,
+                    max_transaction_retry_time=self.max_transaction_retry_time,
                 )
                 drv.verify_connectivity()
                 self.driver = drv
@@ -194,21 +309,37 @@ class GraphStore:
             self._closed = True
             self._close_driver_only()
 
+    def _open_session(self, *, timeout_seconds: float | None = None) -> _TimedNeo4jSession:
+        if self.driver is None:
+            raise RuntimeError("Neo4j driver is not initialized.")
+        eff_timeout = (
+            max(0.5, float(timeout_seconds))
+            if timeout_seconds is not None
+            else self.query_timeout_seconds
+        )
+        return _TimedNeo4jSession(
+            self.driver.session(),
+            timeout_seconds=eff_timeout,
+            wrap_query=self._enforce_query_timeouts,
+        )
+
     @staticmethod
     def _execute_write(session: Any, work_fn: Any, *args: Any, **kwargs: Any) -> Any:
-        exec_fn = getattr(session, "execute_write", None)
+        inner = getattr(session, "_inner", session)
+        exec_fn = getattr(inner, "execute_write", None)
         if callable(exec_fn):
-            return exec_fn(work_fn, *args, **kwargs)
+            return session.execute_write(work_fn, *args, **kwargs)
         return work_fn(session, *args, **kwargs)
 
     def ensure_schema(self) -> None:
         if not self.available:
             return
-        with self.driver.session() as session:
+        ddl_timeout = max(self.query_timeout_seconds, 30.0)
+        with self._open_session(timeout_seconds=ddl_timeout) as session:
             for drop_stmt in LEGACY_GLOBAL_CONSTRAINT_DROPS:
                 session.run(drop_stmt)
         self.migrate_default_workspace_graph()
-        with self.driver.session() as session:
+        with self._open_session(timeout_seconds=ddl_timeout) as session:
             for stmt in SCHEMA_STATEMENTS:
                 session.run(stmt)
             for opt_stmt in OPTIONAL_HYBRID_INDEX_STATEMENTS:
@@ -299,7 +430,7 @@ class GraphStore:
                 "versions_created": int(dict(v_row).get("c", 0)) if v_row else 0,
             }
 
-        with self.driver.session() as session:
+        with self._open_session() as session:
             return self._execute_write(session, _tx_migrate)
 
     def migrate_default_workspace_graph(
@@ -420,7 +551,7 @@ class GraphStore:
                 "relationships_migrated": int(rel_row["c"]) if rel_row else 0,
             }
 
-        with self.driver.session() as session:
+        with self._open_session() as session:
             return self._execute_write(session, _tx_backfill)
 
     def get_seen_id_hashes(
@@ -447,7 +578,7 @@ class GraphStore:
             "AND coalesce(s.ingestion_status, 'completed') = 'completed' "
             "RETURN s.id AS id, coalesce(s.content_hash, '') AS content_hash"
         )
-        with self.driver.session() as session:
+        with self._open_session() as session:
             rows = list(session.run(query, org_id=eff_org, workspace_id=eff_ws))
         return {
             str(r["id"]): str(r.get("content_hash") or "")
@@ -538,7 +669,7 @@ class GraphStore:
                st.started_at AS started_at,
                st.completed_at AS completed_at
         """
-        with self.driver.session() as session:
+        with self._open_session() as session:
             result = session.run(
                 query,
                 scoped_source_id=scoped_sid,
@@ -627,7 +758,7 @@ class GraphStore:
             st.payload_json = row.payload_json,
             st.updated_at = $now
         """
-        with self.driver.session() as session:
+        with self._open_session() as session:
             self._execute_write(
                 session,
                 lambda tx: tx.run(
@@ -809,7 +940,7 @@ class GraphStore:
             tenant_context=tenant_context,
         )
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with self.driver.session() as session:
+        with self._open_session() as session:
             return self._execute_write(
                 session,
                 self._tx_begin_record_ingestion,
@@ -928,7 +1059,7 @@ class GraphStore:
                 "completed_at": None,
             }
 
-        with self.driver.session() as session:
+        with self._open_session() as session:
             return self._execute_write(session, _tx_fail)
 
     def list_incomplete_ingestion_states(
@@ -984,7 +1115,7 @@ class GraphStore:
                st.completed_at AS completed_at
         ORDER BY st.updated_at ASC
         """
-        with self.driver.session() as session:
+        with self._open_session() as session:
             rows = list(
                 session.run(
                     query,
@@ -1026,7 +1157,7 @@ class GraphStore:
             tenant_context=tenant_context,
         )
         scoped_run_id = make_scoped_key(eff_org, eff_ws, str(run_summary["run_id"]))
-        with self.driver.session() as session:
+        with self._open_session() as session:
             self._execute_write(
                 session,
                 lambda tx: tx.run(
@@ -1082,7 +1213,7 @@ class GraphStore:
             workspace_id=workspace_id,
             tenant_context=tenant_context,
         )
-        with self.driver.session() as session:
+        with self._open_session() as session:
             self._execute_write(
                 session,
                 lambda tx: tx.run(
@@ -1183,7 +1314,7 @@ class GraphStore:
             "ingested_at": ingested_at,
             "metadata_json": json.dumps(record.get("metadata", {})),
         }
-        with self.driver.session() as session:
+        with self._open_session() as session:
             self._execute_write(session, lambda tx: tx.run(query, **params))
 
     @staticmethod
@@ -1574,7 +1705,7 @@ class GraphStore:
             tenant_context=tenant_context,
         )
         ingested_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with self.driver.session() as session:
+        with self._open_session() as session:
             self._execute_write(
                 session,
                 self._tx_write_extraction,
@@ -1658,7 +1789,7 @@ class GraphStore:
         MERGE (s)-[m:MENTIONS]->(e)
         SET m.org_id = $org_id, m.workspace_id = $workspace_id
         """
-        with self.driver.session() as session:
+        with self._open_session() as session:
             self._execute_write(session, lambda tx: tx.run(query, **payload))
         return True
 
@@ -1885,7 +2016,7 @@ class GraphStore:
                 "preserved_previous_versions": int(ver_cnt_row["cnt"]) if ver_cnt_row else next_target_ver,
             }
 
-        with self.driver.session() as session:
+        with self._open_session() as session:
             return self._execute_write(session, _tx_correct)
 
     def get_source_history(
@@ -1910,7 +2041,7 @@ class GraphStore:
             tenant_context=tenant_context,
         )
         scoped_sid = make_scoped_key(eff_org, eff_ws, source_id)
-        with self.driver.session() as session:
+        with self._open_session() as session:
             head = session.run(
                 """
                 MATCH (s:Source {scoped_id: $scoped_id})
@@ -2015,7 +2146,7 @@ class GraphStore:
         )
         eff_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
         eff_tx = normalize_bound_timestamp(tx_as_of, end_of_day=True) if tx_as_of else None
-        with self.driver.session() as session:
+        with self._open_session() as session:
             rows = [
                 dict(r)
                 for r in session.run(
@@ -2091,7 +2222,7 @@ class GraphStore:
             }
             for sid, (vec, model_tag) in embeddings_by_source_id.items()
         ]
-        with self.driver.session() as session:
+        with self._open_session() as session:
             def _tx_emb(tx: Any) -> int:
                 rec = tx.run(
                     """
@@ -2175,7 +2306,7 @@ class GraphStore:
         eff_vat = format_utc_timestamp(valid_at_dt) if valid_at_dt else None
         eff_tx = format_utc_timestamp(tx_as_of_dt) if tx_as_of_dt else None
         candidates: list[dict[str, Any]] = []
-        with self.driver.session() as session:
+        with self._open_session() as session:
             try:
                 rows = session.run(
                     """
@@ -2312,7 +2443,7 @@ class GraphStore:
         )
         eff_as_of = normalize_bound_timestamp(as_of, end_of_day=True) if as_of else None
         eff_tx = normalize_bound_timestamp(tx_as_of, end_of_day=True) if tx_as_of else None
-        with self.driver.session() as session:
+        with self._open_session() as session:
             rows = [
                 dict(r)
                 for r in session.run(
@@ -2407,7 +2538,7 @@ class GraphStore:
         ORDER BY s.timestamp ASC
         LIMIT $limit
         """
-        with self.driver.session() as session:
+        with self._open_session() as session:
             return [
                 dict(row)
                 for row in session.run(
@@ -2558,7 +2689,7 @@ class GraphStore:
                topic_hits AS topic_hits,
                score AS score
         """
-        with self.driver.session() as session:
+        with self._open_session() as session:
             src_rows = [
                 dict(r)
                 for r in session.run(
@@ -2812,7 +2943,7 @@ class GraphStore:
         """Reconstruct exact Neo4j knowledge graph state at transaction-time instant `tx_as_of`."""
         has_subject_terms = bool(ent_terms or active_terms)
         rel_set = set(valid_rels)
-        with self.driver.session() as session:
+        with self._open_session() as session:
             rows = [
                 dict(r)
                 for r in session.run(
@@ -3031,7 +3162,7 @@ class GraphStore:
         valid_rels = [validate_relation_type(r) for r in (relation_types or []) if r]
         search_str = search.strip().lower() if search else None
 
-        with self.driver.session() as session:
+        with self._open_session() as session:
             node_rows = [
                 dict(r)
                 for r in session.run(
@@ -3225,7 +3356,7 @@ class GraphStore:
         )
         max_hops = max(1, min(3, int(hops)))
 
-        with self.driver.session() as session:
+        with self._open_session() as session:
             node_rec = session.run(
                 """
                 MATCH (e:Entity)
@@ -3493,7 +3624,7 @@ class GraphStore:
         eff_tx = format_utc_timestamp(tx_as_of_dt) if tx_as_of_dt else None
         has_time_filter = start_dt is not None or end_dt is not None or valid_at_dt is not None or tx_as_of_dt is not None
 
-        with self.driver.session() as session:
+        with self._open_session() as session:
             rows = [
                 dict(r)
                 for r in session.run(
@@ -3685,7 +3816,7 @@ class GraphStore:
             tenant_context=tenant_context,
         )
         scoped_sid = make_scoped_key(eff_org, eff_ws, source_id)
-        with self.driver.session() as session:
+        with self._open_session() as session:
             row = session.run(
                 """
                 MATCH (s:Source {scoped_id: $scoped_source_id})
@@ -3788,7 +3919,7 @@ class GraphStore:
             workspace_id=workspace_id,
             tenant_context=tenant_context,
         )
-        with self.driver.session() as session:
+        with self._open_session() as session:
             src_cnt = session.run(
                 "MATCH (s:Source) WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id RETURN count(s) AS c",
                 org_id=eff_org,
@@ -3842,7 +3973,7 @@ class GraphStore:
             workspace_id=workspace_id,
             tenant_context=tenant_context,
         )
-        with self.driver.session() as session:
+        with self._open_session() as session:
             src_cnt = session.run(
                 "MATCH (s:Source) WHERE s.org_id = $org_id AND s.workspace_id = $workspace_id RETURN count(s) AS c",
                 org_id=eff_org,

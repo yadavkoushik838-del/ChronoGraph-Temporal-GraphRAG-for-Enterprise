@@ -398,3 +398,89 @@ def test_jobs_rbac_viewer_forbidden(tmp_path: Path, monkeypatch) -> None:
             assert ROLE_VIEWER != ROLE_WS_ADMIN
     finally:
         services.close(timeout_seconds=2.0)
+
+
+def test_sqlalchemy_pool_config_worker_cli_dependencies_and_airflow_guards(tmp_path: Path, monkeypatch) -> None:
+    import importlib
+    from app.db.database import create_control_plane_engine
+    from app.workers.cli import run_standalone_worker
+
+    # 1. Configurable SQLAlchemy PostgreSQL pool bounds and timeouts
+    from app.db import database as db_mod
+
+    captured_engine_call: dict[str, object] = {}
+
+    def _fake_create_engine(url: str, **kwargs):
+        captured_engine_call["url"] = url
+        captured_engine_call["kwargs"] = kwargs
+        return "stub-pg-engine"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(db_mod, "create_engine", _fake_create_engine)
+        pg_eng = create_control_plane_engine(
+            "postgresql://chronograph:pw@localhost:5432/chronograph",
+            pool_size=4,
+            max_overflow=6,
+            pool_timeout=9.0,
+            pool_recycle=900,
+            connect_timeout=3,
+            statement_timeout_ms=12000,
+        )
+        assert pg_eng == "stub-pg-engine"
+        assert captured_engine_call["url"] == "postgresql+psycopg://chronograph:pw@localhost:5432/chronograph"
+        pg_kwargs = captured_engine_call["kwargs"]
+        assert pg_kwargs["pool_pre_ping"] is True
+        assert pg_kwargs["pool_size"] == 4
+        assert pg_kwargs["max_overflow"] == 6
+        assert pg_kwargs["pool_timeout"] == 9.0
+        assert pg_kwargs["pool_recycle"] == 900
+        assert pg_kwargs["connect_args"] == {
+            "connect_timeout": 3,
+            "options": "-c statement_timeout=12000",
+        }
+
+    # 2. Standalone worker CLI receives ai_gateway + evaluation_store and processes run_evaluation cleanly
+    services = build_services(storage_dir=str(tmp_path))
+    try:
+        job, _ = services.job_store.enqueue_job(
+            job_type="run_evaluation",
+            payload={
+                "dataset_name": "sample_records_forensics_v1",
+                "retrieval_mode": "hybrid",
+                "synthesis_mode": "heuristic",
+                "use_active_graph": False,
+            },
+            idempotency_key="cli-eval-smoke-1",
+        )
+        stop_evt = threading.Event()
+
+        def _wait_and_stop() -> None:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                cur = services.job_store.get_job(job["job_id"])
+                if cur and cur["status"] in {"completed", "dead_letter"}:
+                    break
+                time.sleep(0.05)
+            stop_evt.set()
+
+        watcher = threading.Thread(target=_wait_and_stop, daemon=True)
+        watcher.start()
+        rc = run_standalone_worker(services=services, stop_event=stop_evt)
+        watcher.join(timeout=2.0)
+        assert rc == 0
+        done_job = services.job_store.get_job(job["job_id"])
+        assert done_job is not None and done_job["status"] == "completed"
+        assert done_job["result"]["passed_count"] == done_job["result"]["case_count"]
+    finally:
+        services.close(timeout_seconds=2.0)
+
+    # 3. Airflow DAG enforces max_active_runs=1 and respects sample-fixture disablement
+    dag_path = Path(__file__).resolve().parents[2] / "airflow" / "dags" / "chronograph_ingestion_dag.py"
+    spec = importlib.util.spec_from_file_location("chronograph_dag_rel07", dag_path)
+    assert spec and spec.loader
+    dag_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dag_mod)
+    assert dag_mod.dag.max_active_runs == 1
+    assert dag_mod.default_args.get("execution_timeout") is not None
+    monkeypatch.setenv("CHRONOGRAPH_AIRFLOW_INGEST_SAMPLES", "false")
+    assert dag_mod.task_load_sources() == []

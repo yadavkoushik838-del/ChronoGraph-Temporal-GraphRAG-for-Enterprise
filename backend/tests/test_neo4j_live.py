@@ -553,3 +553,28 @@ def test_neo4j_live_bitemporal_versions_and_hybrid_vector_search(tmp_path):
                 nm=dyn_entity,
             )
         store3.close()
+
+
+@pytest.mark.skipif(
+    not NEO4J_LIVE,
+    reason="Live Neo4j 5 Bolt endpoint is not reachable in this environment.",
+)
+def test_live_neo4j_driver_pool_and_query_timeout(tmp_path):
+    store = GraphStore(
+        storage_dir=str(tmp_path / "live_pool"),
+        max_connection_pool_size=20,
+        connection_timeout=3.0,
+        connection_acquisition_timeout=5.0,
+        query_timeout_seconds=10.0,
+    )
+    try:
+        assert store.available is True
+        health = store.check_health(attempt_reconnect=False)
+        assert health["available"] is True
+        totals = store.get_health_totals()
+        assert "source_records" in totals
+        with store._open_session() as sess:
+            row = sess.run("RETURN 1 AS ok").single()
+            assert row is not None and row["ok"] == 1
+    finally:
+        store.close()

@@ -55,15 +55,26 @@ services:
       - .env
     environment:
       NEO4J_URI: bolt://neo4j:7687
+      NEO4J_MAX_CONNECTION_POOL_SIZE: ${NEO4J_MAX_CONNECTION_POOL_SIZE:-50}
+      NEO4J_CONNECTION_TIMEOUT_SECONDS: ${NEO4J_CONNECTION_TIMEOUT_SECONDS:-3.0}
+      NEO4J_CONNECTION_ACQUISITION_TIMEOUT_SECONDS: ${NEO4J_CONNECTION_ACQUISITION_TIMEOUT_SECONDS:-5.0}
+      NEO4J_QUERY_TIMEOUT_SECONDS: ${NEO4J_QUERY_TIMEOUT_SECONDS:-15.0}
       IDENTITY_DATABASE_URL: ${DOCKER_IDENTITY_DATABASE_URL:-}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-chronograph}
       POSTGRES_USER: ${POSTGRES_USER:-chronograph}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chronograph_dev_password}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      DB_POOL_TIMEOUT_SECONDS: ${DB_POOL_TIMEOUT_SECONDS:-15.0}
+      DB_POOL_RECYCLE_SECONDS: ${DB_POOL_RECYCLE_SECONDS:-1800}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-5}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-30000}
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       DATA_DIR: /app/data
       CHRONOGRAPH_STORAGE_DIR: /app/state
+      WORKER_EMBEDDED_ENABLED: ${WORKER_EMBEDDED_ENABLED:-true}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_FORMAT: ${LOG_FORMAT:-json}
       READINESS_PROBE_TIMEOUT_SECONDS: ${READINESS_PROBE_TIMEOUT_SECONDS:-2.5}
@@ -75,11 +86,11 @@ services:
     volumes:
       - backend_state:/app/state
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/live', timeout=3)"]
       interval: 15s
       timeout: 5s
       retries: 6
-      start_period: 15s
+      start_period: 20s
     depends_on:
       neo4j:
         condition: service_healthy
@@ -105,7 +116,7 @@ services:
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 15s
+      start_period: 20s
     depends_on:
       backend:
         condition: service_healthy
@@ -297,12 +308,20 @@ services:
       - .env
     environment:
       NEO4J_URI: bolt://neo4j:7687
+      NEO4J_MAX_CONNECTION_POOL_SIZE: ${NEO4J_MAX_CONNECTION_POOL_SIZE:-30}
+      NEO4J_CONNECTION_TIMEOUT_SECONDS: ${NEO4J_CONNECTION_TIMEOUT_SECONDS:-3.0}
+      NEO4J_CONNECTION_ACQUISITION_TIMEOUT_SECONDS: ${NEO4J_CONNECTION_ACQUISITION_TIMEOUT_SECONDS:-5.0}
+      NEO4J_QUERY_TIMEOUT_SECONDS: ${NEO4J_QUERY_TIMEOUT_SECONDS:-15.0}
       IDENTITY_DATABASE_URL: ${DOCKER_IDENTITY_DATABASE_URL:-}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-chronograph}
       POSTGRES_USER: ${POSTGRES_USER:-chronograph}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chronograph_dev_password}
+      DB_POOL_SIZE: ${WORKER_DB_POOL_SIZE:-3}
+      DB_MAX_OVERFLOW: ${WORKER_DB_MAX_OVERFLOW:-5}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-5}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-30000}
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       DATA_DIR: /app/data
       CHRONOGRAPH_STORAGE_DIR: /app/state
@@ -317,11 +336,11 @@ services:
       - backend_state:/app/state
     command: ["python", "-m", "app.workers.cli"]
     healthcheck:
-      test: ["CMD", "python", "-c", "from app.db.database import resolve_control_plane_database_url, create_control_plane_engine; from sqlalchemy import text; e=create_control_plane_engine(resolve_control_plane_database_url()); c=e.connect(); c.execute(text('SELECT 1')); c.close(); e.dispose()"]
+      test: ["CMD", "python", "-c", "from app.db.database import resolve_control_plane_database_url, create_control_plane_engine; from sqlalchemy import text; e=create_control_plane_engine(resolve_control_plane_database_url(), connect_timeout=3, statement_timeout_ms=3000); c=e.connect(); c.execute(text('SELECT 1')); c.close(); e.dispose()"]
       interval: 20s
       timeout: 5s
       retries: 5
-      start_period: 15s
+      start_period: 20s
     depends_on:
       neo4j:
         condition: service_healthy

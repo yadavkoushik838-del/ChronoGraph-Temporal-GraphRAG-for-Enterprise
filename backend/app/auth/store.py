@@ -13,6 +13,7 @@ from sqlalchemy import (
     and_,
     inspect,
     select,
+    text,
     update,
 )
 from sqlalchemy.engine import Connection, Engine
@@ -29,6 +30,7 @@ from app.db.database import (
 )
 from app.db.migrations import upgrade_database
 from app.db.schema import build_control_plane_metadata
+from app.observability import redact_secrets
 
 
 _T = TypeVar("_T")
@@ -125,6 +127,56 @@ class IdentityStore:
                     "Run 'python -m alembic upgrade head' before starting ChronoGraph."
                 )
         self.ensure_default_tenant()
+        dialect_name = getattr(getattr(self.engine, "dialect", None), "name", None) or "unknown"
+        self._last_health: dict[str, Any] = {
+            "available": True,
+            "configured": True,
+            "backend": dialect_name,
+            "mode": dialect_name,
+            "error": None,
+        }
+
+    def check_health(
+        self,
+        *,
+        probe: bool = True,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Execute or return a lightweight database readiness check without exposing credentials."""
+        dialect_name = getattr(getattr(self.engine, "dialect", None), "name", None) or "unknown"
+        if not probe:
+            return dict(self._last_health)
+        try:
+            with sqlite_lock_scope(self._lock, self.engine):
+                with self.engine.connect() as conn:
+                    conn_dialect = getattr(getattr(conn, "dialect", None), "name", None)
+                    if conn_dialect == "postgresql" and timeout_seconds is not None:
+                        timeout_ms = max(100, int(float(timeout_seconds) * 1000))
+                        with conn.begin():
+                            conn.exec_driver_sql(f"SET LOCAL statement_timeout = {timeout_ms}")
+                            conn.execute(text("SELECT 1")).scalar()
+                    else:
+                        conn.execute(text("SELECT 1")).scalar()
+            status = {
+                "available": True,
+                "configured": True,
+                "backend": dialect_name,
+                "mode": dialect_name,
+                "error": None,
+            }
+            self._last_health = dict(status)
+            return status
+        except Exception as exc:
+            safe_err = redact_secrets(str(exc), (self.database_url,)) or type(exc).__name__
+            status = {
+                "available": False,
+                "configured": True,
+                "backend": dialect_name,
+                "mode": dialect_name,
+                "error": safe_err,
+            }
+            self._last_health = dict(status)
+            return status
 
     def close(self) -> None:
         with sqlite_lock_scope(self._lock, self.engine):

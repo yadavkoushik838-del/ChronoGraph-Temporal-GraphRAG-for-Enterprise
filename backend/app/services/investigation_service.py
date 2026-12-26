@@ -72,6 +72,7 @@ def build_health_report(
     ollama_manager: OllamaClientManager,
     connector_manager: ConnectorManager,
     *,
+    identity_store: Any | None = None,
     probe_dependencies: bool = False,
     include_totals: bool = True,
     probe_timeout: float | None = None,
@@ -111,6 +112,10 @@ def build_health_report(
         connector_statuses,
         auth_enabled=auth_enabled,
     )
+    configured_db_backend = (
+        getattr(getattr(getattr(identity_store, "engine", None), "dialect", None), "name", None)
+        or ("configured" if identity_store is not None else "not_configured")
+    )
 
     if shutting_down:
         return {
@@ -127,6 +132,14 @@ def build_health_report(
                 "env": app_env,
                 "api_auth_enabled": auth_enabled,
                 "rate_limit_requests_per_minute": rate_limit_rpm,
+            },
+            "database_available": False,
+            "database_error": None if auth_enabled else "Service is shutting down.",
+            "database": {
+                "available": False,
+                "configured": identity_store is not None,
+                "backend": configured_db_backend,
+                "timed_out": False,
             },
             "neo4j_available": False,
             "neo4j_error": None if auth_enabled else "Service is shutting down.",
@@ -155,8 +168,38 @@ def build_health_report(
         }
 
     neo4j_configured = bool((getattr(graph_store, "uri", "") or "").strip())
+    db_timed_out = False
     neo4j_timed_out = False
     ollama_timed_out = False
+
+    def _probe_database() -> dict[str, Any]:
+        if identity_store is None:
+            return {
+                "available": True,
+                "configured": False,
+                "backend": "not_configured",
+                "error": None,
+            }
+        check_fn = getattr(identity_store, "check_health", None)
+        if callable(check_fn):
+            return check_fn(probe=probe, timeout_seconds=timeout_budget)
+        if not probe:
+            return {
+                "available": True,
+                "configured": True,
+                "backend": configured_db_backend,
+                "error": None,
+            }
+        from sqlalchemy import text
+
+        with identity_store.engine.connect() as conn:
+            conn.execute(text("SELECT 1")).scalar()
+        return {
+            "available": True,
+            "configured": True,
+            "backend": configured_db_backend,
+            "error": None,
+        }
 
     def _probe_neo4j() -> dict[str, Any]:
         if probe:
@@ -169,14 +212,37 @@ def build_health_report(
         return ollama_manager.check_health(use_cache=True, probe_timeout=min(timeout_budget, 1.0))
 
     # Run dependency checks concurrently and never use blocking context-manager shutdown on timeout.
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="cg-health-probe")
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="cg-health-probe")
+    db_fut = executor.submit(_probe_database)
     neo4j_fut = executor.submit(_probe_neo4j)
     ollama_fut = executor.submit(_probe_ollama)
     try:
         done, _ = concurrent.futures.wait(
-            [neo4j_fut, ollama_fut],
+            [db_fut, neo4j_fut, ollama_fut],
             timeout=timeout_budget,
         )
+        if db_fut in done:
+            try:
+                db_status = db_fut.result()
+            except Exception as exc:
+                db_status = {
+                    "available": False,
+                    "configured": identity_store is not None,
+                    "backend": configured_db_backend,
+                    "error": redact_secrets(str(exc)) or type(exc).__name__,
+                }
+        else:
+            db_timed_out = True
+            db_fut.cancel()
+            if metrics:
+                metrics.record_background_task(task_type="health_probe", outcome="timeout")
+            db_status = {
+                "available": False,
+                "configured": identity_store is not None,
+                "backend": configured_db_backend,
+                "error": "Connection timed out.",
+            }
+
         if neo4j_fut in done:
             try:
                 neo4j_status = neo4j_fut.result()
@@ -225,13 +291,19 @@ def build_health_report(
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
+    db_ok = True if identity_store is None else bool(db_status.get("available"))
     neo4j_ok = bool(neo4j_status.get("available"))
     ollama_ok = bool(ollama_status.get("available"))
     ollama_ready = bool(ollama_status.get("ready"))
-    ready = bool(neo4j_ok and (ollama_ready or not ollama_required))
+    ready = bool(db_ok and neo4j_ok and (ollama_ready or not ollama_required))
 
     blockers: list[str] = []
     warnings: list[str] = []
+    if db_timed_out:
+        blockers.append("database_probe_timeout")
+    elif not db_ok:
+        blockers.append("database_unavailable")
+
     if neo4j_timed_out:
         blockers.append("neo4j_probe_timeout")
     elif not neo4j_ok:
@@ -263,9 +335,16 @@ def build_health_report(
         else:
             totals = graph_store.get_analytics().get("totals")
 
+    safe_db_err = None if (auth_enabled or db_ok) else sanitize_dependency_error(db_status.get("error"))
     safe_neo4j_err = None if (auth_enabled or neo4j_ok) else sanitize_dependency_error(neo4j_status.get("error"))
     safe_ollama_err = None if (auth_enabled or ollama_ready) else sanitize_dependency_error(ollama_status.get("error"))
 
+    public_db = {
+        "available": db_ok,
+        "configured": bool(db_status.get("configured", identity_store is not None)),
+        "backend": str(db_status.get("backend") or configured_db_backend),
+        "timed_out": db_timed_out,
+    }
     public_neo4j = {
         "available": neo4j_ok,
         "configured": neo4j_configured,
@@ -296,6 +375,9 @@ def build_health_report(
             "api_auth_enabled": auth_enabled,
             "rate_limit_requests_per_minute": rate_limit_rpm,
         },
+        "database_available": db_ok,
+        "database_error": safe_db_err,
+        "database": public_db,
         "neo4j_available": neo4j_ok,
         "neo4j_error": safe_neo4j_err,
         "neo4j": public_neo4j,

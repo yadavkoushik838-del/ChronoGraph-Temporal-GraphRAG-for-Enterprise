@@ -36,6 +36,8 @@ def test_docker_compose_and_dockerfiles_valid():
     assert "COPY backend/docker-entrypoint.sh" in backend_dockerfile
     assert "../data" not in backend_dockerfile
     assert "USER chronograph" in backend_dockerfile
+    assert "/api/live" in backend_dockerfile
+    assert "--timeout-graceful-shutdown" in backend_dockerfile
 
     entrypoint = (PROJECT_ROOT / "backend" / "docker-entrypoint.sh").read_text(encoding="utf-8")
     assert "http://ollama:11434" in entrypoint
@@ -59,6 +61,10 @@ def test_docker_compose_and_dockerfiles_valid():
     assert services["frontend"].get("stop_grace_period") == "15s"
     assert "LOG_FORMAT" in services["backend"]["environment"]
     assert "READINESS_PROBE_TIMEOUT_SECONDS" in services["backend"]["environment"]
+    assert "WORKER_EMBEDDED_ENABLED" in services["backend"]["environment"]
+    assert "DB_POOL_SIZE" in services["backend"]["environment"]
+    assert "NEO4J_QUERY_TIMEOUT_SECONDS" in services["backend"]["environment"]
+    assert any("/api/live" in str(part) for part in services["backend"]["healthcheck"]["test"])
     assert (PROJECT_ROOT / "docs" / "OPERATIONS_RUNBOOK.md").exists()
     assert any("127.0.0.1" in p for p in services["neo4j"]["ports"])
     assert any("127.0.0.1" in p for p in services["airflow-webserver"]["ports"])

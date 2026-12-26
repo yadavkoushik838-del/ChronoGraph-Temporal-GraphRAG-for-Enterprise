@@ -762,3 +762,60 @@ def test_postgres_phase35_ai_eval_investigations_and_0005_downgrade() -> None:
 
     upgrade_database(pg_url, "head")
     assert get_current_revision(pg_url) == "0005_phase35_gateway_eval"
+
+
+def test_postgres_live_readiness_probe_and_pool_config() -> None:
+    from fastapi.testclient import TestClient
+    from sqlalchemy import text
+    from app.api.deps import get_services
+    from app.config import settings
+    from app.db.database import create_control_plane_engine
+    from app.main import create_app
+    from app.services.container import build_services
+
+    pg_url = _pg_url()
+    _reset_db(pg_url)
+    upgrade_database(pg_url, "head")
+
+    tuned_engine = create_control_plane_engine(
+        pg_url,
+        pool_size=3,
+        max_overflow=4,
+        pool_timeout=8.0,
+        pool_recycle=600,
+        connect_timeout=4,
+        statement_timeout_ms=10000,
+    )
+    try:
+        assert tuned_engine.pool.size() == 3
+        with tuned_engine.connect() as conn:
+            assert conn.execute(text("SELECT 1")).scalar() == 1
+    finally:
+        tuned_engine.dispose()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        orig_db = settings.identity_database_url
+        orig_ext = settings.extraction_mode
+        orig_syn = settings.synthesis_mode
+        try:
+            settings.identity_database_url = pg_url
+            settings.extraction_mode = "heuristic"
+            settings.synthesis_mode = "heuristic"
+            services = build_services(storage_dir=tmpdir)
+            app = create_app()
+            app.state.services = services
+            app.dependency_overrides[get_services] = lambda: services
+            try:
+                with TestClient(app) as client:
+                    ready_res = client.get("/api/ready?allow_demo=true")
+                    assert ready_res.status_code == 200
+                    body = ready_res.json()
+                    assert body["database_available"] is True
+                    assert body["database"]["backend"] == "postgresql"
+                    assert body["database"]["timed_out"] is False
+            finally:
+                services.close(timeout_seconds=2.0)
+        finally:
+            settings.identity_database_url = orig_db
+            settings.extraction_mode = orig_ext
+            settings.synthesis_mode = orig_syn

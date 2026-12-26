@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import logging
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -31,6 +32,7 @@ except ImportError:  # pragma: no cover - lightweight stub for non-Airflow test 
             self.dag_id = dag_id
             self.tags = kwargs.get("tags", [])
             self.description = kwargs.get("description", "")
+            self.max_active_runs = kwargs.get("max_active_runs")
             self.kwargs = kwargs
             self.tasks: list[Any] = []
 
@@ -88,9 +90,26 @@ def _on_task_failure(context: dict[str, Any]) -> None:
     logger.error("ChronoGraph Airflow task %s failed: %s", getattr(ti, "task_id", "unknown"), safe_exc)
 
 
+def _should_ingest_samples(context: dict[str, Any]) -> bool:
+    """Enable sample fixture loading by default in non-production, unless explicitly disabled."""
+    dag_run = context.get("dag_run")
+    conf = getattr(dag_run, "conf", None) if dag_run is not None else None
+    if isinstance(conf, dict) and "ingest_samples" in conf:
+        return bool(conf["ingest_samples"])
+    raw = os.getenv("CHRONOGRAPH_AIRFLOW_INGEST_SAMPLES")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    app_env = (os.getenv("APP_ENV") or "development").strip().lower()
+    return app_env not in {"prod", "production"}
+
+
 def task_load_sources(**context) -> list[dict[str, Any]]:
     """Load synthetic JSON sample records and annotate staging provenance."""
     from app.ingestion.loader import load_all_sample_records
+
+    if not _should_ingest_samples(context):
+        logger.info("Skipping synthetic sample dataset ingestion based on runtime configuration.")
+        return []
 
     records = load_all_sample_records()
     for rec in records:
@@ -116,7 +135,7 @@ def task_validate_and_normalize(
     ti = context.get("ti")
     raw_records = ti.xcom_pull(task_ids="load_staged_sample_datasets") if ti else None
     if raw_records is None:
-        raw_records = task_load_sources()
+        raw_records = task_load_sources(**context)
 
     owns_store = graph_store is None
     store = graph_store or GraphStore()
@@ -316,6 +335,7 @@ default_args = {
     "depends_on_past": False,
     "retries": 2,
     "retry_delay": timedelta(minutes=5),
+    "execution_timeout": timedelta(minutes=45),
     "on_failure_callback": _on_task_failure,
 }
 
@@ -329,6 +349,7 @@ with DAG(
     schedule="@hourly",
     start_date=datetime(2024, 1, 1),
     catchup=False,
+    max_active_runs=1,
     tags=["chronograph", "sample-dataset", "connectors", "forensics"],
 ) as dag:
     t1 = PythonOperator(

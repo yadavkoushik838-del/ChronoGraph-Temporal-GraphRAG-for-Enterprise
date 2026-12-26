@@ -109,6 +109,7 @@ def health(
         services.graph_store,
         services.ollama_manager,
         services.connector_manager,
+        identity_store=services.identity_store,
         probe_dependencies=False,
         include_totals=True,
         shutting_down=services.is_shutting_down,
@@ -133,13 +134,14 @@ def readiness(
         services.graph_store,
         services.ollama_manager,
         services.connector_manager,
+        identity_store=services.identity_store,
         probe_dependencies=True,
         include_totals=False,
         shutting_down=services.is_shutting_down,
         metrics=services.metrics,
         oidc_configured=oidc_configured,
     )
-    if report.get("shutting_down"):
+    if report.get("shutting_down") or not report.get("database_available", True):
         return JSONResponse(status_code=503, content=report)
     if report["ready"] or allow_demo:
         return report
@@ -157,7 +159,13 @@ def get_metrics_endpoint(
 ) -> Any:
     """Return low-cardinality operational metrics and current dependency gauges."""
     ollama_cached = services.ollama_manager.check_health(use_cache=True, probe_timeout=0.5)
+    db_cached = (
+        services.identity_store.check_health(probe=False)
+        if services.identity_store is not None
+        else {"available": True}
+    )
     gauges = {
+        "database_available": 1 if db_cached.get("available") else 0,
         "graph_available": 1 if services.graph_store.available else 0,
         "ollama_available": 1 if ollama_cached.get("available") else 0,
         "ollama_ready": 1 if ollama_cached.get("ready") else 0,

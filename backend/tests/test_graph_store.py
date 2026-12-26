@@ -617,3 +617,81 @@ def test_neo4j_temporal_queries_node_pruning_and_multihop_params(tmp_path):
     with pytest.raises(ValueError, match="Contradictory temporal"):
         store.query_temporal(start_date="2023-09-01", end_date="2023-01-01")
     store.close()
+
+
+def test_neo4j_driver_pool_limits_query_timeout_and_error_redaction(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from neo4j import Query
+    from app.graph import neo4j_store as neo_mod
+
+    captured: dict[str, object] = {}
+    mock_driver = MagicMock()
+    mock_driver.verify_connectivity.return_value = None
+    mock_session = MagicMock()
+    mock_session.__enter__.return_value = mock_session
+    mock_session.__exit__.return_value = False
+    mock_session.run.return_value.single.return_value = None
+    mock_driver.session.return_value = mock_session
+
+    def _fake_driver(uri: str, *, auth=None, **kwargs):
+        captured["uri"] = uri
+        captured["auth"] = auth
+        captured["kwargs"] = kwargs
+        return mock_driver
+
+    monkeypatch.setattr(neo_mod.GraphDatabase, "driver", _fake_driver)
+
+    store = GraphStore(
+        uri="bolt://neo4j.internal:7687",
+        username="neo4j",
+        password="secret_neo_pw_val",
+        storage_dir=str(tmp_path),
+        max_connection_pool_size=24,
+        connection_timeout=2.5,
+        connection_acquisition_timeout=4.5,
+        max_connection_lifetime=900,
+        max_transaction_retry_time=12.0,
+        query_timeout_seconds=7.5,
+        enforce_query_timeouts=True,
+    )
+    try:
+        assert captured["uri"] == "bolt://neo4j.internal:7687"
+        assert captured["kwargs"]["max_connection_pool_size"] == 24
+        assert captured["kwargs"]["connection_timeout"] == 2.5
+        assert captured["kwargs"]["connection_acquisition_timeout"] == 4.5
+        assert captured["kwargs"]["max_connection_lifetime"] == 900
+        assert captured["kwargs"]["max_transaction_retry_time"] == 12.0
+
+        # Timed session wraps read Cypher strings in Query(..., timeout=7.5)
+        mock_session.run.reset_mock()
+        with store._open_session() as sess:
+            sess.run("MATCH (n:Source) RETURN count(n) AS c", org_id="org-1")
+            called_stmt = mock_session.run.call_args.args[0]
+            assert isinstance(called_stmt, Query)
+            assert called_stmt.timeout == 7.5
+
+            # Managed write transaction wraps callback with unit_of_work timeout=7.5
+            mock_session.execute_write.reset_mock()
+
+            def _tx_work(tx):
+                return 1
+
+            store._execute_write(sess, _tx_work)
+            wrapped_fn = mock_session.execute_write.call_args.args[0]
+            assert getattr(wrapped_fn, "timeout", None) == 7.5
+    finally:
+        store.close()
+
+    # Password is always redacted on connection error
+    def _failing_driver(*_args, **_kwargs):
+        raise RuntimeError("Auth failed for secret_neo_pw_val")
+
+    monkeypatch.setattr(neo_mod.GraphDatabase, "driver", _failing_driver)
+    bad_store = GraphStore(
+        uri="bolt://neo4j.internal:7687",
+        username="neo4j",
+        password="secret_neo_pw_val",
+        storage_dir=str(tmp_path),
+    )
+    assert bad_store.available is False
+    assert "secret_neo_pw_val" not in (bad_store.connection_error or "")

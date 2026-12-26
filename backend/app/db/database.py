@@ -114,7 +114,16 @@ def resolve_control_plane_database_url(
     )
 
 
-def create_control_plane_engine(database_url: str) -> Engine:
+def create_control_plane_engine(
+    database_url: str,
+    *,
+    pool_size: int | None = None,
+    max_overflow: int | None = None,
+    pool_timeout: float | None = None,
+    pool_recycle: int | None = None,
+    connect_timeout: int | None = None,
+    statement_timeout_ms: int | None = None,
+) -> Engine:
     """Create a SQLAlchemy Engine tuned for SQLite (dev/test) or PostgreSQL (prod)."""
     normalized = normalize_database_url(database_url)
     if is_sqlite_url(normalized):
@@ -140,11 +149,29 @@ def create_control_plane_engine(database_url: str) -> Engine:
 
         return engine
 
+    eff_pool_size = max(1, int(pool_size if pool_size is not None else settings.db_pool_size))
+    eff_max_overflow = max(0, int(max_overflow if max_overflow is not None else settings.db_max_overflow))
+    eff_pool_timeout = max(1.0, float(pool_timeout if pool_timeout is not None else settings.db_pool_timeout_seconds))
+    eff_pool_recycle = max(60, int(pool_recycle if pool_recycle is not None else settings.db_pool_recycle_seconds))
+    eff_connect_timeout = max(
+        1, int(connect_timeout if connect_timeout is not None else settings.db_connect_timeout_seconds)
+    )
+    eff_stmt_timeout = max(
+        0, int(statement_timeout_ms if statement_timeout_ms is not None else settings.db_statement_timeout_ms)
+    )
+
+    connect_args: dict[str, Any] = {"connect_timeout": eff_connect_timeout}
+    if eff_stmt_timeout > 0:
+        connect_args["options"] = f"-c statement_timeout={eff_stmt_timeout}"
+
     return create_engine(
         normalized,
         pool_pre_ping=True,
-        pool_size=10,
-        max_overflow=20,
+        pool_size=eff_pool_size,
+        max_overflow=eff_max_overflow,
+        pool_timeout=eff_pool_timeout,
+        pool_recycle=eff_pool_recycle,
+        connect_args=connect_args,
     )
 
 
