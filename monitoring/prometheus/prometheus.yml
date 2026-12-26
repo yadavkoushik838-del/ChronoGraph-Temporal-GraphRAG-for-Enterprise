@@ -1,0 +1,35 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - "alertmanager:9093"
+
+rule_files:
+  - "/etc/prometheus/alerts.yml"
+
+scrape_configs:
+  - job_name: "chronograph-backend"
+    metrics_path: "/api/metrics"
+    params:
+      format: ["prometheus"]
+    # In production with API-key auth enabled, mount a read-only secret file and enable:
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /run/secrets/chronograph_metrics_token
+    static_configs:
+      - targets: ["backend:8000"]
+        labels:
+          service: "chronograph-backend"
+
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: "alertmanager"
+    static_configs:
+      - targets: ["alertmanager:9093"]

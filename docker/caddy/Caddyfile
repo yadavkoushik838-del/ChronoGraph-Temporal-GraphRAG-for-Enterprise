@@ -1,0 +1,80 @@
+{
+	# Production ACME email (leave blank for local/internal TLS)
+	email {$CADDY_ACME_EMAIL:}
+
+	# Disable the public admin API endpoint by default
+	admin off
+
+	# Prefer modern TLS protocols only
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+{$CHRONOGRAPH_DOMAIN:localhost} {
+	encode zstd gzip
+
+	# Bound request payload size to match backend upload limits
+	request_body {
+		max_size 10MB
+	}
+
+	# Strip upstream server fingerprints and apply baseline security headers
+	header {
+		-Server
+		-X-Powered-By
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+	}
+
+	# Never expose Prometheus metrics through the public TLS ingress.
+	# Prometheus scrapes backend:8000/api/metrics over the internal Docker network.
+	@metrics path /api/metrics /api/metrics/*
+	respond @metrics "Forbidden" 403
+
+	# SSE streaming endpoint: disable buffering and extend read timeout
+	@stream path /api/query/stream
+	reverse_proxy @stream backend:8000 {
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		transport http {
+			dial_timeout 5s
+			read_timeout 180s
+			write_timeout 180s
+		}
+	}
+
+	# Standard API upstream routing
+	@api path /api/*
+	reverse_proxy @api backend:8000 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 60s
+			read_timeout 60s
+			write_timeout 60s
+		}
+	}
+
+	# Frontend Next.js application
+	reverse_proxy frontend:3000 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+			read_timeout 30s
+			write_timeout 30s
+		}
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

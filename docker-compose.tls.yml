@@ -1,0 +1,48 @@
+# Optional production TLS reverse proxy override (SEC-01).
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml --profile with-tls up -d
+#
+# In local development, omit this override to keep direct localhost:3000 / :8000 access.
+# In production, set CHRONOGRAPH_DOMAIN and CADDY_ACME_EMAIL in your environment.
+
+services:
+  backend:
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://${CHRONOGRAPH_DOMAIN:-localhost}}
+
+  frontend:
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-https://${CHRONOGRAPH_DOMAIN:-localhost}}
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: chronograph-caddy
+    restart: unless-stopped
+    profiles: ["with-tls"]
+    mem_limit: 256m
+    environment:
+      CHRONOGRAPH_DOMAIN: ${CHRONOGRAPH_DOMAIN:-localhost}
+      CADDY_ACME_EMAIL: ${CADDY_ACME_EMAIL:-}
+    ports:
+      - "${CHRONOGRAPH_TLS_BIND_HOST:-127.0.0.1}:${TLS_HTTP_PORT:-80}:80"
+      - "${CHRONOGRAPH_TLS_BIND_HOST:-127.0.0.1}:${TLS_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --no-check-certificate https://localhost/ || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,19 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: "default-null"
+  group_by: ["alertname", "severity", "component"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: "default-null"
+      repeat_interval: 1h
+
+# Configure real notification receivers (Slack, PagerDuty, SMTP, webhook) via
+# secret-injected config files in production deployments. Do not commit webhook URLs.
+receivers:
+  - name: "default-null"

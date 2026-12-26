@@ -1,0 +1,85 @@
+groups:
+  - name: chronograph-availability
+    rules:
+      - alert: ChronoGraphBackendDown
+        expr: up{job="chronograph-backend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: backend
+        annotations:
+          summary: "ChronoGraph backend scrape target is unreachable"
+          description: "Prometheus cannot scrape backend /api/metrics for more than 2 minutes."
+
+      - alert: ChronoGraphDatabaseUnavailable
+        expr: chronograph_database_available == 0
+        for: 1m
+        labels:
+          severity: critical
+          component: postgres
+        annotations:
+          summary: "ChronoGraph PostgreSQL control plane is unavailable"
+          description: "Backend gauge chronograph_database_available has been 0 for over 1 minute."
+
+      - alert: ChronoGraphGraphUnavailable
+        expr: chronograph_graph_available == 0
+        for: 2m
+        labels:
+          severity: warning
+          component: neo4j
+        annotations:
+          summary: "ChronoGraph Neo4j graph store is unavailable"
+          description: "Backend gauge chronograph_graph_available has been 0 for over 2 minutes."
+
+  - name: chronograph-http-and-latency
+    rules:
+      - alert: ChronoGraphHighHttp5xxRate
+        expr: |
+          (
+            sum(rate(chronograph_http_errors_total{status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(chronograph_http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          component: api
+        annotations:
+          summary: "ChronoGraph HTTP 5xx error rate exceeds 5%"
+          description: "More than 5% of API requests returned 5xx errors over the last 5 minutes."
+
+      - alert: ChronoGraphHighQueryLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(chronograph_query_duration_seconds_bucket[5m]))
+          ) > 5
+        for: 5m
+        labels:
+          severity: warning
+          component: graphrag
+        annotations:
+          summary: "ChronoGraph GraphRAG query p95 latency exceeds 5s"
+          description: "95th percentile query latency remained above 5 seconds for 5 minutes."
+
+  - name: chronograph-ingestion-and-ai
+    rules:
+      - alert: ChronoGraphConnectorFailuresDetected
+        expr: increase(chronograph_connector_failures_total[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: connectors
+        annotations:
+          summary: "ChronoGraph connector sync failures detected"
+          description: "One or more connector sync targets failed in the last 15 minutes."
+
+      - alert: ChronoGraphAIQuotaRejectionsHigh
+        expr: increase(chronograph_ai_quota_rejections_total[15m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+          component: ai-gateway
+        annotations:
+          summary: "Repeated AI gateway quota rejections"
+          description: "More than 5 AI gateway requests were rejected for quota limits in 15 minutes."
