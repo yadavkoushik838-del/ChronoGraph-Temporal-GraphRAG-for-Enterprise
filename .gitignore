@@ -12,3 +12,11 @@ backend/.chronograph_state/
 coverage/
 *.log
 *.tsbuildinfo
+backups/
+*.dump
+*.dump.gpg
+*.dump.age
+*.dump.sha256
+*.dump.toc
+*.dump.manifest.json
+*.dump.partial
