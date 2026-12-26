@@ -49,6 +49,7 @@ export function buildSecurityHeaders(isProd: boolean = process.env.NODE_ENV === 
 }
 
 const nextConfig: NextConfig = {
+  output: 'standalone',
   poweredByHeader: false,
   async headers() {
     return [
