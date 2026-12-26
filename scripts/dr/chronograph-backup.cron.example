@@ -1,0 +1,19 @@
+# ChronoGraph DR-02 Automated Backup Cron Schedule Example (Linux / Host Runner)
+# Install into a dedicated least-privilege backup account (`crontab -e`), never root.
+# Ensure COMPOSE_PROJECT_NAME=chronograph and age/gpg recipient keys are configured via host env.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+COMPOSE_PROJECT_NAME=chronograph
+CHRONOGRAPH_BACKUP_DIR=/var/backups/chronograph
+CHRONOGRAPH_BACKUP_RETENTION_DAYS=30
+CHRONOGRAPH_APPLY_RETENTION_DELETE=false
+# Recommended: set CHRONOGRAPH_AGE_RECIPIENT or CHRONOGRAPH_GPG_RECIPIENT in an external root-readable env file.
+
+# Daily 02:00 UTC — ChronoGraph primary PostgreSQL 16 control-plane backup
+0 2 * * * cd /opt/chronograph && ./scripts/dr/backup_postgres.sh >> /var/log/chronograph-dr.log 2>&1
+
+# Daily 02:15 UTC — Airflow metadata PostgreSQL 15 backup (when with-airflow profile is active)
+15 2 * * * cd /opt/chronograph && ./scripts/dr/backup_airflow_postgres.sh >> /var/log/chronograph-dr.log 2>&1
+
+# Daily 02:30 UTC — Off-host immutable replication (remove DRY_RUN=true once bucket & KMS are configured)
+30 2 * * * cd /opt/chronograph && DRY_RUN=true ./scripts/dr/replicate_backups.sh /var/backups/chronograph s3://chronograph-dr-backups-immutable/prod >> /var/log/chronograph-dr.log 2>&1

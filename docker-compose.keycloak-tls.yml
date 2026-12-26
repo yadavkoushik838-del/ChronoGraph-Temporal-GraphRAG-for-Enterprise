@@ -1,0 +1,23 @@
+# Production-hardened TLS override for Keycloak (SEC-02).
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.keycloak-tls.yml --profile with-keycloak up -d
+#
+# Requires mounted TLS certificate & key files at KEYCLOAK_TLS_CERT_PATH / KEYCLOAK_TLS_KEY_PATH
+# and a strong KEYCLOAK_DB_PASSWORD + KEYCLOAK_ADMIN_PASSWORD in .env (never commit real certs/keys).
+services:
+  keycloak:
+    command: ["start", "--optimized=false", "--import-realm"]
+    environment:
+      KC_HTTP_ENABLED: "false"
+      KC_HTTPS_CERTIFICATE_FILE: /opt/keycloak/conf/tls.crt
+      KC_HTTPS_CERTIFICATE_KEY_FILE: /opt/keycloak/conf/tls.key
+      KC_HOSTNAME: ${KEYCLOAK_HOSTNAME:-https://auth.example.com}
+      KC_HOSTNAME_STRICT: "true"
+      KC_PROXY_HEADERS: ${KEYCLOAK_PROXY_HEADERS:-xforwarded}
+      KC_DB_URL: jdbc:postgresql://keycloak-postgres:5432/${KEYCLOAK_DB_NAME:-keycloak}?sslmode=${KEYCLOAK_DB_SSLMODE:-require}
+    ports:
+      - "${CHRONOGRAPH_BIND_HOST:-127.0.0.1}:${KEYCLOAK_HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./docker/keycloak:/opt/keycloak/data/import:ro
+      - ${KEYCLOAK_TLS_CERT_PATH:-./docker/keycloak/tls/tls.crt}:/opt/keycloak/conf/tls.crt:ro
+      - ${KEYCLOAK_TLS_KEY_PATH:-./docker/keycloak/tls/tls.key}:/opt/keycloak/conf/tls.key:ro

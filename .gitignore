@@ -20,3 +20,6 @@ backups/
 *.dump.toc
 *.dump.manifest.json
 *.dump.partial
+docker/keycloak/tls/
+*.key
+*.pem
