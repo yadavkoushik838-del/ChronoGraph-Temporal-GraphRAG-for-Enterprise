@@ -1,5 +1,8 @@
 ﻿# ChronoGraph Project Status
-**Last updated:** 2026-12-28
+**Last updated:** 2026-12-30
+
+## Latest Repository Milestone
+- Commit `9f9fda4`: Updated and pushed the project status documentation (`docs/PROJECT_STATUS_2026-12-28.md`).
 
 ## Project
 ChronoGraph is a temporal GraphRAG platform for enterprise investigations.
