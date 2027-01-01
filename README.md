@@ -2,6 +2,8 @@
 
 ChronoGraph is an AI-powered **Temporal GraphRAG** platform that reconstructs *why* architectural and operational decisions occurred across enterprise systems. Unlike flat vector-RAG pipelines that split messages into timeless chunks, ChronoGraph extracts structured entities and timestamped relationships into a Neo4j knowledge graph, resolves temporal intervals and before/after anchors, synthesizes evidence-grounded explanations with a local LLM (Ollama), and enforces strict source-citation verification.
 
+> **Project Status (2027-01-01):** Core platform milestones, Phase 3.6 hardening, and Phase 3.7A–D audits/documentation are complete. See [PROJECT_STATUS_2026-12-28.md](docs/PROJECT_STATUS_2026-12-28.md) and [PHASE3_7D_EXTERNAL_INTEGRATIONS_AND_RELEASE_SIGNOFF.md](docs/PHASE3_7D_EXTERNAL_INTEGRATIONS_AND_RELEASE_SIGNOFF.md) for current readiness details and remaining external prerequisites.
+
 ---
 
 ## Architecture Diagram
