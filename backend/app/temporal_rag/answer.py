@@ -32,8 +32,16 @@ def build_citations(evidence: list[dict[str, Any]]) -> list[CitationDetail]:
     citations: list[CitationDetail] = []
     for item in evidence:
         rels = item.get("relationships") or []
-        if rels:
-            rel_summaries = [f"{r['source']} {r['relation']} {r['target']}" for r in rels[:2]]
+        rel_summaries: list[str] = []
+        for r in rels[:2]:
+            if not isinstance(r, dict):
+                continue
+            src = r.get("source") or r.get("source_name") or r.get("from") or r.get("src")
+            rel = r.get("relation") or r.get("type") or r.get("rel") or r.get("relation_type")
+            tgt = r.get("target") or r.get("target_name") or r.get("to") or r.get("dst")
+            if src and rel and tgt:
+                rel_summaries.append(f"{src} {rel} {tgt}")
+        if rel_summaries:
             connection = "; ".join(rel_summaries)
         else:
             connection = item.get("relevance_reason") or "Retrieved as chronological evidence"
