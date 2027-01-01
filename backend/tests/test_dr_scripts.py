@@ -994,7 +994,7 @@ def test_powershell_backup_positive_path_bom_free_and_retention(tmp_path: Path) 
     )
     assert res.returncode == 0, res.stderr
     assert marker.exists() and rm_marker.exists()
-    manifests = list(backup_dir.glob("chronograph-postgres-2026*.dump.manifest.json"))
+    manifests = [path for path in backup_dir.glob("chronograph-postgres-*.dump.manifest.json") if path != seeded["eligible_manifest"]]
     assert len(manifests) == 1
     assert not list(backup_dir.glob("*.partial"))
 
@@ -1123,7 +1123,7 @@ def test_bash_backup_positive_path_encryption_and_retention(tmp_path: Path) -> N
     )
     assert res.returncode == 0, res.stderr
     assert marker.exists() and rm_marker.exists()
-    manifests = list(backup_dir.glob("chronograph-postgres-2026*.dump.manifest.json"))
+    manifests = [path for path in backup_dir.glob("chronograph-postgres-*.dump.manifest.json") if path != seeded["eligible_manifest"]]
     assert len(manifests) == 1
     data = json.loads(manifests[0].read_bytes().decode("utf-8"))
     dump_path = backup_dir / data["backup_file"]
