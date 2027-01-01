@@ -1,0 +1,52 @@
+# ChronoGraph — Production Alertmanager Template (₹0 Free Notification Channels)
+# Copy outside Git (e.g. /opt/chronograph/secrets/alertmanager.yml) and replace CHANGE_ME values.
+# Supports free Telegram Bot API (@BotFather) and/or free Gmail SMTP (App Password).
+# Do NOT commit real tokens, chat IDs, or email passwords to Git.
+
+global:
+  resolve_timeout: 5m
+  smtp_from: "ops@example.com"
+  smtp_smarthost: "smtp.gmail.com:587"
+  smtp_auth_username: "ops@example.com"
+  smtp_auth_password: "CHANGE_ME"
+  smtp_require_tls: true
+
+route:
+  receiver: "telegram-default"
+  group_by: ["alertname", "severity", "component"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: "telegram-and-email-critical"
+      repeat_interval: 1h
+
+receivers:
+  - name: "telegram-default"
+    telegram_configs:
+      - bot_token: "CHANGE_ME"
+        chat_id: 0
+        send_resolved: true
+        parse_mode: "HTML"
+        message: |
+          <b>[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}</b>
+          Severity: {{ .CommonLabels.severity }}
+          Component: {{ .CommonLabels.component }}
+          {{ range .Alerts }}• {{ .Annotations.summary }} — {{ .Annotations.description }}
+          {{ end }}
+
+  - name: "telegram-and-email-critical"
+    telegram_configs:
+      - bot_token: "CHANGE_ME"
+        chat_id: 0
+        send_resolved: true
+        parse_mode: "HTML"
+        message: |
+          <b>[CRITICAL {{ .Status | toUpper }}] {{ .CommonLabels.alertname }}</b>
+          {{ range .Alerts }}• {{ .Annotations.summary }} — {{ .Annotations.description }}
+          {{ end }}
+    email_configs:
+      - to: "oncall@example.com"
+        send_resolved: true

@@ -11,6 +11,16 @@ groups:
           summary: "ChronoGraph backend scrape target is unreachable"
           description: "Prometheus cannot scrape backend /api/metrics for more than 2 minutes."
 
+      - alert: ChronoGraphFrontendDown
+        expr: probe_success{job="chronograph-frontend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: frontend
+        annotations:
+          summary: "ChronoGraph frontend health check failed"
+          description: "Frontend endpoint probe has been failing for more than 2 minutes."
+
       - alert: ChronoGraphDatabaseUnavailable
         expr: chronograph_database_available == 0
         for: 1m
@@ -83,3 +93,45 @@ groups:
         annotations:
           summary: "Repeated AI gateway quota rejections"
           description: "More than 5 AI gateway requests were rejected for quota limits in 15 minutes."
+
+  - name: chronograph-host-and-backup
+    rules:
+      - alert: ChronoGraphHostHighCpu
+        expr: 100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 85
+        for: 10m
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: "High host CPU utilization (>85%)"
+          description: "Average CPU usage exceeded 85% for 10 minutes on {{ $labels.instance }}."
+
+      - alert: ChronoGraphHostHighMemory
+        expr: (1 - (node_memory_MemAvailable_bytes / clamp_min(node_memory_MemTotal_bytes, 1))) * 100 > 85
+        for: 10m
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: "High host memory utilization (>85%)"
+          description: "Host memory usage exceeded 85% for 10 minutes on {{ $labels.instance }}."
+
+      - alert: ChronoGraphHostDiskLow
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / clamp_min(node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}, 1)) * 100 < 15
+        for: 10m
+        labels:
+          severity: critical
+          component: host
+        annotations:
+          summary: "Low host disk space (<15% free)"
+          description: "Mount {{ $labels.mountpoint }} has less than 15% free space."
+
+      - alert: ChronoGraphBackupFailed
+        expr: time() - chronograph_last_backup_success_timestamp_seconds > 97200
+        for: 10m
+        labels:
+          severity: critical
+          component: backup
+        annotations:
+          summary: "ChronoGraph scheduled backup is overdue (>27h)"
+          description: "No successful backup timestamp recorded in the last 27 hours."
