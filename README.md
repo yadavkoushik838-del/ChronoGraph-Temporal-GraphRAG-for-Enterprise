@@ -26,7 +26,7 @@ ChronoGraph is an AI-powered **Temporal GraphRAG** platform that reconstructs *w
                               [Module 4 & 9: Temporal GraphRAG Engine]
                                  (Query Planner -> Cypher -> Synthesis -> Verifier)
                                               │
-                              [Next.js 15 + Tailwind CSS + React Flow UI]
+                              [Next.js 16 + Tailwind CSS + React Flow UI]
 ```
 
 ## Technology Stack
@@ -36,7 +36,7 @@ ChronoGraph is an AI-powered **Temporal GraphRAG** platform that reconstructs *w
 - **Knowledge Graph**: Neo4j 5 (`neo4j` Python driver) + synchronized NetworkX/JSON Demo Graph fallback
 - **Enterprise Connectors**: Modular REST adapters for Slack Web API, GitHub REST API, and Jira Cloud / Data Center
 - **Orchestration**: Apache Airflow 2.10 (`LocalExecutor` + PostgreSQL metadata service in Docker Compose)
-- **Frontend**: Next.js 15, React 19, TypeScript, Tailwind CSS, React Flow (`@xyflow/react`), Lucide Icons
+- **Frontend**: Next.js 16.5.3 (standalone), React 19, TypeScript, Tailwind CSS, React Flow (`@xyflow/react`), Lucide Icons
 - **Infrastructure & Testing**: Docker, Docker Compose, Pytest, Jest, Testing Library
 
 ## Core Features
@@ -94,7 +94,7 @@ ChronoGraph/
 │   ├── OPERATIONS_RUNBOOK.md         # Backup, recovery, rotation, health & troubleshooting guide
 │   └── SCHEMA.md                     # Neo4j temporal graph schema
 ├── frontend/
-│   ├── .eslintrc.json                # ESLint config (next/core-web-vitals + next/typescript)
+│   ├── eslint.config.mjs             # ESLint 9 flat config (next/core-web-vitals + next/typescript)
 │   ├── Dockerfile
 │   ├── app/                          # Next.js entry page & layout
 │   ├── components/                   # Dashboard, Chat, Graph, Timeline, Sources, Analytics, Settings
