@@ -1,5 +1,6 @@
 module.exports = {
   testEnvironment: "jsdom",
+  modulePathIgnorePatterns: ["<rootDir>/.next/"],
   setupFilesAfterEnv: ["<rootDir>/jest.setup.ts"],
   testMatch: ["<rootDir>/__tests__/**/*.test.ts?(x)"],
   transform: {
