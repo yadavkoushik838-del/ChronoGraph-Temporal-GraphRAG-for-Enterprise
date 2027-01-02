@@ -78,6 +78,11 @@ def test_observability_compose_and_configs():
         "ChronoGraphHighQueryLatencyP95",
         "ChronoGraphConnectorFailuresDetected",
         "ChronoGraphAIQuotaRejectionsHigh",
+        "ChronoGraphFrontendDown",
+        "ChronoGraphHostHighCpu",
+        "ChronoGraphHostHighMemory",
+        "ChronoGraphHostDiskLow",
+        "ChronoGraphBackupFailed",
     }.issubset(alert_names)
 
     # Confirm alert expressions reference real exported metric names
@@ -98,6 +103,15 @@ def test_observability_compose_and_configs():
     )
     assert am_cfg["route"]["receiver"]
     assert am_cfg["receivers"]
+
+    am_prod_cfg = yaml.safe_load(
+        (REPO_ROOT / "monitoring" / "alertmanager" / "alertmanager.prod.yml.example").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert am_prod_cfg["route"]["receiver"]
+    receiver_names = {r["name"] for r in am_prod_cfg["receivers"]}
+    assert {"telegram-default", "telegram-and-email-critical"}.issubset(receiver_names)
 
     ds_cfg = yaml.safe_load(
         (REPO_ROOT / "monitoring" / "grafana" / "provisioning" / "datasources" / "prometheus.yml").read_text(
